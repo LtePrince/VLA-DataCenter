@@ -9,7 +9,8 @@
 ```text
 configs/
 ├── left_arm.toml            左从臂通道及固件版本
-└── right_arm.toml           右主臂通道及固件版本
+├── right_arm.toml           右主臂通道及固件版本
+└── gripper_2080.json        2080 夹爪标定与跟随参数
 src/vla_datacenter/
 ├── __main__.py              python -m vla_datacenter
 ├── configs/arms.py          读取左右臂配置、校验通道及选择 SDK 驱动
@@ -27,6 +28,7 @@ src/vla_datacenter/
 │   ├── collection.py        采集台状态与命令串行化
 │   ├── home.py、motion.py   配置与双臂运动
 │   ├── grippers.py          夹爪配对、对位、跟随与记录快照
+│   ├── grip_diagnostics.py  深捏摘要与退出日志
 │   ├── cameras.py、recording.py  预览和采集归档
 │   └── arm.py               机械臂检查与保持流程
 ├── types/frames.py          单路数据与帧组
@@ -62,7 +64,7 @@ src/vla_datacenter/
 
 [create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
 
-`MotionPair` 仅在启动影子模式且有配置时通过 [create_gripper_pair](../../src/vla_datacenter/runtime/grippers.py) 组合两个夹爪对象。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调夹爪采样、接管、跟随和记录。
+`MotionPair` 在影子模式有夹爪配置或独立回位启用 `open_on_start` 时，通过 [create_gripper_pair](../../src/vla_datacenter/runtime/grippers.py) 组合两个夹爪对象。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调采样、接管、跟随、回位复位和记录。影子模式内回位复用已有连接。
 
 ## 设备与相机
 
@@ -136,7 +138,7 @@ def read_once(kind, builders):
 
 1. 拒绝空通道列表和重复通道。按通道名排序，依次取得所有非阻塞 `flock` 写锁。默认目录为 `/tmp/stellar_locks`，可通过 `STELLAR_LOCK_DIR` 指定。锁文件名和持有者字段与 UMI 的 `oversea/hw_lock.py` 兼容。
 2. 全部锁取得后、首次打开驱动前，调用一次 `check_old_controllers()` 排查已知的旧控制程序，再核验每个锁。锁忙、发现冲突或检查失败时，`ExitStack` 逆序释放已取得的锁。不会终止其他进程或删除锁文件。
-3. 运行期间不启动进程扫描线程。`ControlLease.verify()` 比对路径与已持有文件描述符的设备号及 inode，通过 `/proc/self/fdinfo` 核实当前 PID 和写锁。控制结束先断开驱动，再释放锁。未使用协作锁的程序仍可独立写入 CAN，启动后新出现的旧控制程序不会被自动发现。
+3. 运行期间不启动进程扫描线程。`ControlLease.verify()` 复用 `/proc/self/fdinfo` 句柄，每次用 `pread` 读取当前内核锁记录，核对 PID、独占写锁、路径及文件身份。逐轴发送前仍要验证双锁。控制结束先断开驱动，再释放锁。未使用协作锁的程序仍可独立写入 CAN，启动后新出现的旧控制程序不会被自动发现。
 
 ## 人工模式切换与启动检查
 
@@ -205,11 +207,26 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 `shadow.gripper_open_on_start` 指示是否自动张开左爪。启动期间也允许确认 `shadow_off`，录制和回位期间仍拒绝。运动线程复用录制快照发布 `shadow.follower_grip`，字段为 `width_mm`、`load`、`torque_limit` 和 `phase`。阶段值为 `opening`、`following`、`tightening` 或 `holding`。回位、停止、无有效采样或采样超过 100 ms 时返回 null。状态查询不触发硬件读取。
 
-[2080 配置](../../configs/gripper_2080.json) 的 `squeeze.torque_pct` 为 40。启动和正常跟随沿用 20%（原值 200）。仅在右爪角度 ≤ 19.5° 且左爪持续闭合接触时分级升至 40%（原值 400）。退出深捏或接触消失时恢复 20%，停止时卸力并尝试恢复。调整限矩只写 ST3215 的 RAM 48 并回读核对，不修改 EEPROM。该流程尚未进行真机运动验证。
+### 夹爪采样与诊断
 
-左爪限矩、电压、温度、零点偏移、舵机限位和实测位置分别校验。异常正文列出失败项及读数，日志附加当次故障帧。控制锁、反馈时效、行程及过载保护保持有效。
+快速跟随接管后，运动线程每轮发送双臂指令后都读取两爪。左臂首轴发送前若距上次实际采样已达 35 ms，`check_before_send()` 先补读两爪，失败则本轮不发关节目标。两臂发送之间不插入串口操作。补读和中间采样允许降限并撤销加压目标，不能加力、继续收紧或发送回弹。控制帧最小间隔为 35 ms。接管后实际采样间隔超过 100 ms 仍会停机卸力。
 
-跟随中提交 `return_home` 须额外传 `resume_shadow: true`，独立回位省略该字段。请求与当前影子状态不匹配、正在录制或保存、影子启停中或已有回位任务均返回 409。跟随中回位还须确认当前线程存活、双锁归本服务、两侧七轴速度反馈均在 ±0.02 rad/s 以内。受理后 `state=homing`、`shadow.state=on`、`shadow.busy=true`。同一运动线程重新核对持锁和 HOME 版本，暂停跟随并确认托管左爪卸力。保留上轮关节目标及右侧重力补偿，用 1 秒逐步恢复持位刚度。回位前后在持续发送持位目标的同时检查静止反馈，回位后确认相对 HOME 的各轴偏差及双臂各轴差均在 3° 以内。随后进入 `starting`，重新确认 MIT、夹爪对位和接管，准备完成才回到 `on`。中途异常按故障退出，禁止自动重试。
+左爪限矩、电压、温度、零点偏移、舵机限位和实测位置分别校验，报错列出异常读数和允许值。日志附加故障帧及最多 50 次前序温度和限矩采样。[GripDiagnostics](../../src/vla_datacenter/runtime/grip_diagnostics.py) 复用已有反馈，关闭夹爪连接时将最近 32 次深捏摘要写入日志，包含帧龄、接触次数、收紧步数、负载、电流、限矩和温度峰值，以及末次实测和目标位置。
+
+### 深捏目标与保护
+
+[2080 配置](../../configs/gripper_2080.json) 使用 ST3215 编码器计数，数值越小越接近闭合。正常跟随最低目标为 1944 格，空载深捏最低为 1931 格（`squeeze.min_count`）。接触后的加压目标下限取 `squeeze.pressure_min_count`（1780 格）与舵机硬件下限中的较大值。只有已接管且确认本次压力目标时，目标和实测位置才允许低于标定闭合点 1921 格。实测不得低于加压下限，也不得超过本轮目标向内 3 格。开度显示最低为 0 mm，原始编码器读数仍保留。
+
+右爪角度 ≤ 19.5°，连续两个新控制帧确认左爪静止且承受闭合方向负载后，才允许加力。限矩从 20% 分帧升至 40%（`squeeze.torque_pct`），每次最多增加 5 个百分点。升限帧不推进位置，下一控制帧负载有余量时优先低速收紧，每次最多 3 格，目标最多领先实测 156 格（按标定约 35 mm）。松手或失去闭合方向负载时恢复 20%，并撤销低于 1931 格的加压目标。若实测已越过空载闭合点，先低速退回 1931 格并检查实际进展。撤压后等待新鲜反馈确认右手退出深捏区，且映射开度不小于左爪实测开度，再恢复跟随。卸力后不补发位置指令。再次启动时，旧压力目标必须在允许范围内，与实测相差不超过 156 格，实测须在常规接管区，且原位静止和空载检查通过后才会用实测位置覆盖旧目标。调整限矩只写 RAM 48 并回读，不改 EEPROM。停止时先确认卸力，再恢复基础限矩并复查使能。接触和限矩均不能证明已抓稳。
+
+### 双臂回 HOME
+
+跟随中提交 `return_home` 须额外传 `resume_shadow: true`，独立回位省略该字段。请求与影子状态不匹配、正在录制或保存、影子启停中或已有回位任务均返回 409。跟随中回位还须确认当前线程存活、双锁归本服务、两侧七轴速度反馈均在 ±0.02 rad/s 以内。受理后 `state=homing`、`shadow.state=on`、`shadow.busy=true`。
+
+启用 `open_on_start` 时，`begin_home_reset(stop.is_set)` 启动复位。每轮持续发送双臂持位目标，检查停止请求、控制锁和周期，再由 `home_reset_step()` 推进左爪，期间不发送右爪回弹。2080 全开目标为 2699 格。连续两次控制帧确认实测位置和反馈目标均在全开目标 ±3 格内、左爪静止并完成卸力后，才允许双臂开始回位轨迹。取消或故障会中止后续运动。
+
+- 独立回位先核对目标与静止反馈，连接夹爪后复查双臂未移动，再建立原位持位。左爪须未使能，通过 5 秒观察后接管。复位完成关闭夹爪连接。未配置或未启用自动张开时跳过夹爪流程。
+- 影子内回位保持上次双臂目标、右臂柔顺参数和重力补偿。未开启自动张开时沿用 `pause_for_home()`。暂停夹爪后用 1 秒逐步恢复持位刚度。回位后检查双臂静止、各轴距 HOME 及双臂各轴差均在 3° 内，再调用 `resume_after_home()`。进入 `starting` 后重新确认 MIT、夹爪对位和接管，就绪才回到 `on`。
 
 [MotionPair.reserve()](../../src/vla_datacenter/runtime/motion.py) 在受理独立回 HOME 或影子启动请求前取得双臂控制锁，按上述流程排查一次旧控制程序。运动线程沿用同一组锁，每侧仅连接一次。核对固件、反馈、驱动状态与静止条件后才能接管。逐轴发送前复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。跟随中回位与录制沿用影子模式的控制会话，启动录制仍核对任务归属、设备反馈和画面时效，不重新加锁或扫描进程。
 
@@ -217,7 +234,9 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。没有碰撞检测或工作区地图。
 
-[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
+### 相机与录制
+
+`serve` 在加载 OpenCV 前将 `OPENCV_FOR_THREADS_NUM` 默认设为 1，保留已有环境设置，减少预览线程与运动线程争用 CPU。[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
 
 X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
 

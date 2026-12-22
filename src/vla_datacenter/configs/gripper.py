@@ -109,6 +109,7 @@ class Squeeze(BaseModel):
     full_grip_deg: float = Field(gt=0, le=100)
     torque_pct: int | None = Field(default=None, gt=20, le=40)
     min_count: int = Field(gt=0, lt=4095)
+    pressure_min_count: int | None = Field(default=None, gt=0, lt=4095)
     max_contact_lead_mm: float = Field(gt=0, le=35)
 
 
@@ -152,6 +153,14 @@ class GripperConfig(BaseModel):
                 < cal.follow_limits[0]
             ):
                 raise ValueError("深捏目标须在常规闭合点以内并保留至少 10 格余量")
+            pressure = self.squeeze.pressure_min_count
+            if pressure is not None and (
+                (cal.closed_count, cal.open_count, cal.offset_raw, cal.open_mm)
+                != (1921, 2722, 0, 179)
+                or not 1780 <= pressure < self.squeeze.min_count
+                or not self.position_enables_torque
+            ):
+                raise ValueError("压力目标仅适用 2080 左爪标定，最低允许 1780 格")
             if (
                 not cal.master_closed_deg
                 <= self.squeeze.full_grip_deg

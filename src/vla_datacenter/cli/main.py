@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 
 from vla_datacenter import __version__
@@ -70,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         import uvicorn
 
+        # 先于相机加载 OpenCV。预览已有独立工作线程，避免逐帧唤醒全核线程池。
+        os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "1")
         logging.basicConfig()
         logging.getLogger("vla_datacenter.runtime").setLevel(logging.INFO)
         uvicorn.run(

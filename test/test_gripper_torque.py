@@ -1,5 +1,6 @@
 """模拟 2080 主爪深捏和左爪接触，检查 RAM48 限矩与位置指令的顺序。"""
 
+import logging
 from unittest.mock import Mock
 
 import pytest
@@ -64,20 +65,27 @@ def boosted(contact):
     return station, pair
 
 
-def test_ramp_then_tighten_hold_and_release(boosted):
+def test_alternate_boost_and_tightening_then_hold_and_release(boosted):
     station, pair = boosted
     link = station.link
-    for limit in (300, 350, 400):
-        # 中间帧不能升限，控制帧一次只升 5%，升限时不同时推进目标。
+    for limit, goal in [(250, 2664), (300, 2661), (350, 2658), (400, 2655)]:
+        # 每次升限后都有回读，升限这一帧没有位置包。
+        written = _WRITE_LIMIT + limit.to_bytes(2, "little")
+        assert link.packets[-2:] == [written, _READ_LIMIT]
+        assert link.writes[-1] == written
+        # 中间帧保持原位，下一稳定控制帧仅低速收紧 3 格。
         sample = _step(station, pair)
-        assert sample["follower_torque_limit"] == _limit(link) == limit - 50
+        assert sample["command_count"] is None and _limit(link) == limit
         sample = _step(station, pair)
-        assert sample["command_count"] is None
+        assert sample["command_count"] == goal
         assert sample["follower_torque_limit"] == _limit(link) == limit
+        assert link.profiles[-1] == (5, 0, 100)
+        if limit < 400:
+            sample = _step(station, pair, 40)
+            assert sample["command_count"] is None
+            assert sample["follower_torque_limit"] == _limit(link) == limit + 50
     assert _limits(link) == [250, 300, 350, 400]
-    assert link.commands == [2699, 2667]
-    assert _step(station, pair, 40)["command_count"] == 2664
-    assert link.profiles[-1] == (5, 0, 100)
+    assert link.commands == [2699, 2667, 2664, 2661, 2658, 2655]
     link.set_word(60, 400)
     for _ in range(2):
         sample = _step(station, pair, 40)
@@ -91,7 +99,25 @@ def test_ramp_then_tighten_hold_and_release(boosted):
     link.set_word(60, 200)
     assert _step(station, pair, 40)["command_count"] == 2699
     assert _limits(link) == [250, 300, 350, 400, 200]
-    assert link.commands == [2699, 2667, 2664, 2699]
+    assert link.commands == [2699, 2667, 2664, 2661, 2658, 2655, 2699]
+
+
+def test_deep_grip_diagnostics_flush_after_control_stops(boosted, caplog):
+    station, pair = boosted
+    caplog.set_level(logging.INFO, logger="vla_datacenter.runtime.grip_diagnostics")
+    station.robot.msg.value = 19
+    station.link.set_word(69, 0x8000 + 42)
+    assert _step(station, pair, 40)["command_count"] == 2664
+    station.robot.msg.value = 25
+    _step(station, pair, 40)
+    assert "深捏" not in caplog.text
+    pair.close()
+    messages = [m for m in caplog.messages if "深捏" in m]
+    assert len(messages) == 1
+    assert "右爪最小 19.00°" in messages[0]
+    assert "采样 3 次，接触 3 次，运动 0 次，收紧 1 步" in messages[0]
+    assert "峰值闭合负载 200，电流峰值原值 42，最高限矩 250" in messages[0]
+    assert "末次实测 2699 格，目标 2664 格" in messages[0]
 
 
 @pytest.mark.parametrize("reason", ["relaxed", "unloaded"])
@@ -204,6 +230,7 @@ def test_boost_rejects_unexpected_starting_limit(opening_station, address, value
 
 def test_legacy_config_never_writes_torque(opening_station):
     station = opening_station
+    station.config["squeeze"].pop("pressure_min_count", None)
     station.config["squeeze"].pop("torque_pct")
     pair = _take_over(station, 2699)
     _finish_opening(station, pair)
@@ -227,6 +254,20 @@ def test_cached_pressure_request_cannot_keep_boost_without_fresh_input(boosted):
     assert _step(station, pair, 40)["command_count"] is None
     assert _limits(station.link) == [250, 200]
     assert station.link.commands == [2699, 2667]
+
+
+def test_pre_send_probe_can_only_reduce_boost(boosted):
+    station, pair = boosted
+    station.robot.move_gripper_deg.reset_mock()
+    station.clock.sleep(0.0478)
+    pair.check_before_send()
+    assert _limits(station.link) == [250]
+    station.robot.msg.value = 56.438
+    station.clock.sleep(0.04)
+    pair.check_before_send()
+    assert _limits(station.link) == [250, 200]
+    assert station.link.commands == [2699, 2667]
+    station.robot.move_gripper_deg.assert_not_called()
 
 
 def test_cleanup_does_not_raise_an_externally_reduced_limit(boosted):

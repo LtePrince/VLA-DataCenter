@@ -23,6 +23,7 @@ VIA = [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 @pytest.fixture(autouse=True)
 def gripper(monkeypatch):
+    monkeypatch.delenv("VLA_GRIPPER_CONFIG", raising=False)
     stub = Mock(return_value=None)
     monkeypatch.setattr(motion, "create_gripper_pair", stub)
     return stub
@@ -466,9 +467,13 @@ def _ready_shadow(pair, clock):
     assert pair.ready
 
 
-def test_shadow_home_preserves_holds_and_gravity_without_reopening(rig, gripper):
+@pytest.mark.parametrize("auto_open", [False, True])
+def test_shadow_home_preserves_holds_and_gravity_without_reopening(
+    rig, gripper, auto_open
+):
     pair, left, right = rig
-    device = Mock(ready=True)
+    device = Mock(ready=True, open_on_start=auto_open)
+    device.home_reset_step.side_effect = [False, False, True]
     device.step.return_value = {"width": 0.4}
     gripper.return_value = device
     _ready_shadow(pair, left.clock)
@@ -487,9 +492,17 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(rig, gripper)
         move(**cmd)
 
     right.move_mit = send
-    pair.home(GOAL, VIA, Event(), resume_shadow=True)
+    stop = Event()
+    pair.home(GOAL, VIA, stop, resume_shadow=True)
     assert not pair.ready and pair.gripper_snapshot is None
-    device.pause_for_home.assert_called_once()
+    if auto_open:
+        device.begin_home_reset.assert_called_once_with(stop.is_set)
+        assert device.home_reset_step.call_count == 3
+        device.pause_for_home.assert_not_called()
+        assert right.sent[first : first + 21] == prior * 3
+    else:
+        device.pause_for_home.assert_called_once()
+        device.begin_home_reset.assert_not_called()
     device.resume_after_home.assert_called_once()
     device.open.assert_not_called()
     device.close.assert_not_called()
@@ -509,6 +522,36 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(rig, gripper)
     assert all(c["t_ff"] == 0.25 for c in right.sent[first:])
     pair.finish_shadow()
     device.close.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["cancel", "lost", "timeout"])
+def test_last_opening_step_must_pass_checks_before_shadow_home(rig, gripper, fault):
+    pair, left, right = rig
+    device = Mock(ready=True, open_on_start=True)
+    device.step.return_value = {}
+    gripper.return_value = device
+    _ready_shadow(pair, left.clock)
+    before = len(right.sent)
+    stop = Event()
+
+    def interrupt():
+        if fault == "cancel":
+            stop.set()
+        elif fault == "lost":
+            fcntl.flock(pair._leases[0].descriptor, fcntl.LOCK_UN)
+        else:
+            left.clock.sleep(0.151)
+        return True
+
+    device.home_reset_step.side_effect = interrupt
+    with pytest.raises(RuntimeError, match="取消|控制锁|周期超时"):
+        pair.home(GOAL, VIA, stop, resume_shadow=True)
+    device.home_reset_step.assert_called_once()
+    device.resume_after_home.assert_not_called()
+    device.close.assert_called_once()
+    assert not pair.ready and pair.gripper_snapshot is None
+    assert len(left.sent) == len(right.sent) == before + 7
+    assert right.sent[-7:] == right.sent[-14:-7]
 
 
 @pytest.mark.parametrize("fault", ["pause", "lost", "cancel", "resume"])

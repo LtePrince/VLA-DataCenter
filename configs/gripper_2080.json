@@ -11,6 +11,7 @@
     "full_grip_deg": 19.5,
     "torque_pct": 40,
     "min_count": 1931,
+    "pressure_min_count": 1780,
     "max_contact_lead_mm": 35.0
   },
   "master_spring": {

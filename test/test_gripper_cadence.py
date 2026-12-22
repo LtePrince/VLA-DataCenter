@@ -133,10 +133,9 @@ def test_start_position_and_last_sample_are_distinct_in_diagnostics(
     assert _step(station, pair)["follower_count"] == 2306
     with pytest.raises(RuntimeError, match="控制周期超时") as error:
         _step(station, pair, 101)
-    assert (
-        "左爪初始 2300 格，上次实测 2306 格，最后目标 2308 格"
-        in (error.value.__notes__[-1])
-    )
+    notes = " ".join(error.value.__notes__)
+    assert "左爪初始 2300 格，上次实测 2306 格，最后目标 2308 格" in notes
+    assert "上次温度 35°C，上次负载 0，上次限矩 200" in notes
     _check_release(station.link)
 
 
@@ -146,6 +145,17 @@ def test_actual_sample_gap_over_100_ms_still_aborts(following):
     with pytest.raises(RuntimeError, match=r"夹爪控制周期超时.*101\.0 ms"):
         _step(station, pair, 101)
     assert not pair.ready and station.link.closed
+    station.robot.move_gripper_deg.assert_not_called()
+
+
+def test_timely_arm_tick_skips_probe_without_refreshing_time(following):
+    station, pair = following
+    before = len(station.link.requests)
+    station.clock.sleep(0.02)
+    pair.check_before_send()
+    assert len(station.link.requests) == before
+    with pytest.raises(RuntimeError, match=r"采样间隔 101\.0 ms"):
+        _step(station, pair, 81)
     station.robot.move_gripper_deg.assert_not_called()
 
 

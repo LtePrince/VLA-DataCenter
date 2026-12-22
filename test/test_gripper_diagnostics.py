@@ -59,6 +59,21 @@ def test_same_frame_reports_all_failures(following):
     assert "温度" in message and "55" in message
 
 
+def test_servo_temperature_register_stops_on_first_bad_sample(following):
+    station, pair = following
+    station.link.reg[63] = 36
+    for _ in range(52):
+        _step(station, pair)
+    station.link.reg[63] = 60
+    with pytest.raises(RuntimeError, match="左夹爪温度 60°C") as fault:
+        _step(station, pair)
+    notes = " ".join(fault.value.__notes__)
+    assert "temperature=60" in notes and "上次温度 36°C" in notes
+    assert notes.count("/36/200") == 50 and "-20/36/200" in notes
+    assert "上次限矩 200" in notes
+    _check_release(station.link)
+
+
 @pytest.mark.parametrize(("voltage", "temperature"), [(100, 1), (130, 54)])
 def test_valid_calibration_boundaries_allow_tracking(following, voltage, temperature):
     station, pair = following

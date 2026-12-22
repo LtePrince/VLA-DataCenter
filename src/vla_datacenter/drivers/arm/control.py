@@ -7,7 +7,8 @@ import stat
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from io import FileIO
 from pathlib import Path
 
 from vla_datacenter.configs import validate_channel
@@ -47,34 +48,59 @@ def observe_control_lock(channel: str) -> tuple[bool | None, int | None]:
     return False, None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ControlLease:
     """持有的文件描述符和控制通道，生命周期由 control_lock 管理。"""
 
     channel: str
     descriptor: int
+    _path: str = field(repr=False)
+    _directory: str | None = field(repr=False)
+    _original: os.stat_result = field(repr=False)
+    _fdinfo: FileIO = field(repr=False)
+    _pid: int = field(repr=False)
+    _lock_line: bytes = field(repr=False)
 
     def verify(self) -> None:
-        # 检查 FD 和路径仍对应同一文件，且内核记录的持锁者仍为当前进程。
+        # 每轴都重新查询内核。只复用 fdinfo 句柄，不能缓存持锁结果。
+        if (
+            os.getpid() != self._pid
+            or os.environ.get("STELLAR_LOCK_DIR") != self._directory
+        ):
+            raise ArmBusy(f"{self.channel} 已失去控制锁")
         try:
             owned = os.fstat(self.descriptor)
-            current = _lock_path(self.channel).lstat()
-            # 控制周期内仅查询持有的 FD，避免每帧扫描全系统 /proc/locks。
-            rows = Path(f"/proc/self/fdinfo/{self.descriptor}").read_text().splitlines()
-            wanted = ["FLOCK", "ADVISORY", "WRITE", str(os.getpid())]
-            held = any(
-                line.startswith("lock:") and line.split()[2:6] == wanted
-                for line in rows
-            )
-        except OSError as exc:
+            current = os.lstat(self._path)
+            # 关闭的 FileIO 不再提供 fileno，即使新租约重用了两个 FD 编号。
+            data = os.pread(self._fdinfo.fileno(), 4096, 0)
+        except (OSError, ValueError) as exc:
             raise ArmBusy(f"{self.channel} 无法验证控制锁") from exc
-        if not os.path.samestat(owned, current) or not held:
+        if (
+            not os.path.samestat(owned, self._original)
+            or not os.path.samestat(owned, current)
+            or owned.st_nlink != 1
+            or self._lock_line not in data
+        ):
             raise ArmBusy(f"{self.channel} 已失去控制锁")
+
+
+def _lock_line(fdinfo: FileIO, pid: int, channel: str) -> bytes:
+    # 保留内核当前的字段间距，后续逐次匹配完整的独占锁记录（含 PID 和 inode）。
+    wanted = [b"FLOCK", b"ADVISORY", b"WRITE", str(pid).encode()]
+    for row in os.pread(fdinfo.fileno(), 4096, 0).splitlines(keepends=True):
+        if (
+            row.startswith(b"lock:")
+            and row.endswith(b"\n")
+            and row.split()[2:6] == wanted
+        ):
+            return row
+    raise ArmBusy(f"{channel} 已失去控制锁")
 
 
 @contextmanager
 def control_lock(channel: str) -> Iterator[ControlLease]:
     """只取得协作锁，不连接设备，不抢占其他进程，不删除锁文件。"""
+    directory = os.environ.get("STELLAR_LOCK_DIR")
     path = _lock_path(channel)
     if not hasattr(os, "O_NOFOLLOW"):
         raise RuntimeError("机械臂控制需要 Linux SocketCAN")
@@ -99,7 +125,19 @@ def control_lock(channel: str) -> Iterator[ControlLease]:
         }
         os.ftruncate(fd, 0)
         os.pwrite(fd, json.dumps(owner).encode(), 0)
-        yield ControlLease(channel, fd)
+        try:
+            fdinfo = FileIO(f"/proc/self/fdinfo/{fd}", "r")
+        except OSError as exc:
+            raise ArmBusy(f"{channel} 无法验证控制锁") from exc
+        with fdinfo:
+            pid = os.getpid()
+            try:
+                line = _lock_line(fdinfo, pid, channel)
+            except OSError as exc:
+                raise ArmBusy(f"{channel} 无法验证控制锁") from exc
+            yield ControlLease(
+                channel, fd, str(path), directory, info, fdinfo, pid, line
+            )
     finally:
         os.close(fd)
 

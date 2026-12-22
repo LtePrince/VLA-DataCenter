@@ -72,6 +72,36 @@ def test_grip_does_not_ratchet_past_intent_or_lead(grasp):
     assert tick(57, 2670, 75)["command_count"] == 2699
 
 
+@pytest.mark.parametrize("motion", ["speed", "moving", "position"])
+def test_small_motion_after_contact_cannot_trigger_fast_closing(grasp, motion):
+    station, tick = grasp
+    link = station.link
+    assert tick(54, 2670, 80)["command_count"] == 2664
+    assert tick(50, 2670, 80)["command_count"] == 2661
+    assert link.profiles[-1] == (5, 0, 100)
+    # 物体受压后稍有位移，右手仍要求闭合。必须先等反馈重新稳定。
+    link.set_word(58, int(motion == "speed"))
+    link.reg[66] = int(motion == "moving")
+    actual = 2668 if motion == "position" else 2670
+    assert tick(50, actual, 80)["command_count"] is None
+    assert link.commands == [2699, 2667, 2664, 2661]
+    link.set_word(58, 0)
+    link.reg[66] = 0
+    assert tick(50, actual, 80)["command_count"] == 2658
+    assert link.profiles[-1] == (5, 0, 100)
+    assert tick(56.438, actual, 80)["command_count"] == 2699
+
+
+def test_saturated_follower_rejects_new_closing_command_after_release(grasp):
+    station, tick = grasp
+    assert tick(56.438, 2670, 0)["command_count"] == 2699
+    # 尚未重新进入闭合状态也要尊重当前限矩。
+    for _ in range(3):
+        assert tick(54, 2699, 200)["command_count"] is None
+    assert station.link.commands == [2699, 2667, 2699]
+    assert tick(54, 2699, 0)["command_count"] == 2667
+
+
 @pytest.mark.parametrize("load", [0, 1024 + 100])
 def test_no_grip_on_zero_or_opposite_load(grasp, load):
     station, tick = grasp
@@ -159,6 +189,10 @@ def _deep_grip(grasp):
     for limit in (250, 300, 350, 400):
         sample = tick(19.5, 2670, 85)
         assert sample["command_count"] is None
+        assert sample["follower_torque_limit"] == limit
+        previous = link.commands[-1]
+        sample = tick(19.5, 2670, 85)
+        assert sample["command_count"] == previous - 3
         assert sample["follower_torque_limit"] == limit
     # 连续深捏、方向正确、仍低于限矩时才低速加紧。
     for _ in range(45):

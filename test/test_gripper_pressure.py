@@ -1,0 +1,225 @@
+"""模拟薄物体接触，区分舵机的压力目标、实际位置和空载闭合点。"""
+
+import pytest
+from test_gripper_2080 import opening_station as opening_station
+from test_gripper_auto_open import _position, _take_over
+from test_gripper_cadence import _step
+from test_gripper_endpoints import _reach
+from test_gripper_endpoints import tracking as tracking
+from test_gripper_shadow import rig as rig
+from test_gripper_torque import _limit, _limits
+
+
+def _press(station, pair, actual=1933):
+    _reach(station, pair, 19.5, 1931)
+    _position(station, actual)
+    station.link.set_word(60, 85)
+    for _ in range(65):
+        _step(station, pair, 40)
+
+
+@pytest.mark.parametrize(
+    ("actual", "floor"), [(1931, 1780), (1933, 1780), (1943, 1787)]
+)
+def test_sustained_deep_contact_moves_beyond_calibration(tracking, actual, floor):
+    station, pair = tracking
+    _press(station, pair, actual)
+    link = station.link
+    start = link.commands.index(1931)
+    steps = link.commands[start:]
+    assert steps[-1] == floor and actual - floor <= 156
+    assert all(0 < a - b <= 3 for a, b in zip(steps, steps[1:]))
+    assert all(p == (5, 0, 100) for p in link.profiles[start:])
+    assert _limits(link) == [250, 300, 350, 400]
+    assert _step(station, pair, 40)["command_count"] is None
+    station.robot.msg.value = 56.438
+    assert _step(station, pair, 40)["command_count"] == actual
+    assert _limit(link) == 200
+    assert _step(station, pair, 40)["command_count"] == actual + 32
+
+
+@pytest.mark.parametrize("reason", ["zero", "reverse", "relax", "stale"])
+def test_pre_send_probe_cancels_pressure_without_pushing(tracking, reason):
+    station, pair = tracking
+    _press(station, pair)
+    link = station.link
+    assert link.commands[-1] == 1780
+    station.robot.move_gripper_deg.reset_mock()
+    if reason == "zero":
+        link.set_word(60, 0)
+    if reason == "reverse":
+        link.set_word(60, 0x400 | 85)
+    if reason == "relax":
+        station.robot.msg.value = 19.51
+    if reason == "stale":
+        station.robot.delay = 0.04
+    station.clock.sleep(0.04)
+    pair.check_before_send()
+    assert link.commands[-1] == 1933 and _limit(link) == 200
+    assert link.profiles[-1] == (5, 0, 100)
+    station.robot.move_gripper_deg.assert_not_called()
+
+
+def test_no_pressure_for_empty_close_single_contact_or_shallow_grip(tracking):
+    station, pair = tracking
+    link = station.link
+    _reach(station, pair, 19.5, 1931)
+    for _ in range(6):
+        assert _step(station, pair, 40)["command_count"] is None
+    link.set_word(60, 85)
+    assert _step(station, pair, 40)["command_count"] is None
+    station.robot.msg.value = 19.6
+    for _ in range(6):
+        _step(station, pair, 40)
+    assert min(link.commands) == 1931 and _limit(link) == 200
+
+
+def test_pressure_does_not_override_servo_limit(tracking):
+    station, pair = tracking
+    station.link.set_word(9, 1900)
+    _press(station, pair)
+    assert min(station.link.commands) == 1900
+
+
+def test_release_while_compressed_does_not_reissue_pressure(tracking):
+    station, pair = tracking
+    _press(station, pair)
+    _position(station, 1921)
+    station.link.set_word(60, 0)
+    assert _step(station, pair)["command_count"] == 1931
+    assert _step(station, pair)["command_count"] is None
+    _position(station, 1931)
+    assert _step(station, pair, 40)["command_count"] is None
+    assert _limit(station.link) == 200
+
+
+@pytest.mark.parametrize(
+    ("register", "value", "reason"),
+    [
+        (56, 1779, "实测位置"),
+        (42, 1781, "改写"),
+        (63, 55, "温度"),
+        (60, 401, "达到限矩"),
+    ],
+)
+def test_pressure_preserves_fault_guards(tracking, register, value, reason):
+    station, pair = tracking
+    _press(station, pair)
+    station.link.set_word(register, value)
+    with pytest.raises(RuntimeError, match=reason):
+        _step(station, pair, 40)
+    assert not station.link.reg[40] and _limit(station.link) == 200
+
+
+def test_disabled_pressure_goal_overwritten_with_verified_position(opening_station):
+    station = opening_station
+    station.link.set_word(42, 1780)
+    pair = _take_over(station, 1933)
+    assert station.link.commands == [1933]
+    pair.close()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("pressure_min_count", 1779),
+        ("pressure_min_count", 1931),
+        ("closed_count", 1920),
+        ("offset_raw", 1),
+    ],
+)
+def test_reject_incompatible_pressure_calibration(opening_station, field, value):
+    block = "squeeze" if field == "pressure_min_count" else "calibration"
+    opening_station.config[block][field] = value
+    with pytest.raises(ValueError):
+        opening_station.make()
+    assert not opening_station.link.requests
+
+
+def test_replay_loaded_compression_then_release_within_pressure_range(tracking):
+    station, pair = tracking
+    _press(station, pair)
+    # 旧系统曾有实测 1787、闭合负载 56 的记录。按 100 格/秒模拟压缩和退回。
+    station.link.set_word(60, 56)
+    for actual in [*range(1933, 1787, -4), 1787, 1787]:
+        _position(station, actual)
+        sample = _step(station, pair, 40)
+        assert sample["follower_count"] == actual
+        if actual < 1921:
+            assert sample["follower_mm"] == 0
+        assert sample["command_count"] is None
+    assert station.link.commands[-1] == 1780
+    station.robot.msg.value = 56.438
+    station.link.set_word(60, 0)
+    assert _step(station, pair)["command_count"] == 1931
+    assert _limit(station.link) == 200
+    for actual in range(1791, 1928, 4):
+        _position(station, actual)
+        assert _step(station, pair, 40)["command_count"] is None
+    _position(station, 1931)
+    assert _step(station, pair, 40)["command_count"] == 1963
+    _position(station, 1920)
+    with pytest.raises(RuntimeError, match="实测位置"):
+        _step(station, pair, 40)
+
+
+def test_retraction_cannot_stall_beyond_calibration(tracking):
+    station, pair = tracking
+    _press(station, pair)
+    _position(station, 1787)
+    station.link.set_word(60, 0)
+    assert _step(station, pair, 40)["command_count"] == 1931
+    with pytest.raises(RuntimeError, match="未跟上"):
+        for _ in range(4):
+            _step(station, pair, 40)
+    assert not station.link.reg[40]
+
+
+@pytest.mark.parametrize("reason", ["loss", "relax", "stale"])
+def test_no_automatic_fast_reclose_after_pressure_cancel(tracking, reason):
+    station, pair = tracking
+    link = station.link
+    station.robot.msg.value = 19.5
+    for _ in range(40):
+        goal = _step(station, pair, 40)["command_count"]
+        if goal is not None:
+            _position(station, max(2050, goal))
+            if goal < 2050:
+                break
+    link.set_word(60, 85)
+    for _ in range(60):
+        _step(station, pair, 40)
+    assert link.commands[-1] == 1894
+    if reason == "loss":
+        link.set_word(60, 0)
+    elif reason == "stale":
+        station.robot.delay = 0.040
+    else:
+        station.robot.msg.value = 19.51
+    assert _step(station, pair, 40)["command_count"] == 2050
+    for _ in range(5):
+        assert _step(station, pair, 40)["command_count"] is None
+    station.robot.delay = 0
+    station.robot.msg.value = 56.438
+    assert _step(station, pair, 40)["command_count"] is None
+    assert _step(station, pair, 40)["command_count"] == 2082
+
+
+@pytest.mark.parametrize(
+    ("actual", "goal", "feedback"),
+    [
+        (1937, 1780, 1937),
+        (1936, 1779, 1936),
+        (1936, 1780, 1937),
+    ],
+)
+def test_disabled_pressure_target_requires_safe_position(
+    opening_station, actual, goal, feedback
+):
+    station = opening_station
+    _position(station, actual)
+    station.link.set_word(42, goal)
+    station.link.set_word(67, feedback)
+    with pytest.raises(RuntimeError, match="目标"):
+        station.make().open()
+    assert not station.link.writes

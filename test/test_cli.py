@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -22,10 +23,17 @@ def test_module_entrypoint():
     assert result.stdout.strip() == __version__
 
 
-def test_serve_uses_application_factory(monkeypatch):
+@pytest.mark.parametrize("threads", [None, "3"])
+def test_serve_uses_application_factory(monkeypatch, threads):
     calls = []
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    if threads is None:
+        monkeypatch.delenv("OPENCV_FOR_THREADS_NUM", raising=False)
+    else:
+        monkeypatch.setenv("OPENCV_FOR_THREADS_NUM", threads)
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append((app, kw)))
     assert main(["serve"]) == 0
+    assert os.environ["OPENCV_FOR_THREADS_NUM"] == (threads or "1")
     assert calls == [
         (
             "vla_datacenter.api.app:create_app",
