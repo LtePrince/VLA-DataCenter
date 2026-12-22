@@ -38,4 +38,6 @@ export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
 
 ## 验证范围
 
-`test_gripper_2080.py` 和 `test_st3215_feedback.py` 回放现场反馈，使用内存串口验证对位、启停、重新接管和故障退出。`test_gripper_virtual.py` 用 v111 SDK 和虚拟 CAN 核对实际回弹报文。`test_gripper_shadow.py` 和 `test_arm_gripper_integration.py` 验证驱动边界和与双臂的协作。真机验证限于被动 CAN 监听和串口只读检查，未执行使能、回弹、夹持或卸力测试。
+`test_gripper_2080.py` 和 `test_st3215_feedback.py` 回放现场反馈，使用内存串口验证对位、启停、重新接管和故障退出。`test_gripper_virtual.py` 用 v111 SDK 和虚拟 CAN 核对实际回弹报文。`test_gripper_shadow.py` 和 `test_arm_gripper_integration.py` 验证驱动边界和与双臂的协作。
+
+2026-12-23 在 2080 经现场确认完成一次独立的左爪空载对位。起点 1938，旧目标 2279。卸力状态同步原位目标并回读，原位使能后分步张开至 2274（标定约 78.9 mm），卸力后复查位置和目标均为 2274。右爪只监听到 56.43°，对应 2274。该次操作没有启动影子模式，未验证右爪主动回弹、双爪动态跟随或带载夹取。
