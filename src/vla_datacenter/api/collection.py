@@ -2,7 +2,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vla_datacenter.api.home import _NO_STORE, _validate, _validate_post
 from vla_datacenter.drivers.arm.control import ArmBusy
@@ -25,6 +25,14 @@ class Command(BaseModel):
     session: str | None = Field(min_length=1, max_length=128)
     confirmed: bool
     revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    resume_shadow: bool = False
+
+    @field_validator("resume_shadow")
+    @classmethod
+    def confirm_resume(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("仅影子模式内回 HOME 传入 resume_shadow=true")
+        return value
 
 
 @router.get("/state", summary="读取采集、影子、双臂锁与相机状态")

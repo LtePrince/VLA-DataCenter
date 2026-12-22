@@ -103,6 +103,10 @@ class FollowerGripper(Gripper[ServoState], Protocol):
         """仅在请求管理使能时使用，退出时由驱动核对卸力。"""
         ...
 
+    def release(self) -> None:
+        """卸力并确认本次接管的夹爪，保留排他连接。"""
+        ...
+
     def move(self, position: int, ready: Callable[[], None]) -> None:
         """仅跟随模式可写，发送前必须再次确认控制权和反馈时效。"""
         ...

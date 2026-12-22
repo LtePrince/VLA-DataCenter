@@ -438,8 +438,10 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     pair.step()
     assert pair.gripper_snapshot == {"width": 0.4}
     count = len(left.sent), len(right.sent)
-    with pytest.raises(ArmNotReady, match="请先停止影子模式"):
+    with pytest.raises(ArmNotReady, match="影子模式与回位确认不符"):
         pair.home(GOAL, VIA, Event())
+    with pytest.raises(ArmNotReady, match="尚未就绪"):
+        pair.home(GOAL, VIA, Event(), resume_shadow=True)
     assert count == (len(left.sent), len(right.sent))
     assert pair.gripper_snapshot == {"width": 0.4}
     device.close.assert_not_called()
@@ -453,6 +455,95 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     device.close.assert_called_once()
     with pytest.raises(ArmNotReady):
         check()
+
+
+def _ready_shadow(pair, clock):
+    pair.open()
+    pair.prepare_shadow()
+    for _ in range(51):
+        clock.sleep(0.1)
+        pair.step()
+    assert pair.ready
+
+
+def test_shadow_home_preserves_holds_and_gravity_without_reopening(rig, gripper):
+    pair, left, right = rig
+    device = Mock(ready=True)
+    device.step.return_value = {"width": 0.4}
+    gripper.return_value = device
+    _ready_shadow(pair, left.clock)
+    leases = pair._leases
+    device.reset_mock()
+    first = len(right.sent)
+    prior = right.sent[-7:]
+    # 模拟右臂存在微小静态误差。回刚首帧不应重置目标。
+    right.angles[0] += 0.002
+    times = []
+    move = right.move_mit
+
+    def send(**cmd):
+        if cmd["joint_index"] == 1:
+            times.append(left.clock.monotonic())
+        move(**cmd)
+
+    right.move_mit = send
+    pair.home(GOAL, VIA, Event(), resume_shadow=True)
+    assert not pair.ready and pair.gripper_snapshot is None
+    device.pause_for_home.assert_called_once()
+    device.resume_after_home.assert_called_once()
+    device.open.assert_not_called()
+    device.close.assert_not_called()
+    device.step.assert_not_called()
+    assert pair._leases is leases and nero._create_robot.call_count == 2
+    assert max(b - a for a, b in zip(times, times[1:])) <= 0.021
+    sent = right.sent[first:]
+    assert [c["p_des"] for c in sent[:7]] == [c["p_des"] for c in prior]
+    assert sent[0]["kp"] < 1.51 and sent[-1]["kp"] == 10
+    assert max(c["p_des"] for c in sent[1::7]) == pytest.approx(math.radians(4))
+    for arm in (right, left):
+        assert arm.angles == pytest.approx(tuple(map(math.radians, GOAL)))
+    for _ in range(51):
+        left.clock.sleep(0.1)
+        pair.step()
+    assert pair.ready and pair.gripper_snapshot == {"width": 0.4}
+    assert all(c["t_ff"] == 0.25 for c in right.sent[first:])
+    pair.finish_shadow()
+    device.close.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["pause", "lost", "cancel", "resume"])
+def test_shadow_home_fault_never_retries_or_continues(rig, gripper, fault):
+    pair, left, right = rig
+    device = Mock(ready=True)
+    device.step.return_value = {}
+    gripper.return_value = device
+    _ready_shadow(pair, left.clock)
+    count = len(left.sent)
+    stop = Event()
+    if fault == "pause":
+        device.pause_for_home.side_effect = RuntimeError("无法确认卸力")
+    elif fault == "resume":
+        device.resume_after_home.side_effect = RuntimeError("夹爪对位失败")
+    else:
+
+        def interrupt():
+            if fault == "cancel":
+                stop.set()
+            else:
+                fcntl.flock(pair._leases[0].descriptor, fcntl.LOCK_UN)
+
+        device.pause_for_home.side_effect = interrupt
+    with pytest.raises(RuntimeError, match="卸力|控制锁|取消|夹爪对位"):
+        pair.home(GOAL, VIA, stop, resume_shadow=True)
+    if fault != "resume":
+        device.resume_after_home.assert_not_called()
+        assert count == len(left.sent) == len(right.sent)
+    device.close.assert_called_once()
+    assert not pair.ready
+    count = len(left.sent)
+    with pytest.raises(ArmNotReady):
+        pair.step()
+    assert len(left.sent) == len(right.sent) == count
 
 
 def test_arm_and_gripper_cleanup_failures_both_reach_operator(rig, gripper):

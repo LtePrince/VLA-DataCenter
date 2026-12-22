@@ -1,11 +1,15 @@
 """双臂与夹爪联调，仅替换 SDK、串口和时钟。"""
 
 import json
+import math
 import os
+from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from test_gripper_2080 import ManagedLink
 from test_gripper_shadow import Link, Robot
 
 from vla_datacenter.configs import get_arms
@@ -89,6 +93,54 @@ def test_observe_reopens_serial_and_reuses_right_sdk(rig):
             assert rig.left.connected and rig.right.connected
     rig.left.init_effector.assert_not_called()
     rig.right.init_effector.assert_called_once_with("agx_gripper")
+
+
+def test_managed_home_in_shadow_keeps_serial_and_rechecks_alignment(rig, monkeypatch):
+    clock = rig.left.clock
+    link = ManagedLink()
+    serial = Mock(return_value=link)
+    monkeypatch.setattr(st3215, "_serial", serial)
+    monkeypatch.setattr(st3215, "time", clock)
+    path = Path(os.environ["VLA_GRIPPER_CONFIG"])
+    path.write_bytes(
+        (Path(__file__).parents[1] / "configs/gripper_2080.json").read_bytes()
+    )
+    rig.master.msg.status_code = 0x40
+    rig.master.msg.value = 56.438
+    rig.master.move_gripper_deg = Mock()
+    for robot in (rig.left, rig.right):
+        robot.angles = [0.0] * 7
+
+        def move(*, device=robot, send=robot.move_mit, **cmd):
+            send(**cmd)
+            device.angles[cmd["joint_index"] - 1] = cmd["p_des"]
+
+        robot.move_mit = move
+    pair = rig.pair
+    pair.open()
+    pair.prepare_shadow()
+    for _ in range(130):
+        pair.step()
+        clock.sleep(0.04)
+    assert pair.ready and link.reg[40]
+    springs = rig.master.move_gripper_deg.call_count
+    assert springs > 0
+    pair.home([4.0] + [0.0] * 6, [0.0] * 7, Event(), resume_shadow=True)
+    assert rig.left.angles[0] == rig.right.angles[0] == pytest.approx(math.radians(4))
+    assert not link.closed and not link.reg[40] and not pair.ready
+    for _ in range(125):
+        pair.step()
+        assert not pair.ready and not link.reg[40]
+        clock.sleep(0.04)
+    assert rig.master.move_gripper_deg.call_count == springs
+    clock.sleep(0.01)
+    pair.step()
+    assert pair.ready and link.reg[40] and link.commands == [2278, 2278]
+    assert rig.master.move_gripper_deg.call_count == springs + 1
+    serial.assert_called_once()
+    rig.right.init_effector.assert_called_once_with("agx_gripper")
+    pair.finish_shadow()
+    assert link.closed and not link.reg[40]
 
 
 @pytest.mark.parametrize("fault", ["master", "follower"])

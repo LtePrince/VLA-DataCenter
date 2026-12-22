@@ -202,14 +202,16 @@ class MotionPair:
                 self._gain = 0.0
                 self._model = None
 
-    def _stationary(self) -> _Poses:
+    def _stationary(self, *, hold_stop: Event | None = None) -> _Poses:
+        """初次接管前被动观察，影子模式内回位时持续发送已确认的持位目标。"""
         deadline = time.monotonic() + 2
         first = None
         while time.monotonic() < deadline:
+            tick = time.monotonic()
             self._verify()
             samples = {side: arm.poll() for side, arm in self._arms.items()}
             if any(s is None for s in samples.values()):
-                if first:
+                if first or hold_stop is not None:
                     raise ArmNotReady("接管前反馈中断")
                 time.sleep(_PERIOD)
                 continue
@@ -231,7 +233,9 @@ class MotionPair:
                     )
                 ):
                     return {k: s.angles for k, s in samples.items()}
-            time.sleep(_PERIOD)
+            if hold_stop is not None:
+                self._drive(self._last, stop=hold_stop)
+            self._pause(tick)
         raise ArmNotReady("等待双臂持续、完整的反馈超时")
 
     def _confirmation_timeout(self) -> ArmNotReady:
@@ -389,10 +393,17 @@ class MotionPair:
             self._pause(start)
         raise ArmNotReady("未到达目标位置，停止后续轨迹")
 
-    def home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
+    def home(
+        self,
+        home_deg: list[float],
+        via_deg: list[float],
+        stop: Event,
+        *,
+        resume_shadow: bool = False,
+    ) -> None:
         with self._lock:
-            if self._shadow:
-                raise ArmNotReady("请先停止影子模式，再回 HOME")
+            if self._shadow != resume_shadow or (resume_shadow and not self.ready):
+                raise ArmNotReady("影子模式与回位确认不符或尚未就绪")
             self._home(home_deg, via_deg, stop)
 
     def _home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
@@ -403,14 +414,39 @@ class MotionPair:
                 arm.validate_target(via, _MARGIN)
             if stop.is_set():
                 raise ArmNotReady("回 HOME 已取消")
-            current = self._stationary()
+            resuming = self._shadow
+            if resuming:
+                self._shadow = False
+                if self._grippers_active:
+                    self._grippers.pause_for_home()
+                    self._gripper_sample = None
+                if time.monotonic() - self._tick >= _TIMEOUT:
+                    raise ArmNotReady("回位前双臂控制周期超时")
+                # 沿用最后一轮的双臂目标和右臂重力前馈，逐步恢复持位刚度。
+                self._restore_hold(self._last, stop)
+            current = self._stationary(hold_stop=stop if resuming else None)
             near = all(_distance(q, goal) <= _MATCH for q in current.values())
-            if all(_distance(q, goal) <= math.radians(0.1) for q in current.values()):
-                return
-            self._establish(current, stop)
-            if not near:
-                self._segment(via, stop)
-            self._segment(goal, stop)
+            if resuming or not all(
+                _distance(q, goal) <= math.radians(0.1) for q in current.values()
+            ):
+                self._establish(self._last if resuming else current, stop)
+                if not near:
+                    self._segment(via, stop)
+                self._segment(goal, stop)
+            if resuming:
+                current = self._stationary(hold_stop=stop)
+                if any(_distance(q, goal) > _MATCH for q in current.values()):
+                    raise ArmNotReady("回 HOME 后未稳定在目标位置，已停止影子模式")
+                if not aligned(current["left"], current["right"]):
+                    raise ArmNotReady("回 HOME 后双臂未对齐，已停止影子模式")
+                if stop.is_set():
+                    raise ArmNotReady("回 HOME 已取消")
+                if self._grippers_active:
+                    started = time.monotonic()
+                    self._grippers.resume_after_home()
+                    if time.monotonic() - started >= _TIMEOUT:
+                        raise ArmNotReady("回位后夹爪检查超时")
+                self._start_following(self._last, stop)
 
     def prepare_shadow(self) -> None:
         with self._operation():
@@ -426,15 +462,18 @@ class MotionPair:
             current = self._stationary()
             if not aligned(current["left"], current["right"]):
                 raise ArmNotReady(ALIGNMENT_HINT)
-            self._gravity_load(current["right"])
-            self._establish(current)
-            self._previous = self._measure()["right"]
-            self._began = time.monotonic()
-            self._tick = self._began - _PERIOD
-            self._start = current["right"]
-            self._gain_start = self._gain
-            self._soft = 0.0
-            self._shadow = True
+            self._start_following(current)
+
+    def _start_following(self, target: _Poses, stop: Event | None = None):
+        self._gravity_load(target["right"])
+        self._establish(target, stop)
+        self._previous = self._measure()["right"]
+        self._began = time.monotonic()
+        self._tick = self._began - _PERIOD
+        self._start = target["right"]
+        self._gain_start = self._gain
+        self._soft = 0.0
+        self._shadow = True
 
     def step(self) -> None:
         with self._operation():
@@ -486,9 +525,11 @@ class MotionPair:
                 return
             self._shadow = False
             self._close_grippers()
-            q = self._measure()
-            for i in range(1, 51):
-                now = time.monotonic()
-                soft = self._soft * (1 - _smooth(i / 50))
-                self._drive(q, kp=10 - 8.5 * soft, kd=0.8 - 0.5 * soft)
-                self._pause(now)
+            self._restore_hold(self._measure())
+
+    def _restore_hold(self, target: _Poses, stop: Event | None = None):
+        for i in range(1, 51):
+            now = time.monotonic()
+            soft = self._soft * (1 - _smooth(i / 50))
+            self._drive(target, kp=10 - 8.5 * soft, kd=0.8 - 0.5 * soft, stop=stop)
+            self._pause(now)

@@ -14,6 +14,8 @@ export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
 
 [配置解析](../../src/vla_datacenter/configs/gripper.py) 将有效配置映射到采集状态中的 `shadow.gripper_configured`、`gripper_mode`（off、observe、follow、invalid）、`gripper_managed` 和 `gripper_spring`。这些字段描述配置，读取不接触设备。每次启动影子模式都加载配置，在打开夹爪前复核配置一致性，本次运行沿用启动时的配置副本。独立回 HOME 不创建夹爪对象。
 
+跟随中回 HOME 由 `pause_for_home()` 核验配置、反馈时效和静止对位，托管左爪卸力后两次回读确认。保留上次目标、排他串口和现有右臂 SDK 连接，暂停期间不发夹爪位置或回弹指令。回位后 `resume_after_home()` 核验配置和实测开度，检查目标是否被改写。首次 `step()` 重新开始 5 秒只读对位。任何一次检查失败都终止任务，不重新打开设备。
+
 | 字段 | 2080 的值与含义 |
 | --- | --- |
 | `port`、`servo_id` | 固定 USB by-id 链接，单播 ID 1，1 Mbaud，型号寄存器 2825 的 ST3215 位置模式 |

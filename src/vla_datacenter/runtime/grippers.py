@@ -55,27 +55,34 @@ class GripperPair:
         self.follower = follower
         self._config = config
         self._devices: ExitStack | None = None
+        self._reset()
+
+    def _reset(self, *, goal: int | None = None) -> None:
         self._snapshot: dict = {}
         self._started = None
         self._last = 0.0
         self._last_step = 0.0
         self._restarted = False
-        self._goal = self._aligned_target = None
+        self._goal = goal
+        self._aligned_target = None
         self._engaged = False
+        self._paused = False
+        self._ready = False
         self._anchor: int | None = None
         self._lag_since: float | None = None
 
     @property
     def ready(self) -> bool:
-        return self._devices is not None and (
-            not self._config.manage_follower or self._engaged
-        )
+        return self._ready
+
+    def _check_config(self) -> None:
+        if self._config != load_gripper_config():
+            raise RuntimeError("夹爪配置已变更，请重新连接双臂")
 
     def open(self) -> None:
         if self._devices is not None:
             raise RuntimeError("夹爪已经打开")
-        if self._config != load_gripper_config():
-            raise RuntimeError("夹爪配置已变更，请重新连接双臂")
+        self._check_config()
         try:
             self._devices = ExitStack()
             self._devices.enter_context(open_devices(self.master, self.follower))
@@ -92,18 +99,47 @@ class GripperPair:
 
     def close(self) -> None:
         devices, self._devices = self._devices, None
-        self._snapshot = {}
-        self._started = self._goal = self._aligned_target = None
-        self._restarted = False
-        self._engaged = False
-        self._anchor = None
-        self._lag_since = None
+        self._reset()
         if devices is not None:
             devices.close()
+
+    def pause_for_home(self) -> None:
+        if not self.ready:
+            raise RuntimeError("夹爪未就绪，不能暂停跟随回 HOME")
+        try:
+            self._check_config()
+            if not 0 <= time.monotonic() - self._last <= _STALE:
+                raise RuntimeError("夹爪控制周期超时")
+            self._sample(aligned=True)
+            if self._engaged:
+                self.follower.release()
+                self.master.check()
+                if not 0 <= time.time() - self._snapshot["master_timestamp"] <= _STALE:
+                    raise RuntimeError("左夹爪卸力后主端反馈已过期")
+            # 保留排他连接和上次目标，恢复时仍能识别回位期间的外部改写。
+            self._reset(goal=self._goal)
+            self._paused = True
+        except BaseException:
+            self.close()
+            raise
+
+    def resume_after_home(self) -> None:
+        if not self._paused:
+            raise RuntimeError("夹爪未暂停，不能恢复跟随")
+        try:
+            self._check_config()
+            # SDK 持续接收反馈。此处只读一次，首次 step 再开始完整对位计时。
+            self._sample(aligned=True)
+            self._paused = False
+        except BaseException:
+            self.close()
+            raise
 
     def step(self) -> dict:
         if self._devices is None:
             raise RuntimeError("夹爪未连接")
+        if self._paused:
+            raise RuntimeError("回 HOME 期间夹爪已暂停")
         try:
             entered = time.monotonic()
             self.master.check()
@@ -138,7 +174,9 @@ class GripperPair:
                     _log.warning("夹爪尚未使能，重新检查静止对位，%s", timing)
                 if gap < _PERIOD:
                     return dict(self._snapshot)
-            self._sample(aligned=now - self._started < _SETTLE)
+            aligned = now - self._started < _SETTLE
+            self._sample(aligned=aligned)
+            self._ready = not aligned
             return dict(self._snapshot)
         except BaseException:
             self.close()
@@ -199,7 +237,11 @@ class GripperPair:
                 if not state.enabled:
                     raise RuntimeError("左夹爪未使能，已停止跟随")
                 command = self._follow(target, state, aligned, ready)
-            if spring and not aligned and self.ready:
+            if (
+                spring
+                and not aligned
+                and (not self._config.manage_follower or self._engaged)
+            ):
                 # 只在左端已经确认接管后回弹，左端目标始终来自实测角度。
                 self.master.spring(spring.command_deg, spring.force_n, ready)
         self._last = start
@@ -286,6 +328,7 @@ class GripperPair:
         if aligned:
             if (
                 state.moving
+                or state.speed
                 or abs(state.position - target) > 10
                 or abs(state.position - state.goal) > _DELTA
             ):

@@ -78,6 +78,7 @@ class CollectionRuntime:
     def state(self):
         with self._lock:
             rec = self._record
+            shadow_home = self._home is not None and self._shadow == "on"
             if rec:
                 state, text = (
                     ("stopping", "正在保存") if rec.closing else ("recording", "采集中")
@@ -100,8 +101,10 @@ class CollectionRuntime:
                 "shadow": {
                     "state": self._shadow,
                     **gripper_status(),
-                    "msg": _SHADOW[self._shadow],
-                    "busy": self._shadow in ("starting", "stopping"),
+                    "msg": "正在回 HOME，暂停跟随"
+                    if shadow_home
+                    else _SHADOW[self._shadow],
+                    "busy": shadow_home or self._shadow in ("starting", "stopping"),
                 },
                 "control": self._controls(),
                 "preview": self.cameras.status(),
@@ -123,7 +126,7 @@ class CollectionRuntime:
         finally:
             self._commands.release()
 
-    def action(self, name, session, confirmed, revision=None):
+    def action(self, name, session, confirmed, revision=None, resume_shadow=False):
         with self._command_slot():
             with self._lock:
                 if self._closed:
@@ -134,8 +137,8 @@ class CollectionRuntime:
                     raise Conflict("HOME 版本参数不符合要求")
                 if session != (self._record.id if self._record else None):
                     raise Conflict("采集会话已变化，请刷新后重试")
-                if name == "return_home" and self._shadow != "off":
-                    raise Conflict("请先停止影子模式，再回 HOME")
+                if resume_shadow and name != "return_home":
+                    raise Conflict("只有回 HOME 可请求恢复影子模式")
                 if name == "stop":
                     if not self._record or self._record.closing:
                         raise Conflict("没有可停止的采集")
@@ -154,6 +157,10 @@ class CollectionRuntime:
                     self._halt.set()
                     return
                 if name in ("shadow_on", "return_home"):
+                    if name == "return_home" and resume_shadow != (
+                        self._shadow == "on"
+                    ):
+                        raise Conflict("影子模式与回位确认不符，请重新确认")
                     self._request_motion(name, revision)
                     return
                 if name == "start":
@@ -177,7 +184,7 @@ class CollectionRuntime:
         elif any(arm["held"] is not False for arm in self._controls().values()):
             raise Conflict("双臂控制锁被占用或无法核实")
 
-    def _require_ready(self, *, align: bool = False):
+    def _require_ready(self, *, align: bool = False, stationary: bool = False):
         # 请求时重新被动采样，不能依赖浏览器上次展示的状态。
         snapshots = {}
         labels = {"left": "左臂", "right": "右臂"}
@@ -194,6 +201,11 @@ class CollectionRuntime:
         for side, sample in snapshots.items():
             if issue := startup_issue(sample):
                 raise Conflict(f"{labels[side]}{issue}")
+            if stationary and any(
+                j.velocity_rad_s is None or not abs(j.velocity_rad_s) <= 0.02
+                for j in sample.joints
+            ):
+                raise Conflict(f"请等待{labels[side]}静止且速度反馈正常再回 HOME")
         if align and not aligned(
             tuple(j.position_rad for j in snapshots["left"].joints),
             tuple(j.position_rad for j in snapshots["right"].joints),
@@ -219,7 +231,11 @@ class CollectionRuntime:
             self._record = None
 
     def _request_motion(self, name, revision):
-        if self._motion:
+        following = name == "return_home" and self._shadow == "on"
+        if following:
+            if not self._motion or not self._motion.is_alive() or self._halt.is_set():
+                raise Conflict("影子任务已变化，请重新确认")
+        elif self._motion:
             raise Conflict("已经在执行运动任务")
         self._check_locks()
         home = None
@@ -227,7 +243,12 @@ class CollectionRuntime:
             home = get_home()
             if home.revision != revision:
                 raise Conflict("HOME 已更改，请重新确认")
-            self._require_ready()
+            self._require_ready(stationary=following)
+            if following:
+                # 只向已持锁的运动线程交付一次请求，整个回位期间保持忙态。
+                self._home = home
+                self._error = None
+                return
         else:
             self._require_ready(align=True)
             if gripper_status()["gripper_mode"] == "invalid":
@@ -251,11 +272,16 @@ class CollectionRuntime:
             raise
         self._error = None
 
-    def _return_home(self, pair, home: HomeSnapshot):
+    def _return_home(self, pair, home: HomeSnapshot, *, resume_shadow=False):
         # 连接和固件确认需要时间。发给驱动前再次核对操作员看到的版本。
         if home.revision != get_home().revision:
             raise Conflict("连接期间 HOME 已更改，本次操作已取消")
-        pair.home(home.current.home_deg, home.current.via_deg, self._halt)
+        pair.home(
+            home.current.home_deg,
+            home.current.via_deg,
+            self._halt,
+            resume_shadow=resume_shadow,
+        )
 
     def _run(self, pair: MotionPair, home: HomeSnapshot | None):
         error = None
@@ -290,6 +316,14 @@ class CollectionRuntime:
         pair.prepare_shadow()
         while not self._halt.is_set():
             started = time.monotonic()
+            home = self._home
+            if home is not None:
+                self._owned()
+                self._return_home(pair, home, resume_shadow=True)
+                with self._lock:
+                    self._home = None
+                    self._shadow = "starting"
+                continue
             pair.step()
             if pair.ready and self._shadow == "starting":
                 with self._lock:

@@ -100,6 +100,145 @@ def _check_release(link):
     assert link.writes.count(_DISABLE) == 1
 
 
+def test_home_keeps_connections_and_restarts_full_alignment(station, monkeypatch):
+    link = station.link
+    serial = Mock(return_value=link)
+    monkeypatch.setattr(st3215, "_serial", serial)
+    pair = _settle(station)
+    with pytest.raises(RuntimeError, match="未就绪"):
+        pair.pause_for_home()
+    pair.step()
+    pair.pause_for_home()
+    assert not pair.ready and not link.closed and not link.reg[40]
+    assert link.packets[-3:] == [_DISABLE, _READ_ENABLE, _READ_ENABLE]
+    with pytest.raises(RuntimeError, match="已暂停"):
+        pair.step()
+    station.clock.sleep(8)
+    # 仍在对位容差内，接管时应停在实测位置，不追旧目标或右端位置。
+    link.set_word(56, 2266)
+    link.set_word(67, 2266)
+    pair.resume_after_home()
+    assert not pair.ready and not link.closed
+    with pytest.raises(RuntimeError, match="未暂停"):
+        pair.resume_after_home()
+    for _ in range(125):
+        assert pair.step()["command_count"] is None and not pair.ready
+        station.clock.sleep(0.04)
+    assert link.commands == [2278] and link.writes.count(_DISABLE) == 1
+    assert not link.reg[40]
+    station.robot.move_gripper_deg.assert_called_once()
+    station.clock.sleep(0.01)
+    assert pair.step()["command_count"] is None
+    assert pair.ready and link.reg[40] and link.commands == [2278, 2266]
+    assert station.robot.move_gripper_deg.call_count == 2
+    serial.assert_called_once()
+    assert station.robot.registrations == 1
+    pair.close()
+    assert link.closed and not link.reg[40] and link.writes.count(_DISABLE) == 2
+
+
+def test_home_aborts_when_release_cannot_be_confirmed(station):
+    pair = _settle(station)
+    pair.step()
+    station.link.failure = "stuck_on"
+    with pytest.raises(RuntimeError, match="无法确认左夹爪已卸力"):
+        pair.pause_for_home()
+    assert station.link.closed and not pair.ready
+    assert station.link.writes.count(_DISABLE) == 3
+    assert station.link.commands == [2278]
+    station.robot.move_gripper_deg.assert_called_once()
+
+
+def test_home_aborts_if_feedback_expires_during_release(station):
+    pair = _settle(station)
+    pair.step()
+    write = station.link.write
+
+    def delayed(request):
+        if request[4:-1] == _DISABLE:
+            station.clock.sleep(0.11)
+        return write(request)
+
+    station.link.write = delayed
+    with pytest.raises(RuntimeError, match="反馈已过期"):
+        pair.pause_for_home()
+    _check_release(station.link)
+
+
+def test_home_cannot_take_over_external_enable(station):
+    pair = _settle(station)
+    pair.step()
+    pair.pause_for_home()
+    station.link.reg[40] = 1
+    with pytest.raises(RuntimeError, match="控制归属"):
+        pair.resume_after_home()
+    assert station.link.closed and station.link.reg[40] == 1
+    assert station.link.writes.count(_DISABLE) == 1
+    assert station.link.commands == [2278]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("rest", "休止位"),
+        ("offset", "对位|对齐开度"),
+        ("goal", "改写"),
+        ("config", "配置已变更"),
+        ("lock", "失锁"),
+        ("stale", "反馈过期"),
+    ],
+)
+def test_home_requires_fresh_aligned_pair(station, resume, fault, reason):
+    pair = _settle(station)
+    pair.step()
+    if resume:
+        pair.pause_for_home()
+        station.clock.sleep(8)
+    if fault == "rest":
+        station.robot.msg.value = 60
+    elif fault == "offset":
+        station.link.set_word(56, 2200)
+        station.link.set_word(67, 2200)
+    elif fault == "goal":
+        station.link.set_word(42, 2279)
+    elif fault == "config":
+        station.config.pop("master_spring")
+        station.path.write_text(json.dumps(station.config))
+    elif fault == "lock":
+        station.robot.locked = False
+    elif fault == "stale":
+        station.robot.delay = 0.11
+    with pytest.raises(RuntimeError, match=reason):
+        if resume:
+            pair.resume_after_home()
+        else:
+            pair.pause_for_home()
+    assert not pair.ready and station.link.closed
+    assert station.link.commands == [2278]
+    assert station.link.writes.count(_DISABLE) == 1
+    station.robot.move_gripper_deg.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["observe", "follow"])
+def test_home_never_switches_unmanaged_torque(rig, mode):
+    if mode == "observe":
+        rig.config.update(mode=mode, calibration=None)
+        rig.link.reg[40] = 0
+    pair = rig.settled()
+    assert pair.ready
+    pair.pause_for_home()
+    rig.clock.sleep(6)
+    pair.resume_after_home()
+    assert not pair.ready
+    for _ in range(127):
+        pair.step()
+        rig.clock.sleep(0.04)
+    assert pair.ready
+    pair.close()
+    assert all(request[4] == 2 for request in rig.link.requests)
+
+
 @pytest.mark.parametrize(
     ("goal", "angle", "target"), [(2279, 58, 2281), (2278, 54, 2275), (2060, 54, 2275)]
 )

@@ -91,13 +91,15 @@ class ST3215Gripper:
             return
         try:
             if self._must_release:
-                self._release()
+                self.release()
         finally:
             link, self._link = self._link, None
             self._must_release = False
             link.close()
 
-    def _release(self) -> None:
+    def release(self) -> None:
+        if self._link is None or not self._must_release:
+            raise RuntimeError("未接管左夹爪，不能卸力")
         # 本次连接发过可能使能的指令才允许卸力。CAN 故障时仍持有排他串口，
         # 只允许关力矩和回读，任何位置指令都不得重发。
         for _ in range(3):
@@ -109,9 +111,11 @@ class ST3215Gripper:
                 if all(
                     self._request(2, bytes((40, 1)), 1) == bytes((0,)) for _ in range(2)
                 ):
+                    self._must_release = False
                     return
             except (RuntimeError, OSError):
                 continue
+        self._must_release = False  # 三次均未确认，关闭连接时不再重复这组指令。
         raise RuntimeError("无法确认左夹爪已卸力，请立即核对现场")
 
     def _request(
