@@ -6,7 +6,6 @@ import stat
 import struct
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 
 from .base import ServoState
@@ -70,12 +69,14 @@ class ST3215Gripper:
         *,
         follow: bool,
         managed: bool = False,
+        position_enables_torque: bool = False,
     ):
         self._port = port
         self._id = servo_id
         self._check = check
         self._follow = follow
         self._managed = managed
+        self._position_enables_torque = position_enables_torque
         self._must_release = False
         self._link = None
 
@@ -97,7 +98,7 @@ class ST3215Gripper:
             link.close()
 
     def _release(self) -> None:
-        # 本次连接发过使能才允许卸力。CAN 故障时仍持有排他串口，
+        # 本次连接发过可能使能的指令才允许卸力。CAN 故障时仍持有排他串口，
         # 只允许关力矩和回读，任何位置指令都不得重发。
         for _ in range(3):
             try:
@@ -132,7 +133,12 @@ class ST3215Gripper:
             self._check()
         if ready is not None:
             ready()
-        if self._link.in_waiting or self._link.write(packet) != len(packet):
+        if self._link.in_waiting:
+            raise RuntimeError("从夹爪串口存在额外数据")
+        if self._managed and opcode == 3 and not releasing:
+            # ST3215 写目标也可能打开力矩。即使写入超时或应答丢失，退出时仍需卸力。
+            self._must_release = True
+        if self._link.write(packet) != len(packet):
             raise RuntimeError("从夹爪串口存在额外数据或发送失败")
         reply = self._link.read(size + 6)
         if reply.startswith(packet[:6]):  # 部分半双工转换器回显请求
@@ -199,32 +205,27 @@ class ST3215Gripper:
             raise RuntimeError("不允许接管左夹爪")
         if state.enabled or state.feedback_goal != state.position:
             raise RuntimeError("左夹爪已使能或反馈目标与位置不符")
-        if state.goal != state.position:
-            # 卸力后手动对位可能留下旧目标。只同步到当前实测位置，
-            # 不在接管过程中追踪主端。写完必须回读确认仍然静止、卸力。
-            self.move(state.position, ready)
-            actual = self.read()
-            unchanged = replace(
-                state,
-                goal=state.position,
-                voltage=actual.voltage,
-                temperature=actual.temperature,
-            )
-            if (
-                actual != unchanged
-                or not 11.7 <= actual.voltage <= 13
-                or not 15 <= actual.temperature <= 41
-                or abs(actual.voltage - state.voltage) > 0.11
-                or abs(actual.temperature - state.temperature) > 1
-            ):
-                raise RuntimeError("左夹爪原位目标未确认或状态已变化")
 
-        def before_enable():
+        def read_hold() -> ServoState:
             ready()
-            # 即使使能应答丢失，关闭链路时也需核对卸力。
-            self._must_release = True
+            sample = self.read()
+            sample.check_hold(state, require_enabled=False)
+            return sample
 
-        self._request(3, bytes((40, 1)), 0, before_enable)
+        if self._position_enables_torque or state.goal != state.position:
+            # 2080 只用一次原位写入接管。其他设备有旧目标时也先同步。
+            self.move(state.position, ready)
+            # 2080 实测首帧仍卸力，次帧才使能。该型号写过位置后只读确认。
+            for _ in range(2):
+                if read_hold().enabled:
+                    return
+            if self._position_enables_torque:
+                # 即使反馈滞后也不补发使能，运行层最后一帧必须确认使能。
+                return
+
+        self._request(3, bytes((40, 1)), 0, ready)
+        # 使能位也可能滞后一帧。运行层随后独立回读，必须已使能才允许回弹。
+        read_hold()
 
     def move(self, position: int, ready: Callable[[], None]):
         # RAM 41..47 为加速度、目标位置、时间和速度。没有通用写寄存器接口。

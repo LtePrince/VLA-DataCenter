@@ -21,6 +21,8 @@ _READ_STATE = bytes((2, 3, 68))
 
 class ManagedLink(Link):
     failure = None
+    auto_enable = True
+    after_position = None
 
     def __init__(self):
         super().__init__()
@@ -37,8 +39,13 @@ class ManagedLink(Link):
     def write(self, request):
         if request[5] != 40:
             size = super().write(request)
-            if request[4] == 3 and self.failure == "goal_ignored":
-                self.set_word(42, 2279)
+            if request[4] == 3:
+                if self.auto_enable:
+                    self.reg[40] = 1
+                if self.failure == "goal_ignored":
+                    self.set_word(42, 2279)
+                if self.after_position:
+                    self.after_position()
             return size
         assert request[:3] == b"\xff\xff\x01"
         assert sum(request[2:]) % 256 == 255 and len(request) == request[3] + 4
@@ -107,13 +114,12 @@ def test_enable_in_place_then_follow(station, goal, angle, target):
     assert state["master_status"] == 0x40
     station.robot.move_gripper_deg.assert_called_once_with(63.985, force=0.3)
     assert state["command_count"] is None
-    expected = [2278] if goal != 2278 else []
+    expected = [2278]
     assert link.commands == expected
     assert link.reg[40] == 1
-    assert link.writes[-1] == _ENABLE
+    assert len(link.writes) == 1
+    assert _ENABLE not in link.writes
     assert link.packets[-1] == _READ_STATE
-    if expected:
-        assert link.packets[link.packets.index(_ENABLE) - 1] == _READ_STATE
     station.clock.sleep(0.04)
     pair.step()
     assert link.commands == expected
@@ -151,23 +157,210 @@ def test_fault_after_engagement_releases_follower(station, reason):
 
 @pytest.mark.parametrize("error", ["ignored", "no_ack"])
 def test_uncertain_enable_is_not_retried_and_releases(station, error):
+    station.config.pop("position_enables_torque")
+    station.link.set_word(42, 2278)
     pair = _settle(station)
     station.link.failure = error
     with pytest.raises(RuntimeError):
         pair.step()
     assert station.link.writes.count(_ENABLE) == 1
     station.robot.move_gripper_deg.assert_not_called()
-    assert station.link.commands == [2278]
+    assert not station.link.commands
     _check_release(station.link)
 
 
 def test_unconfirmed_hold_prevents_enable(station):
     pair = _settle(station)
     station.link.failure = "goal_ignored"
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="目标应为 2278，回读 2279"):
         pair.step()
     assert station.link.closed and station.link.commands == [2278]
-    assert len(station.link.writes) == 1
+    assert _ENABLE not in station.link.writes
+    _check_release(station.link)
+
+
+@pytest.mark.parametrize("auto_enable", [True, False])
+def test_position_write_may_enable_without_a_second_command(station, auto_enable):
+    link = station.link
+    link.auto_enable = auto_enable
+    if not auto_enable:
+        station.config.pop("position_enables_torque")
+    link.set_word(56, 2266)
+    link.set_word(67, 2266)
+    pair = _settle(station)
+    link.after_position = lambda: link.set_word(69, 0x8004)
+    state = pair.step()
+    assert state["follower_enabled"] and state["follower_goal"] == 2266
+    assert pair.ready and state["command_count"] is None
+    assert link.commands == [2266]
+    assert link.writes.count(_ENABLE) == int(not auto_enable)
+    if auto_enable:
+        assert link.packets[-2:] == [_READ_STATE, _READ_STATE]
+    station.robot.move_gripper_deg.assert_called_once_with(63.985, force=0.3)
+    pair.close()
+    _check_release(link)
+
+
+@pytest.mark.parametrize(
+    ("goal", "auto_enable"), [(2279, True), (2266, True), (2266, False)]
+)
+def test_delayed_torque_bit_after_one_valid_unloaded_frame(station, goal, auto_enable):
+    # 2080 现场原位写入：首帧仍未使能、电流 1→0，次帧报告使能。
+    link = station.link
+    link.set_word(56, 2266)
+    link.set_word(67, 2266)
+    link.set_word(42, goal)
+    if not auto_enable:
+        station.config.pop("position_enables_torque")
+    link.set_word(69, 1)
+    pair = _settle(station)
+    previous = link.write
+
+    def delayed(request):
+        size = previous(request)
+        if request[4] == 3 and request[5:7] != bytes((40, 0)):
+            link.reg[40] = 0
+            link.set_word(69, 0)
+            link.on_read = enable_next_frame
+        return size
+
+    def enable_next_frame():
+        link.on_read = None
+        link.reg[40] = 1
+
+    link.write = delayed
+    snapshot = pair.step()
+    assert snapshot["follower_enabled"] and snapshot["follower_count"] == 2266
+    assert pair.ready and len(link.writes) == 1
+    if auto_enable:
+        assert link.commands == [2266] and _ENABLE not in link.writes
+    else:
+        assert link.writes == [_ENABLE]
+    station.robot.move_gripper_deg.assert_called_once_with(63.985, force=0.3)
+    pair.close()
+    _check_release(link)
+
+
+def test_wait_for_torque_bit_cannot_bypass_freshness(station):
+    pair = _settle(station)
+    link = station.link
+
+    def arm_delay():
+        link.on_read = lambda: station.clock.sleep(0.04)
+
+    link.after_position = arm_delay
+    with pytest.raises(RuntimeError, match="过期"):
+        pair.step()
+    assert link.commands == [2278] and _ENABLE not in link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+    _check_release(link)
+
+
+@pytest.mark.parametrize("result", ["late", "missing", "stale"])
+def test_no_extra_enable_when_both_initial_frames_show_torque_off(station, result):
+    link = station.link
+    link.auto_enable = False
+    pair = _settle(station)
+    reads = 0
+
+    def delay():
+        nonlocal reads
+        reads += 1
+        if reads == 2 and result != "missing":
+            link.reg[40] = 1
+        if reads == 3 and result == "stale":
+            station.clock.sleep(0.04)
+
+    link.after_position = lambda: setattr(link, "on_read", delay)
+    if result == "late":
+        pair.step()
+        assert pair.ready
+        pair.close()
+    else:
+        with pytest.raises(RuntimeError, match="未确认使能|过期"):
+            pair.step()
+        station.robot.move_gripper_deg.assert_not_called()
+    assert reads == 3 and link.commands == [2278] and _ENABLE not in link.writes
+    _check_release(link)
+
+
+@pytest.mark.parametrize(
+    ("address", "value", "reason"),
+    [
+        (42, 2279, "目标应为"),
+        (48, 199, "限矩"),
+        (31, 1, "零点偏移"),
+        (9, 1, "下限"),
+        (11, 4094, "上限"),
+        (56, 2280, "实测"),
+        (67, 2276, "反馈目标"),
+        (58, 1, "速度"),
+        (66, 1, "移动标志"),
+        (60, 31, "负载"),
+        (69, 0x801F, "电流"),
+        (62, 120, "电压"),
+        (63, 37, "温度"),
+    ],
+)
+def test_auto_enable_rejects_unsafe_readback(station, address, value, reason):
+    pair = _settle(station)
+    link = station.link
+    link.auto_enable = True
+
+    def change():
+        if address in (62, 63, 66):
+            link.reg[address] = value
+        else:
+            link.set_word(address, value)
+
+    link.after_position = change
+    with pytest.raises(RuntimeError, match=reason) as err:
+        pair.step()
+    assert "接管前" in err.value.__notes__[0] and "回读" in err.value.__notes__[0]
+    assert link.commands == [2278] and _ENABLE not in link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+    _check_release(link)
+
+
+@pytest.mark.parametrize("fault", ["ack", "write", "lock", "stale", "disabled"])
+def test_auto_enable_uncertainty_always_releases(station, fault):
+    pair = _settle(station)
+    link = station.link
+    link.auto_enable = True
+
+    def disrupt():
+        if fault == "ack":
+            link.pending = b""
+        if fault == "write":
+            raise OSError("write timeout")
+        if fault == "lock":
+            station.robot.locked = False
+        if fault == "stale":
+            station.clock.sleep(0.04)
+        if fault == "disabled":
+            # 第一帧已使能，第二帧使能位消失。
+            link.on_read = lambda: link.reg.__setitem__(40, 0)
+
+    link.after_position = disrupt
+    with pytest.raises((RuntimeError, OSError)):
+        pair.step()
+    assert link.commands == [2278] and _ENABLE not in link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+    _check_release(link)
+
+
+@pytest.mark.parametrize(("address", "value"), [(69, 5), (60, 1), (56, 2277)])
+def test_explicit_enable_still_requires_unloaded_at_target(station, address, value):
+    station.link.auto_enable = False
+    station.config.pop("position_enables_torque")
+    pair = _settle(station)
+    link = station.link
+    link.after_position = lambda: link.set_word(address, value)
+    with pytest.raises(RuntimeError, match="原位接管失败"):
+        pair.step()
+    assert _ENABLE not in link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+    _check_release(link)
 
 
 def test_unconfirmed_release_is_reported(station):
@@ -178,6 +371,38 @@ def test_unconfirmed_release_is_reported(station):
         pair.close()
     assert station.link.closed and not pair.ready
     assert station.link.packets[-2:] == [_DISABLE, _READ_ENABLE]
+
+
+def test_late_torque_enable_after_failed_write_is_caught_by_release(station):
+    pair = _settle(station)
+    link = station.link
+    previous = link.write
+
+    def delayed(request):
+        size = previous(request)
+        if (
+            link.packets[-2:] == [_DISABLE, _READ_ENABLE]
+            and link.writes.count(_DISABLE) == 1
+        ):
+            link.reg[40] = 1  # 第一次回读后力矩再次开启
+        return size
+
+    link.write = delayed
+    link.after_position = lambda: setattr(link, "pending", b"")
+    with pytest.raises(RuntimeError, match="响应超时"):
+        pair.step()
+    assert link.closed and not link.reg[40]
+    assert link.commands == [2278] and link.writes.count(_DISABLE) == 2
+    assert _ENABLE not in link.writes
+    assert link.packets[-3:] == [_DISABLE, _READ_ENABLE, _READ_ENABLE]
+    station.robot.move_gripper_deg.assert_not_called()
+
+
+def test_position_enable_requires_managed_left(station):
+    station.config["manage_follower"] = False
+    with pytest.raises(ValueError, match="托管左夹爪"):
+        station.make()
+    assert not station.link.requests
 
 
 @pytest.mark.parametrize(
@@ -350,7 +575,8 @@ def test_preflight_gap_restarts_full_read_only_check_once(station, caplog):
     station.robot.move_gripper_deg.assert_not_called()
     station.clock.sleep(0.05)
     pair.step()
-    assert pair.ready and station.link.writes.count(_ENABLE) == 1
+    assert pair.ready and station.link.commands == [2278]
+    assert _ENABLE not in station.link.writes
     pair.close()
     _check_release(station.link)
 

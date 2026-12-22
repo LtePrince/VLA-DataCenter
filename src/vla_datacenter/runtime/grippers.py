@@ -42,6 +42,7 @@ def create_gripper_pair(
         master.check,
         follow=config.mode == "follow",
         managed=config.manage_follower,
+        position_enables_torque=config.position_enables_torque,
     )
     return GripperPair(master, follower, config)
 
@@ -185,23 +186,14 @@ class GripperPair:
                 self._check_unloaded(state, target)
                 if not aligned:
                     self.follower.engage(state, ready)
+                    ready()
                     self._goal = state.position
-                    torque = state.torque
+                    before = state
                     state = self.follower.read()
                     sampled_at = time.time()
+                    state.check_hold(before, require_enabled=True)
                     self._validate_follower(cal, state)
                     ready()
-                    if (
-                        not state.enabled
-                        or state.torque != torque
-                        or state.moving
-                        or state.speed
-                        or state.load > 30
-                        or abs(state.current) > 30
-                        or abs(state.position - self._goal) > 1
-                        or abs(state.feedback_goal - self._goal) > 1
-                    ):
-                        raise RuntimeError("左夹爪使能后原位或负载异常")
                     self._engaged = True
             else:
                 if not state.enabled:

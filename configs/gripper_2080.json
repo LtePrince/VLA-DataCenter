@@ -3,6 +3,7 @@
   "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5AB0179833-if00",
   "servo_id": 1,
   "manage_follower": true,
+  "position_enables_torque": true,
   "master_spring": {
     "command_deg": 63.985,
     "rest_deg": 56.49,

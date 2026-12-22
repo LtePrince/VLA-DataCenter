@@ -32,6 +32,50 @@ class ServoState:
     current: int = 0
     feedback_goal: int = 0
 
+    def check_hold(self, before: "ServoState", *, require_enabled: bool) -> None:
+        """核对接管时的原位回读。目标必须精确匹配，测量量按使能状态检查。"""
+
+        def reject(detail: str) -> None:
+            error = RuntimeError(f"左夹爪原位接管失败，{detail}")
+            error.add_note(f"接管前 {before}，回读 {self}")
+            raise error
+
+        target = before.position
+        if self.goal != target:
+            reject(f"目标应为 {target}，回读 {self.goal}")
+        if require_enabled and not self.enabled:
+            reject("未确认使能")
+        for name, old, new in (
+            ("限矩", before.torque, self.torque),
+            ("零点偏移", before.offset, self.offset),
+            ("下限", before.low, self.low),
+            ("上限", before.high, self.high),
+        ):
+            if old != new:
+                reject(f"{name}从 {old} 变为 {new}")
+        if not 11.7 <= self.voltage <= 13 or abs(self.voltage - before.voltage) > 0.11:
+            reject(f"电压从 {before.voltage} 变为 {self.voltage} V")
+        if (
+            not 15 <= self.temperature <= 41
+            or abs(self.temperature - before.temperature) > 1
+        ):
+            reject(f"温度从 {before.temperature} 变为 {self.temperature} °C")
+        if self.moving or self.speed:
+            reject(f"夹爪未静止，移动标志 {int(self.moving)}，速度 {self.speed}")
+        # 仍卸力时，必须确认目标与实测完全一致才能显式使能。
+        tolerance = 1 if self.enabled else 0
+        if (
+            abs(self.position - target) > tolerance
+            or abs(self.feedback_goal - target) > tolerance
+        ):
+            reject(
+                f"目标 {target}，实测 {self.position}，反馈目标 {self.feedback_goal}"
+            )
+        if self.load > (30 if self.enabled else 0) or abs(self.current) > (
+            30 if self.enabled else 4
+        ):
+            reject(f"负载 {self.load}，电流读数 {self.current}，超过接管限制")
+
 
 @runtime_checkable
 class Gripper[State](DeviceDriver, Protocol):

@@ -85,6 +85,7 @@ class GripperConfig(BaseModel):
     servo_id: int = Field(ge=1, le=253)
     calibration: Calibration | None = None
     manage_follower: bool = False
+    position_enables_torque: bool = False
     master_spring: MasterSpring | None = None
 
     @model_validator(mode="after")
@@ -93,6 +94,8 @@ class GripperConfig(BaseModel):
             raise ValueError("夹爪跟随需要独立标定")
         if self.mode != "follow" and (self.manage_follower or self.master_spring):
             raise ValueError("观察模式不允许控制夹爪")
+        if self.position_enables_torque and not self.manage_follower:
+            raise ValueError("位置写入使能仅适用于托管左夹爪")
         if self.master_spring:
             rest = self.master_spring.rest_deg
             if (
