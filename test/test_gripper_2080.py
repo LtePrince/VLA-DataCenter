@@ -172,19 +172,14 @@ def test_home_aborts_when_release_cannot_be_confirmed(station):
     station.robot.move_gripper_deg.assert_called_once()
 
 
-def test_home_aborts_if_feedback_expires_during_release(station):
+def test_home_does_not_sample_stale_feedback_before_releasing(station):
     pair = _settle(station)
     pair.step()
-    write = station.link.write
-
-    def delayed(request):
-        if request[4:-1] == _DISABLE:
-            station.clock.sleep(0.11)
-        return write(request)
-
-    station.link.write = delayed
-    with pytest.raises(RuntimeError, match="反馈已过期"):
-        pair.pause_for_home()
+    station.clock.sleep(0.11)
+    start = len(station.link.packets)
+    pair.pause_for_home()
+    assert station.link.packets[start:] == [_DISABLE, _READ_ENABLE, _READ_ENABLE]
+    pair.close()
     _check_release(station.link)
 
 
@@ -193,8 +188,9 @@ def test_home_cannot_take_over_external_enable(station):
     pair.step()
     pair.pause_for_home()
     station.link.reg[40] = 1
+    pair.resume_after_home()
     with pytest.raises(RuntimeError, match="控制归属"):
-        pair.resume_after_home()
+        pair.step()
     assert station.link.closed and station.link.reg[40] == 1
     assert station.link.writes.count(_DISABLE) == 1
     assert station.link.commands == [2278]
@@ -212,7 +208,7 @@ def test_home_cannot_take_over_external_enable(station):
         ("stale", "反馈过期"),
     ],
 )
-def test_home_requires_fresh_aligned_pair(station, resume, fault, reason):
+def test_only_resumed_shadow_checks_alignment(station, resume, fault, reason):
     pair = _settle(station)
     pair.step()
     if resume:
@@ -232,11 +228,12 @@ def test_home_requires_fresh_aligned_pair(station, resume, fault, reason):
         station.robot.locked = False
     elif fault == "stale":
         station.robot.delay = 0.11
+    if not resume:
+        pair.pause_for_home()
+    assert not station.link.reg[40]
+    pair.resume_after_home()
     with pytest.raises(RuntimeError, match=reason):
-        if resume:
-            pair.resume_after_home()
-        else:
-            pair.pause_for_home()
+        pair.step()
     assert not pair.ready and station.link.closed
     assert station.link.commands == [2278]
     assert station.link.writes.count(_DISABLE) == 1

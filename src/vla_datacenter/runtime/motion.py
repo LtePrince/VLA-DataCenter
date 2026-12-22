@@ -9,7 +9,6 @@ from time import thread_time
 from typing import Final
 
 from vla_datacenter.configs import ArmConfig, Side, get_arms
-from vla_datacenter.configs.gripper import load_gripper_config
 from vla_datacenter.drivers.arm import (
     MARGIN_DEG,
     Arm,
@@ -18,7 +17,11 @@ from vla_datacenter.drivers.arm import (
     create_arm,
 )
 from vla_datacenter.drivers.arm.control import ControlLease, control_session
-from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
+from vla_datacenter.runtime.grippers import (
+    GripperPair,
+    create_gripper_pair,
+    open_home_release,
+)
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
@@ -112,19 +115,6 @@ class MotionPair:
     def gripper_snapshot(self) -> dict | None:
         snapshot = self._gripper_sample
         return None if snapshot is None else dict(snapshot)
-
-    def _open_grippers(self, *, for_home: bool = False):
-        if for_home:
-            config = load_gripper_config()
-            if config is None or not config.open_on_start:
-                return
-        if self._grippers is None:
-            self._grippers = create_gripper_pair(self._arms["right"], self._verify)
-        if for_home and (self._grippers is None or not self._grippers.open_on_start):
-            raise ArmNotReady("回位期间夹爪配置已更改")
-        if self._grippers is not None:
-            self._grippers_active = True
-            self._grippers.open()
 
     def _close_grippers(self):
         self._gripper_sample = None
@@ -439,28 +429,8 @@ class MotionPair:
         if since is not None and not 0 <= time.monotonic() - since < _TIMEOUT:
             raise ArmNotReady("回位前双臂控制周期超时")
 
-    def _reset_grippers_for_home(self, stop: Event, *, resuming: bool):
-        """左爪张开并卸力前，持续发送已确认的双臂持位目标。"""
-        last = self._command_starts[0]
-        soft = self._soft if resuming else 0.0
-        self._check_home(stop, last)
-        self._grippers.begin_home_reset(stop.is_set)
-        while True:
-            self._check_home(stop, last)
-            last = time.monotonic()
-            self._drive(self._last, kp=10 - 8.5 * soft, kd=0.8 - 0.5 * soft, stop=stop)
-            self._check_home(stop, last)
-            done = self._grippers.home_reset_step()
-            self._check_home(stop, last)
-            if done and not resuming:
-                self._close_grippers()
-            self._pause(last)
-            if done:
-                self._check_home(stop, last)
-                return
-
     def _home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
-        with self._operation():
+        with self._operation(), ExitStack() as resources:
             goal, via = _angles(home_deg), _angles(via_deg)
             for arm in self._arms.values():
                 arm.validate_target(goal, _MARGIN)
@@ -471,37 +441,22 @@ class MotionPair:
                 self._shadow = False
                 if self._grippers_active:
                     self._gripper_sample = None
-                    if self._grippers.open_on_start is True:
-                        self._reset_grippers_for_home(stop, resuming=True)
-                    else:
-                        self._grippers.pause_for_home()
-                        self._check_home(stop, self._tick)
+                    self._grippers.pause_for_home()
+                    self._check_home(stop, self._tick)
                 # 沿用最后一轮的双臂目标和右臂重力前馈，逐步恢复持位刚度。
                 self._restore_hold(self._last, stop)
+            else:
+                resources.enter_context(
+                    open_home_release(lambda: self._check_home(stop))
+                )
+                self._check_home(stop)
             current = self._stationary(hold_stop=stop if resuming else None)
             self._check_home(stop)
-            if not resuming:
-                self._open_grippers(for_home=True)
-            reset = not resuming and self._grippers_active
-            if reset:
-                self._check_home(stop)
-                # 打开串口、等待右爪新反馈期间双臂尚未接管，先复核静止位置。
-                actual = self._measure()
-                if any(
-                    _distance(q, actual[k]) > math.radians(0.5)
-                    for k, q in current.items()
-                ):
-                    raise ArmNotReady("夹爪连接期间检测到关节移动")
-                self._establish(actual, stop)
-                self._reset_grippers_for_home(stop, resuming=False)
-                current = self._stationary(hold_stop=stop)
-                self._check_home(stop)
             near = all(_distance(q, goal) <= _MATCH for q in current.values())
             if resuming or not all(
                 _distance(q, goal) <= math.radians(0.1) for q in current.values()
             ):
-                if not reset:
-                    self._establish(self._last if resuming else current, stop)
+                self._establish(self._last if resuming else current, stop)
                 if not near:
                     self._segment(via, stop)
                 self._segment(goal, stop)
@@ -514,10 +469,7 @@ class MotionPair:
                 if stop.is_set():
                     raise ArmNotReady("回 HOME 已取消")
                 if self._grippers_active:
-                    started = time.monotonic()
                     self._grippers.resume_after_home()
-                    if time.monotonic() - started >= _TIMEOUT:
-                        raise ArmNotReady("回位后夹爪检查超时")
                 self._start_following(self._last, stop)
 
     def prepare_shadow(self) -> None:
@@ -526,7 +478,11 @@ class MotionPair:
                 raise ArmNotReady("影子模式已启动")
             if self._model is None:
                 self._model = _gravity()
-            self._open_grippers()
+            if self._grippers is None:
+                self._grippers = create_gripper_pair(self._arms["right"], self._verify)
+            if self._grippers is not None:
+                self._grippers_active = True
+                self._grippers.open()
             current = self._stationary()
             if not aligned(current["left"], current["right"]):
                 raise ArmNotReady(ALIGNMENT_HINT)

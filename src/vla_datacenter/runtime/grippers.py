@@ -4,7 +4,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from vla_datacenter.configs.gripper import (
     REST_TOLERANCE_DEG,
@@ -28,6 +28,7 @@ _SAMPLE_BUDGET = 0.035
 _STALE = 0.1
 _MAX_PREFLIGHT_GAP = 0.15  # 与双臂循环时限一致，超出时不能继续等待。
 _log = logging.getLogger(__name__)
+_DRIFT_WINDOW = 0.2  # 卸力后只看短时间内的位置变化，允许被动缓慢回弹。
 _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 静止容差、目标死区和普通模式的步长
 _FEEDBACK_TOLERANCE = 3  # 仅用于使能后的实测读数，不能作为指令余量。
@@ -37,6 +38,24 @@ _OPEN_LEAD = 8  # 自主张开用低速，每轮目标领先实测不超过约 1
 _OPEN_TIMEOUT = 12.0
 _JUMP_DEG = 10.0
 _CATCH_UP_S = 0.1  # 暂停推进左爪目标，等待下一轮实测。不能阻塞双臂线程。
+
+
+@contextmanager
+def open_home_release(check: Callable[[], None]):
+    """独立回 HOME 只连接托管左爪，直接卸力，保留独占串口至回位完成。"""
+    config = load_gripper_config()
+    if not config or not config.manage_follower:
+        yield
+        return
+    follower = ST3215Gripper(
+        config.port, config.servo_id, check, follow=True, managed=True
+    )
+    follower.open()
+    try:
+        follower.release_for_home()
+        yield
+    finally:
+        follower.close()
 
 
 def create_gripper_pair(
@@ -84,6 +103,8 @@ class GripperPair:
         self._paused = False
         self._ready = False
         self._anchor: int | None = None
+        self._unloaded: deque[tuple[float, int]] = deque()
+        self._open_from: int | None = None
         self._lag_since: float | None = None
         self._progress: tuple[float, int] | None = None
         self._jump_from: float | None = None
@@ -100,15 +121,10 @@ class GripperPair:
         self._wait_for_open = False
         self._tighten_next = False
         self._held_contact = False
-        self._home_cancel: Callable[[], bool] | None = None
 
     @property
     def ready(self) -> bool:
         return self._ready
-
-    @property
-    def open_on_start(self) -> bool:
-        return self._config.open_on_start
 
     def _check_config(self) -> None:
         if self._config != load_gripper_config():
@@ -141,58 +157,13 @@ class GripperPair:
             finally:
                 self._diagnostics.flush()
 
-    def begin_home_reset(self, cancelled: Callable[[], bool]) -> None:
-        """独立回位从卸力检查开始，影子内回位沿用已接管的左爪。"""
-        if (
-            self._devices is None
-            or not self.open_on_start
-            or self._paused
-            or self._home_cancel is not None
-            or (self._started is not None and not self.ready)
-        ):
-            raise RuntimeError("当前夹爪状态不允许回 HOME 复位")
-        try:
-            self._check_config()
-            self._home_cancel = cancelled
-            self._check_home_cancelled()
-            self._ready = False
-            if self._engaged:
-                self._opening_since = time.monotonic()
-                self._phase = "opening"
-                self._anchor = None  # 以本次复位的空载位置检查张开方向。
-                self._open_frames = 0
-                self._deep_contact = False
-        except BaseException:
-            self.close()
-            raise
-
-    def _check_home_cancelled(self) -> None:
-        if self._home_cancel is not None and self._home_cancel():
-            raise RuntimeError("回 HOME 已取消")
-
-    def home_reset_step(self) -> bool:
-        """一次采样最多推进一小步，连续确认全开后卸力并保持连接。"""
-        if self._home_cancel is None:
-            raise RuntimeError("尚未开始回 HOME 夹爪复位")
-        self._step(monitor=False)
-        if not self.ready:
-            return False
-        self.pause_for_home()
-        return True
-
     def pause_for_home(self) -> None:
         if not self.ready:
             raise RuntimeError("夹爪未就绪，不能暂停跟随回 HOME")
         try:
-            self._check_config()
-            if not 0 <= time.monotonic() - self._last <= _STALE:
-                raise RuntimeError("夹爪控制周期超时")
-            self._sample(aligned=True)
+            # 回位无需重新接管或对齐。沿用影子连接，仅卸力并确认结果。
             if self._engaged:
                 self.follower.release()
-                self.master.check()
-                if not 0 <= time.time() - self._snapshot["master_timestamp"] <= _STALE:
-                    raise RuntimeError("左夹爪卸力后主端反馈已过期")
             # 保留排他连接和上次目标，恢复时仍能识别回位期间的外部改写。
             self._diagnostics.end_grip()
             self._reset(goal=self._goal)
@@ -204,14 +175,8 @@ class GripperPair:
     def resume_after_home(self) -> None:
         if not self._paused:
             raise RuntimeError("夹爪未暂停，不能恢复跟随")
-        try:
-            self._check_config()
-            # SDK 持续接收反馈。此处只读一次，首次 step 再开始完整对位计时。
-            self._sample(aligned=True)
-            self._paused = False
-        except BaseException:
-            self.close()
-            raise
+        # 第一轮影子跟随才重新采样。回位过程中不读夹爪状态。
+        self._paused = False
 
     def check_before_send(self) -> None:
         """影子周期已延迟时，在首轴发送前补读。正常周期不增加串口请求。"""
@@ -223,8 +188,6 @@ class GripperPair:
         self._step(monitor=True)
 
     def step(self) -> dict:
-        if self._home_cancel is not None:
-            raise RuntimeError("回 HOME 期间夹爪已暂停跟随")
         return self._step(monitor=False)
 
     def _step(self, *, monitor: bool) -> dict:
@@ -233,7 +196,6 @@ class GripperPair:
         if self._paused:
             raise RuntimeError("回 HOME 期间夹爪已暂停")
         try:
-            self._check_home_cancelled()
             entered = time.monotonic()
             self.master.check()
             now = time.monotonic()
@@ -241,6 +203,7 @@ class GripperPair:
             self._last_step = entered
             control = not monitor
             if self._started is None:
+                self._check_config()
                 self._started = now
             else:
                 gap = now - self._last
@@ -265,6 +228,7 @@ class GripperPair:
                     # 原目标和上帧反馈，继续检查是否被移动或被外部改写。
                     self._restarted = True
                     self._started = now
+                    self._unloaded.clear()
                     _log.warning("夹爪尚未使能，重新检查静止对位，%s", timing)
                 if now - self._last_control < _CONTROL_PERIOD:
                     if not (self._engaged and self._config.fast_follow):
@@ -328,7 +292,6 @@ class GripperPair:
             fresh = self._is_new_frame(feedback, aligned=aligned, fast=fast)
 
             def ready():
-                self._check_home_cancelled()
                 if (
                     not 0 <= time.monotonic() - start < _SAMPLE_BUDGET
                     or not 0 <= time.time() - stamp <= _STALE
@@ -363,23 +326,12 @@ class GripperPair:
                     if self._config.open_on_start:
                         self._phase = "opening"
                         self._opening_since = time.monotonic()
+                        self._open_from = before.position
                         self._aligned_target = None
             else:
                 if not state.enabled:
                     raise RuntimeError("左夹爪未使能，已停止跟随")
                 if self._opening_since is not None:
-                    if self._anchor is None:
-                        if (
-                            state.speed
-                            or state.moving
-                            or state.load
-                            or abs(state.goal - state.position) > _DELTA
-                            or state.torque > cal.max_torque_pct * 10
-                        ):
-                            raise RuntimeError(
-                                "回 HOME 前请确认左夹爪空载、静止并松开右爪"
-                            )
-                        self._anchor = state.position
                     self._check_progress(state)
                     command = self._open_follower(
                         state, target, fresh, ready, control=control
@@ -430,6 +382,7 @@ class GripperPair:
                             target,
                             confirmed,
                             ready,
+                            feedback=feedback,
                             contact=contact,
                             limit_changed=changed,
                         )
@@ -453,7 +406,6 @@ class GripperPair:
                 control
                 and fresh
                 and spring
-                and self._home_cancel is None
                 and not aligned
                 and (not self._config.manage_follower or self._engaged)
             ):
@@ -647,17 +599,36 @@ class GripperPair:
             raise RuntimeError("左夹爪已使能，无法确认控制归属")
         if self._anchor is None:
             self._anchor = state.position
-        if (
-            state.moving
-            or state.speed
-            or state.load
-            or abs(state.current) > 4
-            or not 11.7 <= state.voltage <= 13
-            or not 15 <= state.temperature <= 41
-            or abs(self._anchor - state.position) > 1
-            or state.feedback_goal != state.position
-        ):
-            raise RuntimeError("左夹爪接管失败，请检查空载、静止、供电和原位目标")
+        issues = []
+        if state.moving or state.speed:
+            issues.append(
+                f"未静止（运动位 {int(state.moving)}，速度原值 {state.speed}）"
+            )
+        if state.load or abs(state.current) > 4:
+            issues.append(f"未确认空载（负载 {state.load}，电流原值 {state.current}）")
+        if not 11.7 <= state.voltage <= 13:
+            issues.append(f"电压 {state.voltage:.1f} V（接管要求 11.7～13 V）")
+        if not 15 <= state.temperature <= 41:
+            issues.append(f"温度 {state.temperature}°C（接管要求 15～41°C）")
+        if state.feedback_goal != state.position:
+            issues.append(
+                f"原位目标 {state.feedback_goal} 与实测 {state.position} 不符"
+            )
+        if self._config.open_on_start:
+            now = time.monotonic()
+            self._unloaded.append((now, state.position))
+            while self._unloaded[0][0] < now - _DRIFT_WINDOW:
+                self._unloaded.popleft()
+            counts = [position for _, position in self._unloaded]
+            drift = max(counts) - min(counts)
+            if drift > _DELTA:
+                issues.append(f"未静止（近 200 ms 变化 {drift} 格，允许 {_DELTA} 格）")
+        elif abs(self._anchor - state.position) > 1:
+            issues.append(f"未静止（初始 {self._anchor} 格，实测 {state.position} 格）")
+        if issues:
+            error = RuntimeError("左夹爪接管失败，" + "，".join(issues))
+            error.add_note(f"左夹爪接管故障帧 {state}")
+            raise error
         self._aligned_target = target
 
     def _open_follower(
@@ -672,7 +643,11 @@ class GripperPair:
         """原位接管后低速张开。每次只处理一帧，双臂控制和停机检查继续运行。"""
         if time.monotonic() - self._opening_since >= _OPEN_TIMEOUT:
             raise self._tracking_error("左夹爪启动张开超时", state)
-        if state.goal > target or state.position + _DELTA < self._anchor:
+        if (
+            self._open_from is None
+            or state.goal > target
+            or state.position + _DELTA < self._open_from
+        ):
             raise self._tracking_error("左夹爪启动张开方向或目标异常", state)
         at_target = (
             state.goal == target
@@ -779,6 +754,7 @@ class GripperPair:
         confirmed: bool,
         ready: Callable[[], None],
         *,
+        feedback: MasterSample,
         contact: bool,
         limit_changed: bool,
     ) -> int | None:
@@ -821,8 +797,33 @@ class GripperPair:
             self._held_contact = False
         elif contact:
             self._held_contact = True
+        # 快闭转夹持时，左爪可能沿闭合方向越过旧目标。必须同时看到
+        # 持续深捏、同向负载、负速度和实际位移，才能沿闭合方向判断进展。
+        previous = self._control_snapshot
+        latest = self._snapshot
+        closing_past_goal = (
+            gripping
+            and self._held_contact
+            and deep
+            and confirmed
+            and target < state.position < state.goal
+            and 0 <= time.time() - feedback.timestamp < _SAMPLE_BUDGET
+            and state.speed < 0
+            and state.position < latest["follower_count"]
+            and state.position <= previous["follower_count"] - _DELTA
+            and 0 < state.load < state.torque
+            and not state.load_reverse
+            and all(
+                frame["master_deg"] <= squeeze.full_grip_deg
+                and frame["follower_load"] > 0
+                and not frame["follower_load_reverse"]
+                for frame in (previous, latest)
+            )
+        )
         # 仅人工闭合且有同向负载时可维持夹持。反向指令不因上一帧受阻而丢失。
-        self._check_progress(state, contact=contact or releasing)
+        self._check_progress(
+            state, contact=contact or releasing, closing_past_goal=closing_past_goal
+        )
         if self._retract_from is not None:
             return None
         # 升限帧不叠加闭合位移。降限后仍优先响应松手，保留所有跟踪检查。
@@ -845,6 +846,11 @@ class GripperPair:
             return self._move(goal, state, ready, tracking=False)
         if not confirmed or self._pressure_active:
             return None
+        if closing_past_goal:
+            # 只从实测位置慢收一步，不进入越标定施压区。
+            self._phase = "tightening"
+            goal = max(target, state.position - _DELTA)
+            return self._move(goal, state, ready, tracking=False)
         if (
             not releasing
             and target < state.goal
@@ -961,7 +967,13 @@ class GripperPair:
         self._goal = goal
         return goal
 
-    def _check_progress(self, state: ServoState, *, contact: bool = False) -> None:
+    def _check_progress(
+        self,
+        state: ServoState,
+        *,
+        contact: bool = False,
+        closing_past_goal: bool = False,
+    ) -> None:
         error = state.goal - state.position
         lead = _MAX_LEAD if error > 0 else self._issued_lead
         if self._retract_from is not None:
@@ -976,7 +988,7 @@ class GripperPair:
         # 持续移动时目标也在更新，不能用目标误差是否减小判断受阻。
         # 计时只由实测推进重置，避免小幅抖动或改写目标延长等待。
         now = time.monotonic()
-        direction = 1 if error > 0 else -1
+        direction = 1 if error > 0 and not closing_past_goal else -1
         if (
             self._progress is None
             or (state.position - self._progress[1]) * direction >= _DELTA

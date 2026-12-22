@@ -121,6 +121,19 @@ class ST3215Gripper:
         finally:
             self._must_release = False
 
+    def release_for_home(self) -> None:
+        """独立回位只关闭扭矩，无须先写位置或使能。"""
+        if (
+            self._link is None
+            or not (self._managed and self._follow)
+            or self._must_release
+        ):
+            raise RuntimeError("回 HOME 卸力需要独立的托管左爪连接")
+        self._check()
+        # 开始卸力后即使收到取消也要读回确认，再由双臂线程中止轨迹。
+        self._must_release = True
+        self.release()
+
     def _disable(self) -> None:
         # CAN 故障时仍持有排他串口，先卸力，禁止重发任何位置或加力指令。
         for _ in range(3):

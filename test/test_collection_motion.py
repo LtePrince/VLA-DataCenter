@@ -6,7 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from test_nero_virtual import _controller
@@ -125,7 +125,7 @@ def test_both_checked_before_any_motion(rig, fault):
     assert not left.sent and not right.sent
 
 
-def test_configured_firmware_snapshot_and_smooth_home(rig):
+def test_configured_firmware_snapshot_and_smooth_home(rig, gripper):
     pair, left, right = rig
     pair.open()
     assert not left.sent and not right.sent
@@ -151,6 +151,7 @@ def test_configured_firmware_snapshot_and_smooth_home(rig):
     count = len(left.sent)
     pair.home(GOAL, VIA, Event())
     assert len(left.sent) == count
+    gripper.assert_not_called()
     pair.close()
     pair.close()
 
@@ -467,13 +468,9 @@ def _ready_shadow(pair, clock):
     assert pair.ready
 
 
-@pytest.mark.parametrize("auto_open", [False, True])
-def test_shadow_home_preserves_holds_and_gravity_without_reopening(
-    rig, gripper, auto_open
-):
+def test_shadow_home_preserves_holds_and_gravity_without_reopening(rig, gripper):
     pair, left, right = rig
-    device = Mock(ready=True, open_on_start=auto_open)
-    device.home_reset_step.side_effect = [False, False, True]
+    device = Mock(spec=motion.GripperPair, ready=True)
     device.step.return_value = {"width": 0.4}
     gripper.return_value = device
     _ready_shadow(pair, left.clock)
@@ -485,28 +482,26 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
     right.angles[0] += 0.002
     times = []
     move = right.move_mit
+    pair._restore_hold = Mock(wraps=pair._restore_hold)
 
     def send(**cmd):
+        device.pause_for_home.assert_called_once()
         if cmd["joint_index"] == 1:
             times.append(left.clock.monotonic())
         move(**cmd)
 
+    def resume():
+        for arm in (right, left):
+            assert arm.angles == pytest.approx(tuple(map(math.radians, GOAL)))
+
     right.move_mit = send
+    device.resume_after_home.side_effect = resume
     stop = Event()
     pair.home(GOAL, VIA, stop, resume_shadow=True)
     assert not pair.ready and pair.gripper_snapshot is None
-    if auto_open:
-        device.begin_home_reset.assert_called_once_with(stop.is_set)
-        assert device.home_reset_step.call_count == 3
-        device.pause_for_home.assert_not_called()
-        assert right.sent[first : first + 21] == prior * 3
-    else:
-        device.pause_for_home.assert_called_once()
-        device.begin_home_reset.assert_not_called()
-    device.resume_after_home.assert_called_once()
-    device.open.assert_not_called()
-    device.close.assert_not_called()
-    device.step.assert_not_called()
+    assert device.method_calls == [call.pause_for_home(), call.resume_after_home()]
+    pair._restore_hold.assert_called_once()
+    gripper.assert_called_once()
     assert pair._leases is leases and nero._create_robot.call_count == 2
     assert max(b - a for a, b in zip(times, times[1:])) <= 0.021
     sent = right.sent[first:]
@@ -524,66 +519,42 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
     device.close.assert_called_once()
 
 
-@pytest.mark.parametrize("fault", ["cancel", "lost", "timeout"])
-def test_last_opening_step_must_pass_checks_before_shadow_home(rig, gripper, fault):
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("pause", "卸力"),
+        ("left", "控制锁"),
+        ("right", "控制锁"),
+        ("cancel", "取消"),
+        ("timeout", "周期超时"),
+    ],
+)
+def test_shadow_home_rechecks_after_gripper_release(rig, gripper, fault, message):
     pair, left, right = rig
-    device = Mock(ready=True, open_on_start=True)
+    device = Mock(spec=motion.GripperPair, ready=True)
     device.step.return_value = {}
     gripper.return_value = device
     _ready_shadow(pair, left.clock)
-    before = len(right.sent)
+    device.reset_mock()
+    count = len(left.sent)
     stop = Event()
 
     def interrupt():
+        if fault == "pause":
+            raise RuntimeError("无法确认卸力")
         if fault == "cancel":
             stop.set()
-        elif fault == "lost":
-            fcntl.flock(pair._leases[0].descriptor, fcntl.LOCK_UN)
-        else:
+        elif fault == "timeout":
             left.clock.sleep(0.151)
-        return True
+        else:
+            lease = next(x for x in pair._leases if x.channel == CHANNELS[fault])
+            fcntl.flock(lease.descriptor, fcntl.LOCK_UN)
 
-    device.home_reset_step.side_effect = interrupt
-    with pytest.raises(RuntimeError, match="取消|控制锁|周期超时"):
+    device.pause_for_home.side_effect = interrupt
+    with pytest.raises(RuntimeError, match=message):
         pair.home(GOAL, VIA, stop, resume_shadow=True)
-    device.home_reset_step.assert_called_once()
-    device.resume_after_home.assert_not_called()
-    device.close.assert_called_once()
+    assert device.method_calls == [call.pause_for_home(), call.close()]
     assert not pair.ready and pair.gripper_snapshot is None
-    assert len(left.sent) == len(right.sent) == before + 7
-    assert right.sent[-7:] == right.sent[-14:-7]
-
-
-@pytest.mark.parametrize("fault", ["pause", "lost", "cancel", "resume"])
-def test_shadow_home_fault_never_retries_or_continues(rig, gripper, fault):
-    pair, left, right = rig
-    device = Mock(ready=True)
-    device.step.return_value = {}
-    gripper.return_value = device
-    _ready_shadow(pair, left.clock)
-    count = len(left.sent)
-    stop = Event()
-    if fault == "pause":
-        device.pause_for_home.side_effect = RuntimeError("无法确认卸力")
-    elif fault == "resume":
-        device.resume_after_home.side_effect = RuntimeError("夹爪对位失败")
-    else:
-
-        def interrupt():
-            if fault == "cancel":
-                stop.set()
-            else:
-                fcntl.flock(pair._leases[0].descriptor, fcntl.LOCK_UN)
-
-        device.pause_for_home.side_effect = interrupt
-    with pytest.raises(RuntimeError, match="卸力|控制锁|取消|夹爪对位"):
-        pair.home(GOAL, VIA, stop, resume_shadow=True)
-    if fault != "resume":
-        device.resume_after_home.assert_not_called()
-        assert count == len(left.sent) == len(right.sent)
-    device.close.assert_called_once()
-    assert not pair.ready
-    count = len(left.sent)
     with pytest.raises(ArmNotReady):
         pair.step()
     assert len(left.sent) == len(right.sent) == count

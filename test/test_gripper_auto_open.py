@@ -258,7 +258,7 @@ def test_manual_stop_during_opening_releases_once(opening_station):
     _check_release(station.link)
 
 
-def test_home_cannot_start_before_follower_returns_to_open(opening_station):
+def test_home_releases_without_waiting_for_follower_to_open(opening_station):
     station = opening_station
     pair = _take_over(station, _OPEN)
     _finish_opening(station, pair)
@@ -267,8 +267,9 @@ def test_home_cannot_start_before_follower_returns_to_open(opening_station):
     _position(station, 2667)
     station.robot.msg.value = 56.49
     station.clock.sleep(0.04)
-    with pytest.raises(RuntimeError, match="对位|张开"):
-        pair.pause_for_home()
+    pair.pause_for_home()
+    assert not station.link.reg[40]
+    pair.close()
     assert station.link.commands == [_OPEN, 2667]
     _check_release(station.link)
 
@@ -294,3 +295,41 @@ def test_home_resumes_with_new_hold_and_opening(opening_station):
     pair.close()
     assert station.robot.registrations == 1
     assert link.closed and not link.reg[40] and link.writes.count(_DISABLE) == 2
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_slow_unloaded_drift_uses_latest_position_at_shadow_start(
+    opening_station, direction
+):
+    station = opening_station
+    _position(station, 2015)
+    pair = station.make()
+    pair.open()
+    for i in range(125):
+        _position(station, 2015 + direction * (i // 10))
+        assert not pair.step()["follower_enabled"]
+        station.clock.sleep(0.04)
+    assert not station.link.writes
+    actual = 2015 + direction * 12
+    station.clock.sleep(0.01)
+    assert pair.step()["follower_enabled"]
+    assert station.link.commands == [actual]
+    assert _tick(station, pair) == actual + 8
+    pair.close()
+
+
+def test_fast_unloaded_drift_fails_with_measured_change(opening_station):
+    station = opening_station
+    _position(station, 2015)
+    pair = station.make()
+    pair.open()
+    for delta in (1, 2, 3):
+        station.clock.sleep(0.04)
+        _position(station, 2015 + delta)
+        pair.step()
+    station.clock.sleep(0.04)
+    _position(station, 2019)
+    with pytest.raises(RuntimeError, match="200 ms 变化 4 格") as error:
+        pair.step()
+    assert any("接管故障帧" in note for note in error.value.__notes__)
+    assert station.link.closed and not station.link.writes
