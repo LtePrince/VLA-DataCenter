@@ -185,11 +185,13 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
-| GET | `/state` | 读取 session、state、错误、shadow、preview、control。ep 为当前已写样本数，ep_saved 为本进程上次保存数，ep_time 为秒 |
+| GET | `/state` | 读取 session、state、错误、shadow、preview、control、sdk_auto_motion_mode。ep 为当前已写样本数，ep_saved 为本进程上次保存数，ep_time 为秒 |
 | GET | `/home` | 读取 current、内置 versions 和 revision |
 | POST | `/home` | 校验 home_deg、via_deg、revision、confirmed，原子替换独立文件并备份旧版 |
 | POST | `/actions/{action}` | 只接受 preview_on、preview_off、return_home、shadow_on、shadow_off、start、stop |
 | GET | `/cameras/{camera}` | 只读已就绪的 wrist、gemini、depth。返回 multipart/x-mixed-replace，分隔符为 frame |
+
+顶层布尔字段 `sdk_auto_motion_mode` 只读，取自 `MotionPair.SDK_AUTO_MOTION_MODE`，当前为 `false`。状态查询无需连接设备。左右臂建立连接时使用同一配置，驱动分别关闭 SDK 自动切换、回读校验并拦截模式请求帧。任一侧关闭失败时终止启动。
 
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
 

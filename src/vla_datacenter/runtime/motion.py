@@ -5,6 +5,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from threading import Event, RLock
+from typing import Final
 
 from vla_datacenter.configs import ArmConfig, Side, get_arms
 from vla_datacenter.drivers.arm import (
@@ -86,6 +87,9 @@ def _gravity():
 
 
 class MotionPair:
+    # 两侧采集连接共用同一策略，模式仅由操作员显式切换。
+    SDK_AUTO_MOTION_MODE: Final = False
+
     def __init__(self):
         self._lock = RLock()
         self._stack = ExitStack()
@@ -173,7 +177,7 @@ class MotionPair:
     def _connect(self, config: ArmConfig, lease: ControlLease) -> Arm:
         self._verify()
         arm = create_arm(config.channel, firmware=config.sdk_profile)
-        arm.open(lease=lease, manual_mode=True)
+        arm.open(lease=lease, manual_mode=not self.SDK_AUTO_MOTION_MODE)
         self._stack.callback(arm.close)
         self._verify()
         arm.verify_firmware()

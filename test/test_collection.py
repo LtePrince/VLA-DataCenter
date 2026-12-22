@@ -154,12 +154,16 @@ def until(client, predicate):
 def shadow(client):
     assert action(client, "shadow_on") == 202
     state = until(client, lambda s: s["shadow"]["state"] == "on")
+    assert state["sdk_auto_motion_mode"] is False
     assert all(v["owned"] for v in state["control"].values())
 
 
 def test_no_side_effects_and_confirmation(rig):
     client, pair, preview, folder = rig
-    assert client.get(URL + "state").json()["state"] == "idle"
+    state = client.get(URL + "state").json()
+    assert state["state"] == "idle"
+    assert state["sdk_auto_motion_mode"] is False
+    assert action(client, "shadow_on", sdk_auto_motion_mode=True) == 422
     assert client.get(URL + "cameras/wrist").status_code == 503
     assert client.get(URL + "cameras/left").status_code == 422
     assert action(client, "start") == 409

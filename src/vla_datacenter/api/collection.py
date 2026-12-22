@@ -29,6 +29,7 @@ class Command(BaseModel):
 
 @router.get("/state", summary="读取采集、影子、双臂锁与相机状态")
 def state(request: Request, response: Response):
+    """sdk_auto_motion_mode 为双臂采集连接共用的 SDK 配置，查询不连接设备。"""
     _validate(request)
     response.headers.update(_NO_STORE)
     return request.app.state.collection.state()

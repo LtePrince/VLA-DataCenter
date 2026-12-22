@@ -98,6 +98,7 @@ class CollectionRuntime:
                 "ep": rec.count if rec else 0,
                 "ep_saved": self._saved,
                 "ep_time": round(time.monotonic() - rec.started, 2) if rec else None,
+                "sdk_auto_motion_mode": MotionPair.SDK_AUTO_MOTION_MODE,
                 "shadow": {
                     "state": self._shadow,
                     "gripper_configured": bool(os.getenv("VLA_GRIPPER_CONFIG")),
