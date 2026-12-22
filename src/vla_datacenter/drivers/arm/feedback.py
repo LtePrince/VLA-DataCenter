@@ -4,7 +4,8 @@ import time
 from dataclasses import dataclass
 
 _ANGLES = {0x2A5: "joint_12", 0x2A6: "joint_34", 0x2A7: "joint_56", 0x2A9: "joint_7"}
-_IDS = {*_ANGLES, 0x2A1, *range(0x251, 0x258), *range(0x261, 0x268)}
+_FLANGE_POSE = {0x2A2, 0x2A3, 0x2A4}
+_IDS = {*_ANGLES, *_FLANGE_POSE, 0x2A1, *range(0x251, 0x258), *range(0x261, 0x268)}
 _MAX_AGE = 0.15
 
 
@@ -25,6 +26,8 @@ class Joint:
 class Feedback:
     timestamp: float
     joints: tuple[Joint, ...]
+    position_m: tuple[float, float, float] | None
+    orientation_rad: tuple[float, float, float] | None
     control_mode: str | None
     mode_feedback: str | None
     arm_status: str | None
@@ -83,10 +86,25 @@ def _decode(parser, frames) -> Feedback:
             )
         )
 
+    # 法兰位姿由三帧共同描述，按 SDK get_flange_pose 的顺序和范围整组校验。
+    position_m = orientation_rad = None
+    if _FLANGE_POSE <= frames.keys():
+        from pyAgxArm.utiles.validator import Validator
+
+        xy = parser.end_pose_xy.msg
+        zrx = parser.end_pose_zrx.msg
+        ryrz = parser.end_pose_ryrz.msg
+        xyz = (xy.X_axis, xy.Y_axis, zrx.Z_axis)
+        rpy = (zrx.RX_axis, ryrz.RY_axis, ryrz.RZ_axis)
+        if Validator.is_pose6([*xyz, *rpy]):
+            position_m, orientation_rad = xyz, rpy
+
     status = parser.arm_status.msg if 0x2A1 in frames else None
     return Feedback(
         timestamp=min(frames[key].timestamp for key in _ANGLES),
         joints=tuple(joints),
+        position_m=position_m,
+        orientation_rad=orientation_rad,
         control_mode=status.ctrl_mode.name if status else None,
         mode_feedback=status.mode_feedback.name if status else None,
         arm_status=status.arm_status.name if status else None,

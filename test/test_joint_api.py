@@ -110,10 +110,48 @@ def test_optional_feedback_not_fabricated(reader, tmp_path):
     assert response.status_code == 200
     data = response.json()
     assert data["control_mode"] is None and data["error_code"] is None
+    assert data["position_m"] is None and data["orientation_rad"] is None
     for joint in data["joints"]:
         for field in ("velocity_rad_s", "torque_nm", "enabled"):
             assert joint[field] is None
     assert not list(tmp_path.iterdir())
+
+
+def test_flange_pose_units_and_order(reader):
+    client, factory, emit = reader
+    _angles(emit)
+    # 法兰位置为微米，姿态为千分之一度。按不同于 CAN ID 的顺序到达。
+    emit(0x2A4, struct.pack(">ii", -29_454, 87_392))
+    emit(0x2A2, struct.pack(">ii", -11_343, -55_112))
+    emit(0x2A3, struct.pack(">ii", 467_377, -87_015))
+    data = client.get("/api/arms/left/joints").json()
+    filters = factory.call_args.kwargs["can_filters"]
+    assert {0x2A2, 0x2A3, 0x2A4} <= {f["can_id"] for f in filters}
+    assert data["position_m"] == pytest.approx([-0.011343, -0.055112, 0.467377])
+    assert data["orientation_rad"] == pytest.approx(
+        [math.radians(deg) for deg in (-87.015, -29.454, 87.392)]
+    )
+
+    # 下一次只收到关节角度，不能沿用上一次的法兰位姿。
+    _angles(emit)
+    data = client.get("/api/arms/left/joints").json()
+    assert data["position_m"] is None and data["orientation_rad"] is None
+
+
+@pytest.mark.parametrize("fault", ["missing_xy", "short_zrx", "stale_ryrz", "pitch"])
+def test_incomplete_or_invalid_pose_preserves_joints(reader, fault):
+    client, _, emit = reader
+    if fault != "missing_xy":
+        emit(0x2A2, bytes(8))
+    emit(0x2A3, bytes(4 if fault == "short_zrx" else 8))
+    pitch = 90_001 if fault == "pitch" else 0
+    emit(0x2A4, struct.pack(">ii", pitch, 0), age=0.3 if fault == "stale_ryrz" else 0)
+    _angles(emit)
+    response = client.get("/api/arms/right/joints")
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data["joints"]) == 7
+    assert data["position_m"] is None and data["orientation_rad"] is None
 
 
 def test_released_lock_is_not_reported_as_held(reader):

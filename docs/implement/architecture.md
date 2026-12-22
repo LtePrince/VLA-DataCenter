@@ -60,11 +60,15 @@ def read_once(kind, builders):
 
 [feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，使用 v1.11 与 v1.12 共用的 v111 反馈解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机反馈为 `0x251–257`，使能为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
 
+同一接收窗口还收集法兰反馈 `0x2A2`（X、Y）、`0x2A3`（Z、Rx）和 `0x2A4`（Ry、Rz）。SDK 将位置从微米换算为米，角度从千分之一度换算为弧度。三帧均有效且未超过 150 ms 后按 SDK 的 `get_flange_pose` 顺序组装，调用 `Validator.is_pose6` 检查角度范围。任一帧缺失、过期或姿态校验失败时，两个位姿字段同时为 `null`，不影响关节角度的可用性。
+
 | 响应字段 | 含义 |
 | --- | --- |
 | `side`、`channel` | 所选侧和服务器 CAN 通道 |
 | `timestamp`、`age_ms` | 四组角度中最早的主机接收时间（Unix 秒），以及采样时该组的年龄（毫秒），不含浏览器和隧道延迟 |
 | `joints` | 七项，按 `index` 1 至 7 排序。每项包含 `position_rad`、`velocity_rad_s`、电流估算的 `torque_nm` 和布尔值 `enabled` |
+| `position_m` | 法兰在基座坐标系中的位置 `[X, Y, Z]`（米），未应用工具偏移 |
+| `orientation_rad` | 法兰姿态 `[Rx, Ry, Rz]`（roll、pitch、yaw，弧度），固定轴 XYZ 旋转，矩阵为 `Rz · Ry · Rx` |
 | `control_mode`、`mode_feedback`、`arm_status`、`motion_status`、`teach_status`、`error_code` | SDK 控制模式、运动模式、机械臂状态、运动状态、示教状态枚举名及整数故障码 |
 | `lock_held`、`lock_pid` | 按锁文件设备号和 inode 查询 Linux `/proc/locks`，不读取残留 PID、不创建或试拿锁。无法确认时为 `null` |
 
@@ -88,7 +92,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | HTTP 接口           | 成功响应                            |
 | ------------------- | ----------------------------------- |
 | `GET /health`       | HTTP 200，JSON 为 `{"status":"ok"}` |
-| `GET /api/arms/{side}/joints` | HTTP 200，单臂七轴关节快照 |
+| `GET /api/arms/{side}/joints` | HTTP 200，单臂七轴关节及末端法兰位姿快照 |
 | `GET /docs`         | Swagger UI 交互文档                 |
 | `GET /openapi.json` | FastAPI 生成的 OpenAPI 描述         |
 
