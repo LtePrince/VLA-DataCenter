@@ -5,6 +5,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from threading import Event, RLock
+from time import thread_time
 from typing import Final
 
 from vla_datacenter.configs import ArmConfig, Side, get_arms
@@ -334,10 +335,13 @@ class MotionPair:
             if not 0 <= time.time() - oldest <= _TIMEOUT:
                 raise ArmNotReady("双臂反馈过期")
 
+        left_start = time.monotonic()
         self._arms["left"].command(targets["left"], check=check)
+        right_start = time.monotonic()
         self._arms["right"].command(
             targets["right"], check=check, kp=kp, kd=kd, torque=effort
         )
+        self._command_starts = left_start, right_start
         if self._first is None:
             self._first = time.time()
             self._first_duration = time.monotonic() - started
@@ -480,6 +484,7 @@ class MotionPair:
             if not self._shadow:
                 raise ArmNotReady("影子模式未就绪")
             now = time.monotonic()
+            cpu_start = thread_time()
             dt = now - self._tick
             if not 0 <= dt <= _TIMEOUT:
                 raise ArmNotReady("影子模式控制循环超时")
@@ -506,6 +511,7 @@ class MotionPair:
             )
             if self._grippers_active:
                 before_grip = time.monotonic()
+                arm_cpu = thread_time() - cpu_start
                 try:
                     self._gripper_sample = dict(self._grippers.step())
                 except RuntimeError as exc:
@@ -513,6 +519,13 @@ class MotionPair:
                         f"双臂循环间隔 {dt * 1000:.1f} ms，"
                         f"关节读写 {(before_grip - now) * 1000:.1f} ms，"
                         f"夹爪步骤 {(time.monotonic() - before_grip) * 1000:.1f} ms"
+                    )
+                    left, right = self._command_starts
+                    exc.add_note(
+                        f"关节读取与计算 {(left - now) * 1000:.1f} ms，"
+                        f"左臂发送 {(right - left) * 1000:.1f} ms，"
+                        f"右臂发送 {(before_grip - right) * 1000:.1f} ms，"
+                        f"关节段线程 CPU {arm_cpu * 1000:.1f} ms"
                     )
                     raise
             if time.monotonic() - now > _TIMEOUT:

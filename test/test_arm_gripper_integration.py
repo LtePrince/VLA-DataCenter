@@ -150,6 +150,30 @@ def test_managed_home_in_shadow_keeps_serial_and_rechecks_alignment(rig, monkeyp
     assert link.closed and not link.reg[40]
 
 
+def test_gripper_timeout_identifies_slow_arm_phase(rig, monkeypatch):
+    pair = rig.pair
+    clock = rig.left.clock
+    pair.open()
+    pair.prepare_shadow()
+    pair.step()
+    send = rig.left.move_mit
+
+    def delayed_send(**command):
+        if command["joint_index"] == 1:
+            clock.sleep(0.059)
+        send(**command)
+
+    monkeypatch.setattr(rig.left, "move_mit", delayed_send)
+    # 观察模式不增加采样，模拟左臂发送阻塞以核对诊断分段。
+    clock.sleep(0.0434)
+    with pytest.raises(RuntimeError, match=r"采样间隔 102\.4 ms") as error:
+        pair.step()
+    details = " ".join(error.value.__notes__)
+    assert "关节读写 59.0 ms" in details
+    assert "左臂发送 59.0 ms，右臂发送 0.0 ms" in details
+    assert rig.links[0].closed and pair.gripper_snapshot is None
+
+
 @pytest.mark.parametrize("fault", ["master", "follower"])
 def test_gripper_failure_clears_snapshot_and_stops_both_arms(rig, fault):
     pair = rig.pair

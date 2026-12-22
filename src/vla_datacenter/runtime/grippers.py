@@ -21,7 +21,8 @@ from vla_datacenter.drivers.gripper import (
 )
 from vla_datacenter.runtime.devices import open_devices
 
-_PERIOD = 0.035  # 在 50 Hz 运动线程中每两轮采样一次
+_CONTROL_PERIOD = 0.035  # 50 Hz 运动线程通常每两轮才允许更新目标
+_SAMPLE_BUDGET = 0.035
 _STALE = 0.1
 _MAX_PREFLIGHT_GAP = 0.15  # 与双臂循环时限一致，超出时不能继续等待。
 _log = logging.getLogger(__name__)
@@ -66,8 +67,10 @@ class GripperPair:
 
     def _reset(self, *, goal: int | None = None) -> None:
         self._snapshot: dict = {}
+        self._control_snapshot: dict = {}
         self._started = None
         self._last = 0.0
+        self._last_control = 0.0
         self._last_step = 0.0
         self._restarted = False
         self._goal = goal
@@ -161,6 +164,7 @@ class GripperPair:
             now = time.monotonic()
             step_gap = entered - self._last_step
             self._last_step = entered
+            control = True
             if self._started is None:
                 self._started = now
             else:
@@ -187,28 +191,50 @@ class GripperPair:
                     self._restarted = True
                     self._started = now
                     _log.warning("夹爪尚未使能，重新检查静止对位，%s", timing)
-                if gap < _PERIOD:
-                    return dict(self._snapshot)
+                if now - self._last_control < _CONTROL_PERIOD:
+                    if not (self._engaged and self._config.fast_follow):
+                        return dict(self._snapshot)
+                    # 接管后每轮都要检查两端。只读轮次不占用下次控制机会。
+                    control = False
             aligned = now - self._started < _SETTLE
-            self._sample(aligned=aligned)
+            self._sample(aligned=aligned, control=control)
             self._ready = not aligned and self._opening_since is None
             return dict(self._snapshot)
-        except BaseException:
+        except BaseException as exc:
+            if self._anchor is not None and self._snapshot:
+                exc.add_note(
+                    f"夹爪阶段 {self._phase or 'preflight'}，"
+                    f"左爪初始 {self._anchor} 格，"
+                    f"上次实测 {self._snapshot['follower_count']} 格，"
+                    f"最后目标 {self._goal} 格，"
+                    f"上次右爪 {self._snapshot['master_deg']:.3f}°"
+                )
             self.close()
             raise
 
-    def _sample(self, *, aligned: bool):
+    def _sample(self, *, aligned: bool, control: bool = True):
         start = time.monotonic()
         state = self.follower.read()
         sampled_at = time.time()
         feedback = self.master.read()
-        if not 0 <= time.monotonic() - start < _PERIOD:
+        if not 0 <= time.monotonic() - start < _SAMPLE_BUDGET:
             raise RuntimeError("主从夹爪采样超时")
         stamp, angle = feedback.timestamp, feedback.angle_deg
         force, status = feedback.force_n, feedback.status
         cal = self._config.calibration
         command = None
         if self._config.mode == "follow":
+            if not self._snapshot and self._config.manage_follower:
+                _log.info(
+                    "夹爪初始读数，左爪实测 %d 格，目标 %d 格，反馈目标 %d 格，"
+                    "使能 %s，负载 %d，右爪 %.3f°",
+                    state.position,
+                    state.goal,
+                    state.feedback_goal,
+                    state.enabled,
+                    state.load,
+                    angle,
+                )
             expected_status = 0xC0 if cal.master_homed else 0x40
             if status != expected_status:
                 raise RuntimeError(f"右夹爪使能或归零状态与标定不符（0x{status:02X}）")
@@ -219,7 +245,7 @@ class GripperPair:
 
             def ready():
                 if (
-                    not 0 <= time.monotonic() - start < _PERIOD
+                    not 0 <= time.monotonic() - start < _SAMPLE_BUDGET
                     or not 0 <= time.time() - stamp <= _STALE
                 ):
                     raise RuntimeError("夹爪读数过期")
@@ -258,14 +284,19 @@ class GripperPair:
                     raise RuntimeError("左夹爪未使能，已停止跟随")
                 if self._opening_since is not None:
                     self._check_progress(state)
-                    command = self._open_follower(state, target, fresh, ready)
+                    command = self._open_follower(
+                        state, target, fresh, ready, control=control
+                    )
+                elif not control:
+                    self._check_progress(state, contact=self._in_contact(state))
                 elif fast:
                     confirmed = fresh and self._confirmed_angle(angle)
                     command = self._track_follower(state, target, confirmed, ready)
                 elif fresh:
                     command = self._follow(target, state, aligned, ready)
             if (
-                fresh
+                control
+                and fresh
                 and spring
                 and not aligned
                 and (not self._config.manage_follower or self._engaged)
@@ -300,6 +331,9 @@ class GripperPair:
             "follower_temperature_c": state.temperature,
             "command_count": command,
         }
+        if control:
+            self._last_control = start
+            self._control_snapshot = self._snapshot
 
     def _is_new_frame(self, sample: MasterSample, *, aligned: bool, fast: bool) -> bool:
         if not self._snapshot:
@@ -314,8 +348,8 @@ class GripperPair:
                 and sample.force_n == last["master_force_n"]
                 and sample.status == last["master_status"]
             ):
-                # SDK 仍缓存上一帧。继续检查从端，禁止重复写入或确认跳变。
-                return False
+                # 中间只读轮次不能消耗一帧。已参与过控制的帧不能重复使用。
+                return sample.timestamp > self._control_snapshot["master_timestamp"]
             raise RuntimeError("主夹爪反馈时间戳未更新")
         if not fast and abs(sample.angle_deg - last["master_deg"]) > _JUMP_DEG:
             raise RuntimeError(
@@ -326,10 +360,12 @@ class GripperPair:
 
     def _confirmed_angle(self, angle: float) -> bool:
         """快速开合可跨越 10°。大变化需两帧落在原角度同侧，孤立尖峰不驱动。"""
-        previous = self._snapshot["master_deg"]
+        previous = self._control_snapshot["master_deg"]
         origin = previous if self._jump_from is None else self._jump_from
         if abs(angle - origin) <= _JUMP_DEG or (
-            self._jump_from is not None and (previous - origin) * (angle - origin) > 0
+            self._jump_from is not None
+            and (previous - origin) * (angle - origin) > 0
+            and (self._snapshot["master_deg"] - origin) * (angle - origin) > 0
         ):
             self._jump_from = None
             return True
@@ -399,33 +435,51 @@ class GripperPair:
         self._aligned_target = target
 
     def _open_follower(
-        self, state: ServoState, target: int, fresh: bool, ready: Callable[[], None]
+        self,
+        state: ServoState,
+        target: int,
+        fresh: bool,
+        ready: Callable[[], None],
+        *,
+        control: bool,
     ) -> int | None:
         """原位接管后低速张开。每次只处理一帧，双臂控制和停机检查继续运行。"""
         if time.monotonic() - self._opening_since >= _OPEN_TIMEOUT:
             raise self._tracking_error("左夹爪启动张开超时", state)
         if state.goal > target or state.position + _DELTA < self._anchor:
             raise self._tracking_error("左夹爪启动张开方向或目标异常", state)
-        if not fresh:
-            self._open_frames = 0
-            return None
-        if (
+        at_target = (
             state.goal == target
             and abs(target - state.position) <= _DELTA
             and abs(target - state.feedback_goal) <= _DELTA
             and not state.speed
             and not state.moving
-        ):
+        )
+        if not at_target or (control and not fresh):
+            self._open_frames = 0
+        if not control or not fresh:
+            return None
+        if at_target:
             self._open_frames += 1
             if self._open_frames >= 2:
                 self._opening_since = None
                 self._phase = "following"
             return None
-        self._open_frames = 0
         goal = min(target, state.position + _OPEN_LEAD)
         if goal <= state.goal or (goal != target and goal - state.goal < _DELTA):
             return None
         return self._move(goal, state, ready, tracking=False)
+
+    def _in_contact(self, state: ServoState) -> bool:
+        return (
+            self._config.grip_on_contact
+            and self._closing
+            and state.goal <= state.position
+            and state.load > 0
+            and not state.load_reverse
+            and not state.speed
+            and abs(state.position - self._control_snapshot["follower_count"]) <= 1
+        )
 
     def _track_follower(
         self, state: ServoState, target: int, confirmed: bool, ready: Callable[[], None]
@@ -454,14 +508,7 @@ class GripperPair:
                 or target == normal_max
             )
         )
-        contact = (
-            gripping
-            and state.goal <= state.position
-            and state.load > 0
-            and not state.load_reverse
-            and not state.speed
-            and abs(state.position - self._snapshot["follower_count"]) <= 1
-        )
+        contact = self._in_contact(state)
         # 仅人工闭合且有同向负载时可维持夹持。反向指令不因上一帧受阻而丢失。
         self._check_progress(state, contact=contact or releasing)
         if contact and not releasing:

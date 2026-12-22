@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import math
 import sys
 
@@ -69,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         import uvicorn
 
+        logging.basicConfig()
+        logging.getLogger("vla_datacenter.runtime").setLevel(logging.INFO)
         uvicorn.run(
             "vla_datacenter.api.app:create_app",
             factory=True,
