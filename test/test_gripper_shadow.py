@@ -74,6 +74,7 @@ class Link:
     def __init__(self):
         self.requests = []
         self.commands = []
+        self.profiles = []
         self.reg = bytearray(71)
         for index, value in [
             (3, 2825),
@@ -95,7 +96,14 @@ class Link:
         assert request[:3] == b"\xff\xff\x01"
         assert sum(request[2:]) % 256 == 255 and len(request) == request[3] + 4
         self.requests.append(request)
-        if request[4] == 2:
+        if request[4:6] == bytes((2, 40)):
+            assert request[6:-1] == b"\x01"
+            data = self.reg[40:41]
+        elif request[4:6] == bytes((3, 40)):
+            assert request[6:-1] in (b"\x00", b"\x01")
+            self.reg[40] = request[6]
+            data = b""
+        elif request[4] == 2:
             assert request[5:-1] == bytes((3, 68))
             data = self.reg[3:]
             if self.on_read:
@@ -103,9 +111,11 @@ class Link:
         else:
             assert request[4] == 3
             address, acc, target, period, speed = struct.unpack("<BBHHH", request[5:-1])
-            assert (address, acc, period, speed) == (41, 5, 0, 100)
+            assert address == 41
+            assert (acc, period, speed) in ((5, 0, 100), (100, 0, 3000))
             self.commands.append(target)
-            self.set_word(42, target)
+            self.profiles.append((acc, period, speed))
+            self.reg[41:48] = request[6:-1]
             data = b""
         body = bytes((1, len(data) + 2, int(self.error))) + data
         self.pending = (
@@ -244,6 +254,63 @@ def test_bounded_follow_after_alignment(rig):
     assert grip.step()["command_count"] == 2200
     grip.close()
     assert rig.link.commands == [2203, 2200]
+    assert rig.link.profiles == [(5, 0, 100)] * 2
+
+
+@pytest.fixture
+def managed_servo(rig, monkeypatch):
+    monkeypatch.setattr(st3215, "time", rig.clock)
+    rig.link.reg[40] = 0
+    rig.link.reg[62] = 122
+    rig.link.set_word(67, 2200)
+    servo = ST3215Gripper("sim", 1, rig.robot.check, follow=True, managed=True)
+    servo.open()
+    try:
+        yield servo
+    finally:
+        servo.close()
+
+
+@pytest.mark.parametrize("address", [41, 44, 45, 46, 47])
+def test_tracking_profile_is_checked_until_release(rig, managed_servo, address):
+    servo = managed_servo
+    servo.engage(servo.read(), lambda: None)
+    servo.move(2210, lambda: None, tracking=True)
+    assert rig.link.profiles == [(100, 0, 3000)]
+    assert servo.read().goal == 2210
+    rig.link.reg[address] ^= 1
+    with pytest.raises(RuntimeError, match="运动参数回读异常"):
+        servo.read()
+    servo.release()
+    assert not servo.read().enabled
+    with pytest.raises(RuntimeError, match="未接管"):
+        servo.move(2220, lambda: None, tracking=True)
+    assert rig.link.commands == [2210]
+
+
+def test_tracking_requires_active_takeover_lock_and_freshness(rig, managed_servo):
+    def stale():
+        raise RuntimeError("反馈过期")
+
+    servo = managed_servo
+    with pytest.raises(RuntimeError, match="未接管"):
+        servo.move(2210, lambda: None, tracking=True)
+    servo.engage(servo.read(), lambda: None)
+    with pytest.raises(RuntimeError, match="反馈过期"):
+        servo.move(2210, stale, tracking=True)
+    rig.robot.locked = False
+    with pytest.raises(RuntimeError, match="失锁"):
+        servo.move(2210, lambda: None, tracking=True)
+    assert not rig.link.commands
+
+
+def test_unmanaged_servo_never_uses_tracking_profile(rig):
+    pair = rig.make()
+    pair.open()
+    with pytest.raises(RuntimeError, match="未接管"):
+        pair.follower.move(2210, lambda: None, tracking=True)
+    pair.close()
+    assert not rig.link.commands
 
 
 @pytest.mark.parametrize(

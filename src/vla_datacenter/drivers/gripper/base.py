@@ -107,6 +107,8 @@ class FollowerGripper(Gripper[ServoState], Protocol):
         """卸力并确认本次接管的夹爪，保留排他连接。"""
         ...
 
-    def move(self, position: int, ready: Callable[[], None]) -> None:
-        """仅跟随模式可写，发送前必须再次确认控制权和反馈时效。"""
+    def move(
+        self, position: int, ready: Callable[[], None], *, tracking: bool = False
+    ) -> None:
+        """写入前核对控制权与反馈时效。已接管的托管夹爪可使用跟随速度。"""
         ...

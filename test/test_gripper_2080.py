@@ -240,7 +240,7 @@ def test_home_never_switches_unmanaged_torque(rig, mode):
 
 
 @pytest.mark.parametrize(
-    ("goal", "angle", "target"), [(2279, 58, 2281), (2278, 54, 2275), (2060, 54, 2275)]
+    ("goal", "angle", "target"), [(2279, 58, 2290), (2278, 54, 2249), (2060, 54, 2249)]
 )
 def test_enable_in_place_then_follow(station, goal, angle, target):
     link = station.link
@@ -266,6 +266,7 @@ def test_enable_in_place_then_follow(station, goal, angle, target):
     station.clock.sleep(0.04)
     assert pair.step()["command_count"] == target
     assert link.commands == [*expected, target]
+    assert link.profiles == [(5, 0, 100), (100, 0, 3000)]
     pair.close()
     pair.close()
     assert (
@@ -640,6 +641,7 @@ def test_unaligned_opening_reports_width_without_chasing(station, position, widt
 
 @pytest.mark.parametrize("fault", ["lock", "load", "stall", "recovered"])
 def test_managed_wait_keeps_monitoring_and_releases_on_fault(station, fault):
+    station.config.pop("fast_follow")  # 无快速配置仍按原步长跟随。
     pair = _settle(station)
     pair.step()
     station.robot.msg.value = 52
@@ -665,7 +667,7 @@ def test_managed_wait_keeps_monitoring_and_releases_on_fault(station, fault):
                 station.clock.sleep(0.04)
                 assert pair.step()["command_count"] is None
         station.clock.sleep(0.04)
-        with pytest.raises(RuntimeError, match="失锁|反馈异常|未跟上"):
+        with pytest.raises(RuntimeError, match="失锁|负载达到限矩|未跟上"):
             pair.step()
         assert station.link.commands[-1] == 2272
     _check_release(station.link)
@@ -677,7 +679,7 @@ def test_reopen_after_offline_realignment(station):
     station.robot.msg.value = 54
     station.clock.sleep(0.04)
     pair.step()
-    assert station.link.commands[-1] == 2275
+    assert station.link.commands[-1] == 2249
     pair.close()
     _check_release(station.link)
     # 已卸力且现场重新对齐。上轮目标仍在 RAM 中，不能先使能再追目标。
@@ -749,3 +751,164 @@ def test_armed_timeout_releases_without_retry(station):
     assert "调用间隔" in error.value.__notes__[0]
     station.robot.move_gripper_deg.assert_called_once()
     _check_release(station.link)
+
+
+def _tracking(station):
+    pair = _settle(station)
+    pair.step()
+    assert pair.ready and station.link.commands == [2278]
+
+    def tick(angle, position=None):
+        station.robot.msg.value = angle
+        if position is not None:
+            station.link.set_word(56, position)
+        station.clock.sleep(0.04)
+        return pair.step()["command_count"]
+
+    return pair, tick
+
+
+def test_fast_close_and_release_replay(station):
+    # 理想舵机每轮能到达上次目标。只测软件指令和周期数，不代表实物速度。
+    pair, tick = _tracking(station)
+    link = station.link
+    for first, angle, end in [(38, 11.2, 1944), (42, 56.438, 2274)]:
+        assert tick(first, link.commands[-1]) is None
+        before = len(link.commands)
+        for _ in range(11):
+            last = link.commands[-1]
+            goal = tick(angle, last)
+            assert 0 < abs(goal - last) <= 32
+            assert 1944 <= goal <= 2699
+        assert link.commands[-1] == end and len(link.commands) == before + 11
+        assert tick(angle, end) is None
+    assert link.profiles == [(5, 0, 100)] + [(100, 0, 3000)] * 22
+    pair.close()
+    _check_release(link)
+
+
+def test_recorded_fast_master_angles_with_simulated_follower(station):
+    # 12 月 6 日主爪记录 17:38:51.530 起的角度序列。左端用当前标定模拟。
+    pair, tick = _tracking(station)
+    angles = [52.008, 48.231, 42.903, 31.779, 15.591, 10.047, 11.971, 13.449]
+    goals = [tick(angle, station.link.commands[-1]) for angle in angles]
+    # 连续两帧超过 10°，首帧暂缓，次帧确认后继续跟随。
+    assert goals[3] is None and goals[4] == goals[2] - 32
+    assert all(a > b for a, b in zip(station.link.commands, station.link.commands[1:]))
+    assert pair.ready
+    pair.close()
+    _check_release(station.link)
+
+
+def test_fast_grip_no_backlog_and_immediate_reversal(station):
+    pair, tick = _tracking(station)
+    assert tick(52) == 2246
+    # 即使左爪每轮只能走 7 格，也按实测向前限制，不会因持续运动误判受阻。
+    for i in range(1, 8):
+        position = 2278 - 7 * i
+        assert tick(48, position) == position - 32
+    assert tick(56.438, position) == position + 32
+    assert tick(56.438, position + 32) == 2274
+    assert tick(56.438, 2274) is None
+    pair.close()
+    _check_release(station.link)
+
+
+def test_fast_grip_single_spike_cannot_move_follower(station):
+    pair, tick = _tracking(station)
+    assert tick(4.1) is None
+    assert tick(56.438) is None
+    assert tick(100) is None
+    assert tick(56.49) is None
+    assert station.link.commands == [2278]
+    pair.close()
+    _check_release(station.link)
+
+
+def test_cached_sample_cannot_confirm_jump_or_repeat_spring(station):
+    pair, tick = _tracking(station)
+    assert tick(30) is None
+    calls = station.robot.move_gripper_deg.call_count
+    get_status = station.robot.get_gripper_status
+    station.robot.get_gripper_status = Mock(return_value=get_status())
+    assert tick(30) is None
+    assert station.robot.move_gripper_deg.call_count == calls
+    station.robot.get_gripper_status = get_status
+    assert tick(28) == 2246
+    assert tick(56.438, 2255) is None
+    assert tick(56.438, 2255) == 2274
+    pair.close()
+    _check_release(station.link)
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("wrap", "回绕"),
+        ("expired", "反馈过期"),
+        ("backwards", "时间倒退"),
+        ("inconsistent", "时间戳未更新"),
+        ("lock", "失锁"),
+        ("load", "负载达到限矩.*负载原值 200"),
+        ("goal", "改写"),
+        ("lag", "偏差 39"),
+        ("profile", "跟随运动参数"),
+    ],
+)
+def test_fast_tracking_fault_stops_and_releases(station, fault, reason):
+    pair, tick = _tracking(station)
+    assert tick(52) == 2246
+    angle = 52
+    if fault == "wrap":
+        angle = 0.1
+    elif fault == "expired":
+        station.robot.delay = 0.11
+    elif fault == "backwards":
+        station.robot.delay = 0.06
+    elif fault == "inconsistent":
+        station.robot.get_gripper_status = Mock(
+            return_value=station.robot.get_gripper_status()
+        )
+        angle = 40
+    elif fault == "lock":
+        station.robot.locked = False
+    elif fault == "load":
+        station.link.set_word(60, 200)
+    elif fault == "goal":
+        station.link.set_word(42, 2270)
+    elif fault == "lag":
+        station.link.set_word(56, 2285)
+    elif fault == "profile":
+        station.link.set_word(46, 100)
+    with pytest.raises(RuntimeError, match=reason):
+        tick(angle)
+    assert not pair.ready and station.link.commands == [2278, 2246]
+    _check_release(station.link)
+
+
+def test_fast_tracking_stall_survives_jitter_and_new_target(station):
+    pair, tick = _tracking(station)
+    assert tick(52) == 2246
+    assert tick(52, 2277) is None
+    assert tick(54, 2278) == 2249
+    with pytest.raises(RuntimeError, match="未跟上.*实测 2277"):
+        tick(54, 2277)
+    assert not pair.ready and station.link.commands == [2278, 2246, 2249]
+    _check_release(station.link)
+
+
+def test_progress_measured_from_reversal_position(station):
+    pair, tick = _tracking(station)
+    assert tick(52) == 2246
+    assert tick(52, 2276) is None
+    assert tick(60, 2276) == 2308
+    assert tick(60, 2279) == 2311
+    pair.close()
+    _check_release(station.link)
+
+
+def test_fast_profile_cannot_run_unmanaged(station):
+    station.config.update(position_enables_torque=False, manage_follower=False)
+    with pytest.raises(ValueError, match="快速跟随仅适用于托管左夹爪"):
+        station.make()
+    assert not station.link.requests

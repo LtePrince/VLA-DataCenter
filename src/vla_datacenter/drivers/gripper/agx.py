@@ -68,13 +68,15 @@ class AgxGripper:
         msg = frame.msg
         angle, force = float(msg.value), float(msg.force)
         status, mode = msg.status_code, msg.mode
+        age = time.time() - stamp
+        if not 0 <= age <= 0.1:
+            raise RuntimeError(f"主夹爪反馈过期或时钟异常（帧龄 {age * 1000:.1f} ms）")
         if (
             stamp != frame.timestamp
-            or not 0 <= time.time() - stamp <= 0.1
             or mode != "angle"
             or not 0 <= angle <= 101
             or not math.isfinite(force)
             or status & 0x3F
         ):
-            raise RuntimeError("主夹爪反馈过期、模式不符或状态异常")
+            raise RuntimeError("主夹爪反馈跨帧、模式不符或状态异常")
         return MasterSample(stamp, angle, force, status)

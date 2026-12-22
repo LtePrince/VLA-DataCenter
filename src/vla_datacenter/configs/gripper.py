@@ -56,7 +56,7 @@ class Calibration(BaseModel):
             <= angle
             <= self.master_open_deg
         ):
-            raise RuntimeError("主夹爪角度超出标定范围，可能发生回绕")
+            raise RuntimeError(f"主夹爪角度 {angle:.2f}° 超出标定范围，可能发生回绕")
         span = self.open_count - self.closed_count
         fraction = (angle - self.master_closed_deg) / (
             self.master_open_deg - self.master_closed_deg
@@ -86,6 +86,7 @@ class GripperConfig(BaseModel):
     calibration: Calibration | None = None
     manage_follower: bool = False
     position_enables_torque: bool = False
+    fast_follow: bool = False
     master_spring: MasterSpring | None = None
 
     @model_validator(mode="after")
@@ -96,6 +97,8 @@ class GripperConfig(BaseModel):
             raise ValueError("观察模式不允许控制夹爪")
         if self.position_enables_torque and not self.manage_follower:
             raise ValueError("位置写入使能仅适用于托管左夹爪")
+        if self.fast_follow and not self.manage_follower:
+            raise ValueError("快速跟随仅适用于托管左夹爪")
         if self.master_spring:
             rest = self.master_spring.rest_deg
             if (
