@@ -18,38 +18,83 @@ from vla_datacenter.inputs.cameras import (
 from vla_datacenter.runtime.cameras import CameraHub
 
 
-@pytest.mark.parametrize(
-    ("kind", "program"),
-    [
-        ("wrist", "x3_live"),
-        ("wrist", "wrist_cam_streamer.py"),
-        ("gemini", "gemini_preview.py"),
-        ("gemini", "gemini_capture.py"),
-    ],
-)
-def test_known_owner_before_it_has_opened_the_device(tmp_path, kind, program):
-    process = tmp_path / "proc" / "234"
-    process.mkdir(parents=True)
-    (process / "cmdline").write_bytes(f"python\0-u\0/path/{program}\0".encode())
-    assert ownership.occupied_by(kind, process.parent, tmp_path) == 234
-
-
-def test_usb_and_video_descriptor_conflicts(tmp_path):
-    proc = tmp_path / "proc"
-    fd = proc / "192" / "fd"
-    fd.mkdir(parents=True)
-    (fd.parent / "cmdline").write_bytes(b"unknown\0")
-    (fd / "8").symlink_to("/dev/video2")
-    (fd / "11").symlink_to("/dev/bus/usb/003/012")
+@pytest.fixture
+def camera_nodes(tmp_path):
+    usb = tmp_path / "bus/usb/devices"
+    for node, vendor, model, product, bus, number in (
+        ("1-10", "2e1a", "0002", "Insta360 X3", "1", "49"),
+        ("1-11", "2e1a", "ffff", "Other model", "1", "50"),
+        ("2-2", "2bc5", "0670", "Orbbec(R) Gemini(TM)", "2", "3"),
+    ):
+        device = usb / node
+        device.mkdir(parents=True)
+        for key, value in (
+            ("idVendor", vendor),
+            ("idProduct", model),
+            ("product", product),
+            ("busnum", bus),
+            ("devnum", number),
+        ):
+            (device / key).write_text(value)
     video = tmp_path / "class/video4linux/video2"
     video.mkdir(parents=True)
-    (video / "name").write_text("Orbbec Gemini")
-    usb = tmp_path / "bus/usb/devices/3-1"
-    usb.mkdir(parents=True)
-    for key, value in (("idVendor", "2e1a"), ("busnum", "3"), ("devnum", "12")):
-        (usb / key).write_text(value)
-    assert ownership.occupied_by("wrist", proc, tmp_path) == 192
-    assert ownership.occupied_by("gemini", proc, tmp_path) == 192
+    (video / "name").write_text("Orbbec(R) Gemini(TM): Orbbec Ge")
+    interface = usb / "2-2/2-2:1.2"
+    interface.mkdir()
+    (video / "device").symlink_to(interface)
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    return proc, tmp_path
+
+
+@pytest.mark.parametrize(
+    ("kind", "command"),
+    [
+        (
+            "wrist",
+            "python\0collector.py\0--preview-x3-script\0/path/wrist_cam_streamer.py",
+        ),
+        ("wrist", "/path/x3_live"),
+        ("wrist", "/path/vla-x3-capture"),
+        ("gemini", "python\0/path/gemini_preview.py"),
+        ("gemini", "python\0/path/gemini_capture.py"),
+    ],
+)
+def test_command_line_alone_does_not_claim_camera(camera_nodes, kind, command):
+    proc, sys = camera_nodes
+    process = proc / "4079312"
+    (process / "fd").mkdir(parents=True)
+    (process / "cmdline").write_bytes(command.encode() + b"\0")
+    (process / "fd/9").symlink_to("/tmp/x3.log")
+    assert ownership.occupied_by(kind, proc, sys) is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "node"),
+    [
+        ("wrist", "/dev/bus/usb/001/049"),
+        ("gemini", "/dev/bus/usb/002/003"),
+        ("gemini", "/dev/video2"),
+    ],
+)
+def test_descriptor_identifies_owner_until_release(camera_nodes, kind, node):
+    proc, sys = camera_nodes
+    fd = proc / "192/fd"
+    fd.mkdir(parents=True)
+    # 即使没有可读的 cmdline，设备句柄仍能确认占用者。
+    (fd / "8").symlink_to(node)
+    assert ownership.occupied_by(kind, proc, sys) == 192
+    (fd / "8").unlink()
+    assert ownership.occupied_by(kind, proc, sys) is None
+
+
+def test_unrelated_model_from_same_vendor_is_not_x3(camera_nodes):
+    proc, sys = camera_nodes
+    fd = proc / "193/fd"
+    fd.mkdir(parents=True)
+    (fd.parent / "cmdline").write_bytes(b"other\0")
+    (fd / "5").symlink_to("/dev/bus/usb/001/050")
+    assert ownership.occupied_by("wrist", proc, sys) is None
 
 
 def _wait(predicate):

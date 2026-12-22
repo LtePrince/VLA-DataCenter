@@ -1,4 +1,4 @@
-"""Linux 相机占用检查，只观察进程和文件描述符，不向其他进程发信号。"""
+"""按 Linux 设备节点和实际打开的文件描述符检查相机占用。"""
 
 import os
 import stat
@@ -6,57 +6,63 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-_PROGRAMS = {
-    "wrist": {"x3_live", "wrist_cam_streamer.py", "vla-x3-capture"},
-    "gemini": {"gemini_preview.py", "gemini_capture.py"},
+# USB 厂商、产品 ID 和型号标记。不同固件的产品 ID 可能不同。
+_CAMERAS = {
+    "wrist": ("2e1a", "0002", "insta360 x3"),
+    "gemini": ("2bc5", "0670", "gemini"),
 }
-_USB_VENDOR = {"wrist": "2e1a", "gemini": "2bc5"}
 
 
 def _device_nodes(kind: str, sys: Path) -> set[str]:
+    vendor, product, model = _CAMERAS[kind]
     nodes = set()
+    devices = set()
     for usb in (sys / "bus/usb/devices").glob("*/idVendor"):
         try:
-            if usb.read_text().strip() != _USB_VENDOR[kind]:
+            if usb.read_text().strip().lower() != vendor:
+                continue
+            ident = (usb.parent / "idProduct").read_text().strip().lower()
+            if (
+                ident != product
+                and model not in (usb.parent / "product").read_text().lower()
+            ):
                 continue
             bus = int((usb.parent / "busnum").read_text())
             dev = int((usb.parent / "devnum").read_text())
+            devices.add(usb.parent.resolve())
             nodes.add(f"/dev/bus/usb/{bus:03}/{dev:03}")
         except FileNotFoundError:  # 拔出
             continue
-    for name in (sys / "class/video4linux").glob("video*/name"):
+    for video in (sys / "class/video4linux").glob("video*"):
         try:
-            product = name.read_text().lower()
+            # 同一 USB 相机可暴露多路视频节点，节点名字可能被截短。
+            interface = (video / "device").resolve(strict=True)
         except FileNotFoundError:
             continue
-        if ("orbbec" if kind == "gemini" else "insta360") in product:
-            nodes.add(f"/dev/{name.parent.name}")
+        if any(interface.is_relative_to(device) for device in devices):
+            nodes.add(f"/dev/{video.name}")
     return nodes
 
 
 def occupied_by(
     kind: str, proc: Path = Path("/proc"), sys: Path = Path("/sys")
 ) -> int | None:
-    """识别尚未打开设备的相机程序，以及持有同一 USB 或视频节点的进程。"""
+    """只报告持有目标 USB 或视频节点的可见进程。"""
     nodes = _device_nodes(kind, sys)
-    names = _PROGRAMS[kind]
+    if not nodes:
+        return None
     for pid in proc.iterdir():
         if not pid.name.isdecimal():
             continue
         try:
-            args = (pid / "cmdline").read_bytes().split(b"\0")
-            if any(os.path.basename(os.fsdecode(a)) in names for a in args):
-                return int(pid.name)
-            if not nodes:
-                continue
             for fd in (pid / "fd").iterdir():
                 try:
                     if os.readlink(fd) in nodes:
                         return int(pid.name)
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
                     continue
         except (FileNotFoundError, ProcessLookupError, PermissionError):
-            # 系统服务即使属于当前用户也可能隐藏 fd，先匹配已知采集程序。
+            # 进程可能已退出或不允许查看其描述符。最终能否打开由 SDK 判定。
             continue
     return None
 

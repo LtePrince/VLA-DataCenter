@@ -148,6 +148,8 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。夹爪见[独立驱动](gripper.md)。没有碰撞检测或工作区地图。
 
-[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备，预检占用并用独占锁防止重复打开。X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
+[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
+
+X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
 
 [Recording](../../src/vla_datacenter/runtime/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。
