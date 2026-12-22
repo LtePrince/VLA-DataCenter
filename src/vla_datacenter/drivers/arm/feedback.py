@@ -14,12 +14,29 @@ class FeedbackUnavailable(RuntimeError):
 
 
 @dataclass(frozen=True)
+class DriverFlags:
+    voltage_low: bool
+    motor_overheat: bool
+    overcurrent: bool
+    driver_overheat: bool
+    collision: bool
+    driver_error: bool
+    stall: bool
+
+
+@dataclass(frozen=True)
 class Joint:
     index: int
     position_rad: float
     velocity_rad_s: float | None
     torque_nm: float | None
     enabled: bool | None
+    bus_voltage_v: float | None
+    driver_temp_c: float | None
+    motor_temp_c: float | None
+    bus_current_ma: int | None
+    motor_current_ma: int | None
+    flags: DriverFlags | None
 
 
 @dataclass(frozen=True)
@@ -64,6 +81,37 @@ def _receive(bus):
     return frames
 
 
+def _decode_joint(parser, index: int, position: float) -> Joint:
+    motor = getattr(parser, f"motor_state_{index}", None)
+    driver = getattr(parser, f"driver_state_{index}", None)
+    state = driver.msg.foc_status if driver else None
+    flags = None
+    if state is not None:
+        flags = DriverFlags(
+            voltage_low=state.voltage_too_low,
+            motor_overheat=state.motor_overheating,
+            overcurrent=state.driver_overcurrent,
+            driver_overheat=state.driver_overheating,
+            collision=state.collision_status,
+            driver_error=state.driver_error_status,
+            stall=state.stall_status,
+        )
+    # SDK 将两个独立的电流字段都解码为安培。低速帧的母线电流为无符号值。
+    return Joint(
+        index=index,
+        position_rad=position,
+        velocity_rad_s=motor.msg.velocity if motor else None,
+        torque_nm=motor.msg.torque if motor else None,
+        enabled=state.driver_enable_status if state is not None else None,
+        bus_voltage_v=round(driver.msg.vol, 1) if driver else None,
+        driver_temp_c=driver.msg.foc_temp if driver else None,
+        motor_temp_c=driver.msg.motor_temp if driver else None,
+        bus_current_ma=round(driver.msg.bus_current * 1000) if driver else None,
+        motor_current_ma=round(motor.msg.current * 1000) if motor else None,
+        flags=flags,
+    )
+
+
 def _decode(parser, frames) -> Feedback:
     # 聚合 get_joint_angles() 在缺组时会补零。必须先确认四组分别收齐。
     if not _ANGLES.keys() <= frames.keys():
@@ -74,17 +122,7 @@ def _decode(parser, frames) -> Feedback:
     joints = []
     for index in range(1, 8):
         position = getattr(groups[(index - 1) // 2], f"joint_{index}")
-        motor = getattr(parser, f"motor_state_{index}", None)
-        driver = getattr(parser, f"driver_state_{index}", None)
-        joints.append(
-            Joint(
-                index=index,
-                position_rad=position,
-                velocity_rad_s=motor.msg.velocity if motor else None,
-                torque_nm=motor.msg.torque if motor else None,
-                enabled=driver.msg.foc_status.driver_enable_status if driver else None,
-            )
-        )
+        joints.append(_decode_joint(parser, index, position))
 
     # 法兰位姿由三帧共同描述，按 SDK get_flange_pose 的顺序和范围整组校验。
     position_m = orientation_rad = None

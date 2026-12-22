@@ -112,9 +112,64 @@ def test_optional_feedback_not_fabricated(reader, tmp_path):
     assert data["control_mode"] is None and data["error_code"] is None
     assert data["position_m"] is None and data["orientation_rad"] is None
     for joint in data["joints"]:
-        for field in ("velocity_rad_s", "torque_nm", "enabled"):
+        for field in (
+            "velocity_rad_s",
+            "torque_nm",
+            "enabled",
+            "bus_voltage_v",
+            "driver_temp_c",
+            "motor_temp_c",
+            "bus_current_ma",
+            "motor_current_ma",
+            "flags",
+        ):
             assert joint[field] is None
     assert not list(tmp_path.iterdir())
+
+
+def test_joint_electrical_units_and_diagnostic_bits(reader):
+    client, _, emit = reader
+    # 每个关节恰好一个诊断位为真，bit 6 单独表示使能。
+    bits = {
+        0: "voltage_low",
+        1: "motor_overheat",
+        2: "overcurrent",
+        3: "driver_overheat",
+        4: "collision",
+        5: "driver_error",
+        7: "stall",
+    }
+    for i, bit in enumerate(bits, 1):
+        flags = (1 << bit) | (0x40 if i != 7 else 0)
+        emit(
+            0x260 + i, struct.pack(">HhbBH", 240 - i, 44 - i, 36 - i, flags, 40000 + i)
+        )
+        emit(0x250 + i, struct.pack(">hhi", 0, -1900 - i, 0))
+    _angles(emit)
+    joints = client.get("/api/arms/left/joints").json()["joints"]
+    for i, (joint, active) in enumerate(zip(joints, bits.values(), strict=True), 1):
+        assert joint["bus_voltage_v"] == (240 - i) / 10
+        assert joint["driver_temp_c"] == 44 - i
+        assert joint["motor_temp_c"] == 36 - i
+        assert joint["bus_current_ma"] == 40000 + i
+        assert joint["motor_current_ma"] == -1900 - i
+        assert joint["enabled"] is (i != 7)
+        assert joint["flags"] == {name: name == active for name in bits.values()}
+
+
+def test_electrical_feedback_groups_are_independent(reader):
+    client, _, emit = reader
+    emit(0x251, struct.pack(">hhi", 0, 276, 0))
+    emit(0x261, bytes(8), age=0.3)
+    emit(0x262, struct.pack(">HhbBH", 238, -2, -1, 0x40, 0))
+    emit(0x252, bytes(8), age=0.3)
+    _angles(emit)
+    first, second, *_ = client.get("/api/arms/right/joints").json()["joints"]
+    assert first["motor_current_ma"] == 276
+    assert first["bus_current_ma"] is None and first["flags"] is None
+    assert second["motor_current_ma"] is None and second["bus_current_ma"] == 0
+    assert second["driver_temp_c"] == -2 and second["motor_temp_c"] == -1
+    assert second["enabled"] is True and not any(second["flags"].values())
 
 
 def test_flange_pose_units_and_order(reader):

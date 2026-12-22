@@ -1,6 +1,6 @@
 # VLA-DataCenter
 
-机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。HTTP 服务提供七轴反馈查询、健康检查和文档。机械臂控制由本地 CLI 显式发起。
+机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。HTTP 服务提供七轴反馈、电机参数查询、健康检查和文档。机械臂控制由本地 CLI 显式发起。
 
 ## 启动
 
@@ -32,9 +32,13 @@ curl -fsS http://127.0.0.1:8000/api/arms/left/joints
 curl -fsS http://127.0.0.1:8000/api/arms/right/joints
 ```
 
-同一次查询返回七轴反馈和末端法兰位姿。`position_m` 为 XYZ 位置（米），`orientation_rad` 为 Rx、Ry、Rz 姿态角（弧度）。位姿反馈不完整时两项均为 `null`，七轴反馈仍可单独使用。
+同一次查询返回七轴反馈、电机诊断和末端法兰位姿。每轴分别报告母线和电机电流（mA）、电压（V）、驱动与电机温度（°C）和保护标志。`position_m` 为 XYZ 位置（米），`orientation_rad` 为 Rx、Ry、Rz 姿态角（弧度）。位姿反馈不完整时两项均为 `null`，七轴反馈仍可单独使用。
 
 前端服务设置 `DATACENTER_BACKEND_URL=http://127.0.0.1:8000`，浏览器通过前端同源路由读取。服务器本地部署时只需转发前端端口。若设备或 SDK 不可用，关节请求返回 HTTP 503，健康检查仍可用。字段和时效见[实现文档](docs/implement/architecture.md)。
+
+## 手动读取电机参数
+
+在 DataPanel 的「电机状态」点击「刷新」，通过空请求 `POST /api/arms/{side}/parameters` 查询当前臂的七轴限位、速度和加速度上限、碰撞等级及末端参数。`side` 为 `left` 或 `right`。该接口会发送固定的 CAN 查询帧，不申请控制权、不改写参数、不发送运动指令。关节反馈轮询不会触发这些查询。
 
 ## 机械臂 CLI
 

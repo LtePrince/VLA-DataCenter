@@ -12,11 +12,12 @@ src/vla_datacenter/
 ├── cli/main.py              serve、arm check、arm hold
 ├── api/
 │   ├── app.py               create_app() 创建 FastAPI 实例
-│   ├── joints.py            只读七轴反馈，校验左右臂
+│   ├── joints.py            七轴反馈和手动参数查询，校验左右臂
 │   └── health.py            进程健康检查
 ├── runtime/
 │   ├── devices.py           显式连接与逆序释放
 │   ├── joints.py            通道映射与关节状态快照
+│   ├── parameters.py        按臂限制手动查询频率
 │   └── arm.py               机械臂检查与保持流程
 ├── types/frames.py          单路数据与帧组
 ├── inputs/cameras/
@@ -26,6 +27,7 @@ src/vla_datacenter/
     ├── base.py              DeviceDriver 协议
     ├── arm/control.py       按 CAN 通道加锁及只读观察锁表
     ├── arm/feedback.py      被动接收 SocketCAN 并用 NERO 协议解析
+    ├── arm/parameters.py    固定的 NERO 参数查询和应答解析
     ├── arm/nero.py          pyAgxArm 接入、反馈检查与 MIT 保持
     └── gripper/             预留独立串口夹爪驱动
 ```
@@ -58,7 +60,7 @@ def read_once(kind, builders):
 
 `GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
 
-[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，使用 v1.11 与 v1.12 共用的 v111 反馈解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机反馈为 `0x251–257`，使能为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
+[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，使用 v1.11 与 v1.12 共用的 v111 反馈解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
 
 同一接收窗口还收集法兰反馈 `0x2A2`（X、Y）、`0x2A3`（Z、Rx）和 `0x2A4`（Ry、Rz）。SDK 将位置从微米换算为米，角度从千分之一度换算为弧度。三帧均有效且未超过 150 ms 后按 SDK 的 `get_flange_pose` 顺序组装，调用 `Validator.is_pose6` 检查角度范围。任一帧缺失、过期或姿态校验失败时，两个位姿字段同时为 `null`，不影响关节角度的可用性。
 
@@ -67,12 +69,36 @@ def read_once(kind, builders):
 | `side`、`channel` | 所选侧和服务器 CAN 通道 |
 | `timestamp`、`age_ms` | 四组角度中最早的主机接收时间（Unix 秒），以及采样时该组的年龄（毫秒），不含浏览器和隧道延迟 |
 | `joints` | 七项，按 `index` 1 至 7 排序。每项包含 `position_rad`、`velocity_rad_s`、电流估算的 `torque_nm` 和布尔值 `enabled` |
+| `joints[].bus_voltage_v`、`driver_temp_c`、`motor_temp_c` | 低速帧中的母线电压（V）、驱动器温度与电机温度（°C） |
+| `joints[].bus_current_ma`、`motor_current_ma` | 低速帧的无符号母线电流与高速帧的有符号电机电流。SDK 解码值以 A 表示，接口分别换算为整数 mA |
+| `joints[].flags` | 低速帧的七个布尔诊断标志。该帧缺失时整个对象为 `null` |
 | `position_m` | 法兰在基座坐标系中的位置 `[X, Y, Z]`（米），未应用工具偏移 |
 | `orientation_rad` | 法兰姿态 `[Rx, Ry, Rz]`（roll、pitch、yaw，弧度），固定轴 XYZ 旋转，矩阵为 `Rz · Ry · Rx` |
 | `control_mode`、`mode_feedback`、`arm_status`、`motion_status`、`teach_status`、`error_code` | SDK 控制模式、运动模式、机械臂状态、运动状态、示教状态枚举名及整数故障码 |
 | `lock_held`、`lock_pid` | 按锁文件设备号和 inode 查询 Linux `/proc/locks`，不读取残留 PID、不创建或试拿锁。无法确认时为 `null` |
 
+每轴低速帧的状态字节由 SDK 解码。位 0 至 5 依次对应 `flags.voltage_low`、`motor_overheat`、`overcurrent`、`driver_overheat`、`collision` 和 `driver_error`，位 6 仍单独返回 `enabled`，位 7 对应 `flags.stall`。高速帧和低速帧各自判断时效，任一帧缺失不影响另一帧。
+
 无效侧别返回 422。缺少 SDK、通道不可用、角度不齐或任一必需帧超过 150 ms 时返回 503 和 `detail`，其余缺失的反馈字段为 `null`。快照及不可用响应使用 `Cache-Control: no-store`。请求不会调用 CLI 控制路径。
+
+## 手动查询电机参数
+
+`POST /api/arms/{side}/parameters` 与关节反馈共用左右臂映射，不接受查询参数、请求体或跨源浏览器调用。[运行层](../../src/vla_datacenter/runtime/parameters.py) 在单个服务进程内按臂限制并发和频率。每臂同一时间最多一轮，两次开始至少间隔 1 秒。重复请求直接返回 429，不排队。这里的互斥仅用于参数读取，不涉及 CAN 控制权文件锁。
+
+[电机参数驱动](../../src/vla_datacenter/drivers/arm/parameters.py) 通过临时 SocketCAN 套接字按顺序发出最多 16 帧。仅允许 UMI 版 NERO SDK 的两种查询。
+
+- `0x472` 逐轴查询角度与速度上限、加速度上限，按关节索引匹配 `0x473` 和 `0x47C`。
+- `0x477` 查询法兰参数及碰撞等级，匹配 `0x478` 和 `0x47B`。设置、周期反馈和负载使能均关闭，载荷与 SDK 默认查询逐字节比对测试。
+
+收发共用 1 秒预算，不自动重发。仅解析已经发出对应查询之后收到的有效应答。返回 `side`、`channel`、`timestamp`（最后有效应答的 Unix 秒）、`joints`（按 J1 至 J7 排列）和 `flange`。缺失的量单独返回 `null`，没有有效应答或通道不可用时返回 503。响应禁用缓存。
+
+| 字段 | 含义和单位 |
+| --- | --- |
+| `joints[].min_angle_deg`、`max_angle_deg` | 最小、最大角度（°） |
+| `joints[].max_velocity_rad_s`、`max_acceleration_rad_s2` | 最大角速度（rad/s）与最大角加速度（rad/s²） |
+| `joints[].collision_level` | 关节碰撞保护等级 |
+| `flange.linear_velocity_m_s`、`linear_acceleration_m_s2` | 末端线速度（m/s）与线加速度（m/s²）上限 |
+| `flange.angular_velocity_rad_s`、`angular_acceleration_rad_s2` | 末端角速度（rad/s）与角加速度（rad/s²）上限 |
 
 ## NERO 控制流程
 
@@ -93,6 +119,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | ------------------- | ----------------------------------- |
 | `GET /health`       | HTTP 200，JSON 为 `{"status":"ok"}` |
 | `GET /api/arms/{side}/joints` | HTTP 200，单臂七轴关节及末端法兰位姿快照 |
+| `POST /api/arms/{side}/parameters` | HTTP 200，单臂关节限制、碰撞等级与法兰参数 |
 | `GET /docs`         | Swagger UI 交互文档                 |
 | `GET /openapi.json` | FastAPI 生成的 OpenAPI 描述         |
 
