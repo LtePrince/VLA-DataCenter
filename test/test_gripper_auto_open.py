@@ -132,12 +132,68 @@ def test_open_rejects_feedback_four_counts_past_limit(opening_station):
     _check_release(station.link)
 
 
-def test_right_must_stay_released_before_takeover(opening_station):
+@pytest.mark.parametrize("angle", [9.4, 54, 57.5])
+def test_mismatch_keeps_shadow_starting_until_master_released(opening_station, angle):
+    station = opening_station
+    _position(station, _OPEN)
+    station.robot.msg.value = angle
+    pair = _settle(station)
+    for _ in range(10):
+        sample = pair.step()
+        assert not pair.ready and sample["follower_phase"] == "opening"
+        assert not station.link.writes
+        station.clock.sleep(0.04)
+    station.robot.move_gripper_deg.assert_not_called()
+    station.robot.msg.value = 56.442
+    assert _tick(station, pair) is None and not pair.ready
+    assert station.link.commands == [_OPEN]
+    _finish_opening(station, pair)
+    pair.close()
+    _check_release(station.link)
+
+
+def test_right_grip_during_opening_pauses_without_reversing_or_aborting(
+    opening_station,
+):
+    station = opening_station
+    pair = _take_over(station, 2083)
+    for _ in range(5):
+        _tick(station, pair)
+        _position(station, station.link.commands[-1])
+    before = station.link.commands.copy()
+    station.robot.msg.value = 55.40
+    for _ in range(315):
+        assert _tick(station, pair) is None and not pair.ready
+    assert station.link.commands == before
+    station.robot.msg.value = 56.442
+    _finish_opening(station, pair)
+    pair.close()
+    _check_release(station.link)
+
+
+@pytest.mark.parametrize("wait_ms", [20, 40])
+def test_full_open_and_two_matching_feedback_frames_required(opening_station, wait_ms):
+    station = opening_station
+    pair = _take_over(station, _OPEN)
+    assert _tick(station, pair) is None and not pair.ready
+    station.robot.msg.value = 45
+    station.clock.sleep(wait_ms / 1000)
+    sample = pair.step()
+    assert sample["follower_count"] == _OPEN
+    assert not pair.ready and sample["follower_phase"] == "opening"
+    station.robot.msg.value = 56.442
+    _finish_opening(station, pair)
+    assert station.link.commands == [_OPEN]
+    pair.close()
+    _check_release(station.link)
+
+
+def test_can_stop_while_waiting_for_master_without_engaging_left(opening_station):
     station = opening_station
     pair = _settle(station)
-    station.robot.msg.value = 54
-    with pytest.raises(RuntimeError, match="松开右夹爪"):
-        pair.step()
+    station.robot.msg.value = 35
+    assert not pair.step()["follower_enabled"] and not pair.ready
+    pair.close()
     assert station.link.closed and not station.link.writes
     station.robot.move_gripper_deg.assert_not_called()
 
@@ -184,7 +240,6 @@ def test_cached_feedback_cannot_advance_opening_or_repeat_spring(opening_station
 @pytest.mark.parametrize(
     ("fault", "reason"),
     [
-        ("squeeze", "松开右夹爪"),
         ("lock", "失锁"),
         ("missing", "反馈缺失"),
         ("load", "限矩"),
@@ -198,9 +253,7 @@ def test_fault_during_opening_stops_and_releases(opening_station, fault, reason)
     station = opening_station
     pair = _take_over(station)
     assert _tick(station, pair) == 2270
-    if fault == "squeeze":
-        station.robot.msg.value = 54
-    elif fault == "lock":
+    if fault == "lock":
         station.robot.locked = False
     elif fault == "missing":
         station.robot.get_gripper_status = Mock(return_value=None)

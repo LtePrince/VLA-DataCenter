@@ -17,11 +17,8 @@ from vla_datacenter.drivers.arm import (
     create_arm,
 )
 from vla_datacenter.drivers.arm.control import ControlLease, control_session
-from vla_datacenter.runtime.grippers import (
-    GripperPair,
-    create_gripper_pair,
-    open_home_release,
-)
+from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
+from vla_datacenter.runtime.home_gripper import HomeGripper, open_home_release
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
@@ -427,7 +424,24 @@ class MotionPair:
             raise ArmNotReady("回 HOME 已取消")
         self._verify()
         if since is not None and not 0 <= time.monotonic() - since < _TIMEOUT:
-            raise ArmNotReady("回位前双臂控制周期超时")
+            raise ArmNotReady("回 HOME 双臂控制周期超时")
+
+    def _open_at_home(self, reset: HomeGripper, goal: _Position, stop: Event):
+        """仅在确认到位后张开左爪，期间持续驱动双臂持位。"""
+        last = self._command_starts[0]
+        while True:
+            self._check_home(stop, last)
+            last = time.monotonic()
+            measured = self._drive(self._last, stop=stop)
+            if any(_distance(q, goal) > _MATCH for q in measured.values()):
+                raise ArmNotReady("双臂偏离 HOME，停止张开左夹爪")
+            self._check_home(stop, last)
+            done = reset.step(lambda: self._check_home(stop, last))
+            self._check_home(stop, last)
+            self._pause(last)
+            if done:
+                self._check_home(stop, last)
+                return
 
     def _home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
         with self._operation(), ExitStack() as resources:
@@ -436,34 +450,47 @@ class MotionPair:
                 arm.validate_target(goal, _MARGIN)
                 arm.validate_target(via, _MARGIN)
             resuming = self._shadow
+            reset = None
             self._check_home(stop, self._tick if resuming else None)
             if resuming:
                 self._shadow = False
                 if self._grippers_active:
                     self._gripper_sample = None
-                    self._grippers.pause_for_home()
+                    reset = self._grippers.pause_for_home()
                     self._check_home(stop, self._tick)
                 # 沿用最后一轮的双臂目标和右臂重力前馈，逐步恢复持位刚度。
                 self._restore_hold(self._last, stop)
             else:
-                resources.enter_context(
+                reset = resources.enter_context(
                     open_home_release(lambda: self._check_home(stop))
                 )
                 self._check_home(stop)
             current = self._stationary(hold_stop=stop if resuming else None)
             self._check_home(stop)
             near = all(_distance(q, goal) <= _MATCH for q in current.values())
-            if resuming or not all(
-                _distance(q, goal) <= math.radians(0.1) for q in current.values()
+            if (
+                reset is not None
+                or resuming
+                or not all(
+                    _distance(q, goal) <= math.radians(0.1) for q in current.values()
+                )
             ):
                 self._establish(self._last if resuming else current, stop)
                 if not near:
                     self._segment(via, stop)
                 self._segment(goal, stop)
-            if resuming:
+            if reset is not None or resuming:
                 current = self._stationary(hold_stop=stop)
                 if any(_distance(q, goal) > _MATCH for q in current.values()):
-                    raise ArmNotReady("回 HOME 后未稳定在目标位置，已停止影子模式")
+                    raise ArmNotReady("回 HOME 后未稳定在目标位置，已停止后续动作")
+                self._check_home(stop)
+            if reset is not None:
+                self._open_at_home(reset, goal, stop)
+            if resuming:
+                if reset is not None:
+                    current = self._stationary(hold_stop=stop)
+                    if any(_distance(q, goal) > _MATCH for q in current.values()):
+                        raise ArmNotReady("左爪张开后双臂偏离 HOME，已停止影子模式")
                 if not aligned(current["left"], current["right"]):
                     raise ArmNotReady("回 HOME 后双臂未对齐，已停止影子模式")
                 if stop.is_set():
@@ -515,7 +542,8 @@ class MotionPair:
             age = now - self._began
             self._gain = self._gain_start + (1 - self._gain_start) * _smooth(age / 2)
             self._soft = _smooth((age - 2) / 3)
-            if age < 5 and _distance(master, self._start) > _MATCH:
+            matching_grip = self._grippers_active and not self._grippers.ready
+            if (age < 5 or matching_grip) and _distance(master, self._start) > _MATCH:
                 raise ArmNotReady("主臂柔顺过渡期间偏移过大")
             if _distance(master, current["left"]) > math.radians(15):
                 raise ArmNotReady("主从臂位置偏差过大")
@@ -525,7 +553,10 @@ class MotionPair:
                 for x, y in zip(self._last["left"], master, strict=True)
             )
             self._drive(
-                {"left": follower, "right": self._start if age < 5 else master},
+                # 夹爪对位期间只维持双臂起始目标，不提前跟随右臂动作。
+                self._last
+                if matching_grip
+                else {"left": follower, "right": self._start if age < 5 else master},
                 kp=10 - 8.5 * self._soft,
                 kd=0.8 - 0.5 * self._soft,
                 before_send=(
@@ -537,6 +568,12 @@ class MotionPair:
                 arm_cpu = thread_time() - cpu_start
                 try:
                     self._gripper_sample = dict(self._grippers.step())
+                    if (
+                        matching_grip
+                        and self._grippers.ready
+                        and not aligned(current["left"], master)
+                    ):
+                        raise ArmNotReady(ALIGNMENT_HINT)
                 except RuntimeError as exc:
                     exc.add_note(
                         f"双臂循环间隔 {dt * 1000:.1f} ms，"

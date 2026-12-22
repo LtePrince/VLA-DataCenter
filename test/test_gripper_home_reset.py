@@ -9,7 +9,7 @@ from test_gripper_auto_open import _finish_opening, _take_over
 from test_gripper_shadow import rig as rig
 
 from vla_datacenter.drivers.gripper import ST3215Gripper, st3215
-from vla_datacenter.runtime.grippers import open_home_release
+from vla_datacenter.runtime.home_gripper import open_home_release
 
 _RELEASE = [_DISABLE, _READ_ENABLE, _READ_ENABLE]
 

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from test_gripper_2080 import _CONFIG, _DISABLE, _READ_ENABLE, _READ_STATE, ManagedLink
@@ -15,13 +15,13 @@ from test_gripper_shadow import Link, Robot
 from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import control, nero
 from vla_datacenter.drivers.gripper import agx, st3215
-from vla_datacenter.runtime import grippers, motion
+from vla_datacenter.runtime import grippers, home_gripper, motion
 
 
 @pytest.fixture
 def rig(robot, monkeypatch, tmp_path):
     clock = robot.clock
-    for module in (motion, agx, grippers):
+    for module in (motion, agx, grippers, home_gripper):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(motion, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7))
@@ -141,33 +141,65 @@ def managed(configured):
 _RELEASE = [_DISABLE, _READ_ENABLE, _READ_ENABLE]
 
 
-def _require_release_before_motion(rig):
-    link = rig.link
-    before = len(link.requests)
-    for arm in (rig.left, rig.right):
+def _home_and_open(rig, angle, *, resume=False):
+    """卸力后模拟负载消失。直到双臂到位，夹爪只应收到卸力和确认。"""
+    link, arms = rig.link, (rig.left, rig.right)
+    before, count = len(link.requests), len(link.commands)
+    initial = [len(arm.sent) for arm in arms]
+    reached = [math.radians(angle)] + [0.0] * 6
+    writes_at = []
+    write = link.write
+    link.set_word(60, 80)
 
-        def move(*, send=arm.move_mit, **cmd):
-            assert not link.closed and not link.reg[40]
-            assert [r[4:-1] for r in link.requests[before:]] == _RELEASE
-            send(**cmd)
+    def replay(request):
+        packet = request[4:-1]
+        assert not link.closed and not rig.pair.ready
+        if len(link.requests) < before + len(_RELEASE):
+            assert [len(arm.sent) for arm in arms] == initial
+        else:
+            for arm in arms:
+                assert arm.angles == pytest.approx(reached)
+        size = write(request)
+        if packet == _DISABLE:
+            link.set_word(60, 0)
+        elif packet[:2] == bytes((3, 41)):
+            writes_at.append([len(arm.sent) for arm in arms])
+            link.set_word(56, link.commands[-1])
+            link.set_word(67, link.commands[-1])
+        return size
 
-        arm.move_mit = move
+    with patch.object(link, "write", replay):
+        rig.pair.home([angle] + [0.0] * 6, [0.0] * 7, Event(), resume_shadow=resume)
+    packets = link.packets[before:]
+    goals = link.commands[count:]
+    assert packets[:4] == [*_RELEASE, _READ_STATE]
+    assert packets[-3:] == _RELEASE and not link.reg[40]
+    assert goals[-1] == 2699
+    assert all(0 < b - a <= 8 for a, b in zip(goals, goals[1:]))
+    assert link.profiles[count:] == [(5, 0, 100)] * len(goals)
+    # 每两条开度指令之间，双臂都应收到完整的新一轮持位目标。
+    for first, last in zip(writes_at, writes_at[1:]):
+        for arm, i, j in zip(arms, first, last, strict=True):
+            targets = arm.sent[i:j]
+            assert len(targets) >= 7 and len(targets) % 7 == 0
+            assert [c["p_des"] for c in targets] == pytest.approx(
+                reached * (len(targets) // 7)
+            )
+    return goals
 
 
 @pytest.mark.parametrize("enabled", [0, 1])
 @pytest.mark.parametrize("angle", [0.0, 4.0])
-def test_standalone_home_only_disables_left_gripper(
+def test_standalone_home_opens_left_only_after_arrival(
     configured, monkeypatch, enabled, angle
 ):
     rig = configured
-    factory = Mock(side_effect=AssertionError("独立回位不接管夹爪"))
+    factory = Mock(side_effect=AssertionError("独立回位不能连接主夹爪"))
     monkeypatch.setattr(motion, "create_gripper_pair", factory)
     rig.link.reg[40] = enabled
-    rig.link.set_word(60, 80)
     rig.master.msg.value = 12
-    _require_release_before_motion(rig)
-    rig.pair.home([angle] + [0.0] * 6, [0.0] * 7, Event())
-    assert rig.link.packets == _RELEASE and rig.link.closed and not rig.link.reg[40]
+    goals = _home_and_open(rig, angle)
+    assert goals[0] == 2278 and rig.link.closed
     assert rig.pair.gripper_snapshot is None
     assert (
         rig.left.angles[0] == rig.right.angles[0] == pytest.approx(math.radians(angle))
@@ -176,6 +208,18 @@ def test_standalone_home_only_disables_left_gripper(
     factory.assert_not_called()
     rig.right.init_effector.assert_not_called()
     rig.master.move_gripper_deg.assert_not_called()
+
+
+def test_managed_without_auto_open_only_releases(configured):
+    rig = configured
+    config = json.loads(_CONFIG.read_text())
+    config.pop("squeeze")
+    config.pop("open_on_start")
+    Path(os.environ["VLA_GRIPPER_CONFIG"]).write_text(json.dumps(config))
+    rig.link.reg[40] = 1
+    rig.pair.home([4.0] + [0.0] * 6, [0.0] * 7, Event())
+    assert rig.link.packets == _RELEASE and rig.link.closed and not rig.link.reg[40]
+    rig.right.init_effector.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["observe", "follow"])
@@ -233,6 +277,55 @@ def test_standalone_home_stops_before_motion_if_release_fails(configured, fault)
     rig.master.move_gripper_deg.assert_not_called()
 
 
+def test_missed_arm_goal_prevents_gripper_opening(configured):
+    rig = configured
+    # 右臂保持在零位。4° 偏差未触发 5° 跟踪保护，但已超过 HOME 到位容差。
+    rig.right.move_mit = type(rig.right).move_mit.__get__(rig.right)
+    with pytest.raises(RuntimeError, match="未到达目标位置"):
+        rig.pair.home([4.0] + [0.0] * 6, [0.0] * 7, Event())
+    assert rig.link.closed and rig.link.packets == _RELEASE
+    rig.right.init_effector.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("cancel", "取消"),
+        ("stuck", "未跟上"),
+        ("drift", "偏离 HOME"),
+        ("lost", "控制锁"),
+    ],
+)
+def test_failure_during_post_home_opening_stops_and_releases(configured, fault, reason):
+    rig = configured
+    link, stop = rig.link, Event()
+    interrupted = []
+
+    def interrupt():
+        if len(link.commands) != 2:
+            return
+        assert (
+            rig.left.angles[0] == rig.right.angles[0] == pytest.approx(math.radians(4))
+        )
+        if fault == "cancel":
+            stop.set()
+        elif fault == "drift":
+            rig.right.angles[0] -= math.radians(3.5)
+        elif fault == "lost":
+            control._lock_path(get_arms()["right"].channel).unlink()
+        interrupted.append((len(rig.left.sent), len(rig.right.sent)))
+
+    link.after_position = interrupt
+    with pytest.raises(RuntimeError, match=reason):
+        rig.pair.home([4.0] + [0.0] * 6, [0.0] * 7, stop)
+    assert link.commands == [2278, 2286]
+    assert link.closed and link.packets[-3:] == _RELEASE and not link.reg[40]
+    if fault in ("cancel", "lost"):
+        assert interrupted == [(len(rig.left.sent), len(rig.right.sent))]
+    assert not rig.pair.ready and rig.pair.gripper_snapshot is None
+    rig.right.init_effector.assert_not_called()
+
+
 def test_shadow_home_disables_without_preflight_on_existing_connection(managed):
     rig = managed
     rig.master.msg.value = 54
@@ -241,15 +334,12 @@ def test_shadow_home_disables_without_preflight_on_existing_connection(managed):
     assert rig.link.commands[-1] == 2667
     rig.link.set_word(56, 2667)
     rig.link.set_word(67, 2667)
-    rig.link.set_word(60, 80)
     rig.left.clock.sleep(0.04)
-    before = len(rig.link.requests)
-    _require_release_before_motion(rig)
     rig.master.move_gripper_deg.reset_mock()
     rig.master.get_gripper_status = Mock(return_value=None)
-    rig.pair.home([4.0] + [0.0] * 6, [0.0] * 7, Event(), resume_shadow=True)
+    goals = _home_and_open(rig, 4.0, resume=True)
     assert rig.left.angles[0] == rig.right.angles[0] == pytest.approx(math.radians(4))
-    assert rig.link.packets[before:] == _RELEASE
+    assert goals == [2667, 2675, 2683, 2691, 2699]
     rig.master.get_gripper_status.assert_not_called()
     rig.master.move_gripper_deg.assert_not_called()
     assert not rig.link.closed and not rig.link.reg[40]
@@ -257,10 +347,11 @@ def test_shadow_home_disables_without_preflight_on_existing_connection(managed):
     rig.serial.assert_called_once()
     rig.right.init_effector.assert_called_once_with("agx_gripper")
     # 恢复标记不预读右端。直到下一轮影子采样才会发现反馈缺失。
+    before = len(rig.link.requests)
     with pytest.raises(RuntimeError, match="主夹爪反馈缺失"):
         rig.pair.step()
     rig.master.get_gripper_status.assert_called_once()
-    assert rig.link.packets[before:] == [*_RELEASE, _READ_STATE]
+    assert rig.link.packets[before:] == [_READ_STATE]
     assert rig.link.closed and not rig.link.reg[40]
 
 
@@ -283,28 +374,36 @@ def test_shadow_home_requires_confirmed_release_before_arm_targets(managed):
 def test_managed_home_in_shadow_keeps_serial_and_rechecks_alignment(managed):
     rig = managed
     pair, link, clock = rig.pair, rig.link, rig.left.clock
-    before_home = link.commands.copy()
-    before = len(link.requests)
     rig.master.get_gripper_status = Mock(wraps=rig.master.get_gripper_status)
     springs = rig.master.move_gripper_deg.call_count
     assert springs > 0
     clock.sleep(0.04)
-    pair.home([4.0] + [0.0] * 6, [0.0] * 7, Event(), resume_shadow=True)
-    assert rig.left.angles[0] == rig.right.angles[0] == pytest.approx(math.radians(4))
-    assert not link.closed and not link.reg[40] and not pair.ready
-    assert link.packets[before:] == _RELEASE
+    assert _home_and_open(rig, 4.0, resume=True) == [2699]
+    assert not link.closed and not pair.ready
     rig.master.get_gripper_status.assert_not_called()
+    # 卸力后实测开度有变化，恢复时必须重新采样并完成夹爪匹配。
+    link.set_word(56, 2667)
+    link.set_word(67, 2667)
+    before = len(link.commands)
     for _ in range(125):
         pair.step()
         assert not pair.ready and not link.reg[40]
         clock.sleep(0.04)
     assert rig.master.move_gripper_deg.call_count == springs
     clock.sleep(0.01)
-    for _ in range(3):
+    for goal in (2667, 2675, 2683, 2691, 2699):
         pair.step()
+        assert not pair.ready and link.reg[40] and link.commands[-1] == goal
+        link.set_word(56, goal)
+        link.set_word(67, goal)
         clock.sleep(0.04)
-    assert pair.ready and link.reg[40] and link.commands == [*before_home, 2699]
-    assert rig.master.move_gripper_deg.call_count == springs + 3
+    pair.step()
+    assert not pair.ready
+    clock.sleep(0.04)
+    pair.step()
+    assert pair.ready and link.reg[40]
+    assert link.commands[before:] == [2667, 2675, 2683, 2691, 2699]
+    assert rig.master.move_gripper_deg.call_count == springs + 7
     rig.serial.assert_called_once()
     rig.right.init_effector.assert_called_once_with("agx_gripper")
     pair.finish_shadow()
@@ -452,3 +551,38 @@ def test_gripper_failure_clears_snapshot_and_stops_both_arms(rig, fault):
     with pytest.raises(RuntimeError):
         pair.step()
     assert sent == (len(rig.left.sent), len(rig.right.sent))
+
+
+def test_shadow_holds_arms_until_two_fresh_gripper_matches(configured):
+    rig = configured
+    pair, link, clock = rig.pair, rig.link, rig.left.clock
+    rig.master.msg.value = 30
+    link.set_word(56, 2699)
+    link.set_word(67, 2699)
+    pair.prepare_shadow()
+    for _ in range(135):
+        # 即使右臂实测有轻微偏移，左臂也不得提前跟随。
+        rig.right.angles[0] = math.radians(1)
+        pair.step()
+        assert not pair.ready and not link.writes
+        assert rig.left.angles[0] == 0
+        clock.sleep(0.04)
+    assert pair.gripper_snapshot["follower_phase"] == "opening"
+    rig.master.msg.value = 56.442
+    pair.step()
+    assert link.commands == [2699] and not pair.ready
+    for angle, ready in [
+        (56.442, False),
+        (55.4, False),
+        (56.442, False),
+        (56.442, True),
+    ]:
+        rig.master.msg.value = angle
+        clock.sleep(0.04)
+        pair.step()
+        assert pair.ready is ready
+        assert rig.left.angles[0] == 0
+    rig.right.angles[0] = math.radians(1)
+    clock.sleep(0.04)
+    pair.step()
+    assert rig.left.angles[0] > 0
