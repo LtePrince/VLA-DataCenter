@@ -57,7 +57,7 @@ def _finish_opening(station, pair):
     assert link.commands[-1] == _OPEN
 
 
-@pytest.mark.parametrize("start", [1944, 2262, 2698, _OPEN])
+@pytest.mark.parametrize("start", [1931, 1943, 1944, 2262, 2698, _OPEN])
 def test_start_opens_from_any_valid_width_then_follows(opening_station, start):
     station = opening_station
     pair = _take_over(station, start)
@@ -86,8 +86,10 @@ def test_start_opens_from_any_valid_width_then_follows(opening_station, start):
 @pytest.mark.parametrize(
     ("register", "value", "reason"),
     [
-        (56, 1943, "范围"),
+        (56, 1930, "范围"),
         (56, 2700, "范围"),
+        (42, 1930, "目标.*范围"),
+        (42, 2700, "目标.*范围"),
         (60, 1, "空载"),
         (58, 1, "静止"),
         (67, 2261, "原位目标"),
@@ -102,6 +104,32 @@ def test_opening_still_requires_safe_takeover(opening_station, register, value, 
         station.make().open()
     assert station.link.closed and not station.link.writes
     station.robot.move_gripper_deg.assert_not_called()
+
+
+@pytest.mark.parametrize("actual", [2700, 2701, 2702])
+def test_open_accepts_small_measured_overshoot_after_enable(opening_station, actual):
+    station = opening_station
+    pair = _take_over(station, _OPEN - 4)
+    assert _tick(station, pair) == _OPEN
+    # RAM 42 保持 2699，只有实测位置稍微越过目标。
+    _position(station, _OPEN)
+    station.link.set_word(56, actual)
+    assert _tick(station, pair) is None and not pair.ready
+    assert _tick(station, pair) is None and pair.ready
+    assert _tick(station, pair) is None
+    assert station.link.commands == [_OPEN - 4, _OPEN]
+    pair.close()
+    _check_release(station.link)
+
+
+def test_open_rejects_feedback_four_counts_past_limit(opening_station):
+    station = opening_station
+    pair = _take_over(station, _OPEN)
+    station.link.set_word(56, 2703)
+    with pytest.raises(RuntimeError, match="范围.*2703"):
+        _tick(station, pair)
+    assert not pair.ready and station.link.commands == [_OPEN]
+    _check_release(station.link)
 
 
 def test_right_must_stay_released_before_takeover(opening_station):

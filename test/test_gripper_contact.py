@@ -137,8 +137,89 @@ def test_mapping_preserves_calibration_and_endpoints(opening_station):
     assert config.follow_target(55.49) == config.follow_target(100) == 2699
     assert config.follow_target(40) == 2325
     assert config.follow_target(30) == 2082
-    assert config.follow_target(24.26) == config.follow_target(4.1) == 1944
+    assert config.follow_target(24.26) == 1944
+    assert config.follow_target(19.5) == config.follow_target(4.1) == 1931
+    assert config.command_limits == (1931, 2699)
+    assert config.contact_lead_counts == 156
     counts = [config.follow_target(i / 10) for i in range(41, 1001)]
     assert counts == sorted(counts)
     with pytest.raises(RuntimeError, match="回绕"):
         config.follow_target(0.1)
+
+
+def _deep_grip(grasp):
+    station, tick = grasp
+    link = station.link
+    # 先在 2670 处接触，普通捏合最多领先 32 格。
+    for _ in range(15):
+        tick(50, 2670, 85)
+    assert link.commands[-1] == 2638
+    written = len(link.commands)
+    assert tick(19.5, 2670, 85)["command_count"] is None
+    # 连续深捏、方向正确、仍低于限矩时才低速加紧。
+    for _ in range(45):
+        tick(19.5, 2670, 85)
+    expected = list(range(2635, 2514, -3)) + [2514]
+    assert link.commands[written:] == expected
+    assert link.profiles[written:] == [(5, 0, 100)] * len(expected)
+    assert 2670 - min(link.commands) == 156
+
+
+def test_deep_grip_stops_at_35_mm_then_releases(grasp):
+    station, tick = grasp
+    _deep_grip(grasp)
+    assert tick(19.5, 2670, 195)["follower_phase"] == "holding"
+    assert tick(56.438, 2670, 200)["command_count"] is None
+    assert tick(56.438, 2670, 200)["command_count"] == 2699
+    assert station.link.profiles[-1] == (100, 0, 3000)
+    assert all(packet[1] == 41 for packet in station.link.writes)
+
+
+def test_relaxing_to_normal_range_reduces_extra_pressure_on_thick_object(grasp):
+    station, tick = grasp
+    _deep_grip(grasp)
+    assert tick(25, 2670, 200)["command_count"] == 2670 - 32
+    assert station.link.reg[40]
+
+
+def test_deep_grip_still_respects_limit_and_actual_issued_distance(grasp):
+    station, tick = grasp
+    for _ in range(20):
+        tick(19, 2670, 200)
+    assert station.link.commands == [2699, 2667]
+    with pytest.raises(RuntimeError, match="跟踪偏差过大"):
+        tick(19, 2628, 100)
+
+
+def test_deep_grip_excess_error_still_stops(grasp):
+    station, tick = grasp
+    _deep_grip(grasp)
+    with pytest.raises(RuntimeError, match="跟踪偏差过大"):
+        tick(19.5, 2677, 80)
+    assert station.link.commands[-1] == 2514
+
+
+def test_deep_grip_no_further_closure_on_load_loss(grasp):
+    station, tick = grasp
+    _deep_grip(grasp)
+    with pytest.raises(RuntimeError, match="未跟上"):
+        for _ in range(6):
+            tick(19.5, 2670, 0)
+    assert station.link.commands[-1] == 2514
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("min_count", 1930),
+        ("min_count", 1944),
+        ("full_grip_deg", 25),
+        ("max_contact_lead_mm", 35.01),
+        ("max_contact_lead_mm", 0),
+    ],
+)
+def test_reject_invalid_squeeze_before_any_io(opening_station, key, value):
+    opening_station.config["squeeze"][key] = value
+    with pytest.raises(ValueError):
+        opening_station.make()
+    assert not opening_station.link.requests

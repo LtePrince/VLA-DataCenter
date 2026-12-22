@@ -7,6 +7,11 @@
   "fast_follow": true,
   "open_on_start": true,
   "grip_on_contact": true,
+  "squeeze": {
+    "full_grip_deg": 19.5,
+    "min_count": 1931,
+    "max_contact_lead_mm": 35.0
+  },
   "master_spring": {
     "command_deg": 63.985,
     "rest_deg": 56.49,

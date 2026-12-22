@@ -86,6 +86,7 @@ def station(opening_station):
     # 兼容仍使用原始开度映射、不自动张开的配置。
     opening_station.config.pop("open_on_start")
     opening_station.config.pop("grip_on_contact")
+    opening_station.config.pop("squeeze")
     return opening_station
 
 

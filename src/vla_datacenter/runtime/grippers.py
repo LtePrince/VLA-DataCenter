@@ -27,6 +27,7 @@ _MAX_PREFLIGHT_GAP = 0.15  # 与双臂循环时限一致，超出时不能继续
 _log = logging.getLogger(__name__)
 _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 静止容差、目标死区和普通模式的步长
+_FEEDBACK_TOLERANCE = 3  # 仅用于使能后的实测读数，不能作为指令余量。
 _MAX_LAG = 2 * _DELTA
 _MAX_LEAD = 32  # 快速跟随始终基于本轮实测位置，2080 约 7.2 mm
 _OPEN_LEAD = 8  # 自主张开用低速，每轮目标领先实测不超过约 1.8 mm
@@ -81,6 +82,7 @@ class GripperPair:
         self._opening_since: float | None = None
         self._open_frames = 0
         self._closing = False
+        self._issued_lead = _MAX_LEAD
         self._phase: str | None = None
         self._torque: int | None = None
 
@@ -357,20 +359,25 @@ class GripperPair:
             )
         if self._goal is not None and self._goal != state.goal:
             raise RuntimeError("从夹爪位置指令未生效或被其他程序改写")
-        width = cal.width(state.position)
-        outside = not 5 <= width <= cal.open_mm - 5
+        low, high = self._config.command_limits
+        tolerance = _FEEDBACK_TOLERANCE if state.enabled else 0
+        outside = not low - tolerance <= state.position <= high + tolerance
         if (
             initial_target is not None
             and not state.enabled
             and (outside or abs(state.position - initial_target) > 10)
         ):
             raise RuntimeError(
-                f"左爪当前开度 {width:.1f} mm，"
+                f"左爪当前开度 {cal.width(state.position):.1f} mm，"
                 f"目标约 {cal.width(initial_target):.1f} mm。"
                 "请确认夹爪卸力、空载，对齐开度后重试"
             )
-        if outside or not 5 <= cal.width(state.goal) <= cal.open_mm - 5:
-            raise RuntimeError("左夹爪位置或目标超出跟随范围")
+        if outside:
+            raise self._tracking_error(
+                f"左夹爪实测位置超出范围 {low - tolerance}～{high + tolerance}", state
+            )
+        if not low <= state.goal <= high:
+            raise self._tracking_error(f"左夹爪目标超出范围 {low}～{high}", state)
         self._goal = state.goal
 
     def _check_unloaded(self, state: ServoState, target: int) -> None:
@@ -397,18 +404,14 @@ class GripperPair:
         """原位接管后低速张开。每次只处理一帧，双臂控制和停机检查继续运行。"""
         if time.monotonic() - self._opening_since >= _OPEN_TIMEOUT:
             raise self._tracking_error("左夹爪启动张开超时", state)
-        if (
-            state.position > target
-            or state.goal > target
-            or state.position + _DELTA < self._anchor
-        ):
+        if state.goal > target or state.position + _DELTA < self._anchor:
             raise self._tracking_error("左夹爪启动张开方向或目标异常", state)
         if not fresh:
             self._open_frames = 0
             return None
         if (
             state.goal == target
-            and target - state.position <= _DELTA
+            and abs(target - state.position) <= _DELTA
             and abs(target - state.feedback_goal) <= _DELTA
             and not state.speed
             and not state.moving
@@ -430,7 +433,27 @@ class GripperPair:
         """右手决定目标。负载只能辅助判断接触，不能证明已经抓稳。"""
         self._phase = "following"
         gripping = self._config.grip_on_contact and self._closing
-        releasing = gripping and confirmed and target >= state.goal + _DELTA
+        normal_min, normal_max = self._config.calibration.follow_limits
+        # 较厚的物体上，右手退出深捏区时，映射开度可能仍比舵机目标小。
+        # 先把扩大的目标差收回普通范围，避免继续维持额外夹紧量。
+        if (
+            confirmed
+            and gripping
+            and self._issued_lead > _MAX_LEAD
+            and target >= normal_min
+            and state.position - state.goal > _MAX_LEAD
+        ):
+            target = max(target, state.position - _MAX_LEAD)
+        releasing = (
+            gripping
+            and confirmed
+            and target > state.goal
+            and (
+                target - state.goal >= _DELTA
+                or target <= normal_min
+                or target == normal_max
+            )
+        )
         contact = (
             gripping
             and state.goal <= state.position
@@ -446,15 +469,42 @@ class GripperPair:
             if not confirmed or state.load == state.torque:
                 return None
             # 逐步缩小开度，受右手目标、行程及最大领先距离共同限制。
-            goal = max(target, state.position - _MAX_LEAD, state.goal - _DELTA)
+            lead = _MAX_LEAD
+            squeeze = self._config.squeeze
+            if squeeze and target == squeeze.min_count:
+                lead = max(lead, self._config.contact_lead_counts)
+            goal = max(target, state.position - lead, state.goal - _DELTA)
             if goal >= state.goal:
                 return None
             self._phase = "tightening"
             return self._move(goal, state, ready, tracking=False)
         if not confirmed:
             return None
-        if gripping and state.load == state.torque and not releasing:
+        if (
+            gripping
+            and not releasing
+            and (state.load == state.torque or state.position - state.goal > _MAX_LEAD)
+        ):
             return None
+        if target < normal_min:
+            # 快速接近只到常规闭合点，不能一帧跨入深捏区。
+            if state.goal > normal_min:
+                target = normal_min
+            else:
+                if target == state.goal:
+                    return None
+                if target < state.goal and (
+                    state.load >= state.torque
+                    or state.position - state.goal > _DELTA
+                    or state.speed
+                ):
+                    return None
+                goal = max(state.goal - _DELTA, min(target, state.goal + _DELTA))
+                if goal < state.goal:
+                    self._phase = "tightening"
+                else:
+                    goal = max(goal, state.position - _MAX_LEAD)
+                return self._move(goal, state, ready, tracking=False)
         return self._follow(target, state, False, ready)
 
     def _follow(
@@ -479,7 +529,8 @@ class GripperPair:
             goal = max(
                 state.position - _MAX_LEAD, min(target, state.position + _MAX_LEAD)
             )
-            if abs(goal - state.goal) < _DELTA:
+            endpoint = goal in self._config.calibration.follow_limits
+            if goal == state.goal or (not endpoint and abs(goal - state.goal) < _DELTA):
                 return None
         else:
             goal = self._slow_goal(target, state)
@@ -495,8 +546,20 @@ class GripperPair:
     def _move(
         self, goal: int, state: ServoState, ready: Callable[[], None], *, tracking: bool
     ) -> int:
+        low, high = self._config.command_limits
+        if not low <= goal <= high:
+            raise self._tracking_error(
+                f"左夹爪待发目标 {goal} 超出范围 {low}～{high}", state
+            )
+        lead_limit = _MAX_LEAD
+        if self._phase == "tightening" and not tracking:
+            lead_limit = max(lead_limit, self._config.contact_lead_counts)
+        if state.position - goal > lead_limit:
+            raise self._tracking_error("左夹爪待发目标超出夹持距离", state)
         self.follower.move(goal, ready, tracking=tracking)
         self._closing = goal < state.position
+        # 已发出的深捏目标可以大于普通跟随的领先量，松手时仍须能换向。
+        self._issued_lead = max(_MAX_LEAD, state.position - goal)
         if self._config.fast_follow and abs(goal - state.position) > _DELTA:
             if self._progress is None:
                 self._progress = (time.monotonic(), state.position)
@@ -509,7 +572,9 @@ class GripperPair:
 
     def _check_progress(self, state: ServoState, *, contact: bool = False) -> None:
         error = state.goal - state.position
-        lead = _OPEN_LEAD if self._opening_since is not None else _MAX_LEAD
+        lead = _MAX_LEAD if error > 0 else self._issued_lead
+        if self._opening_since is not None:
+            lead = _OPEN_LEAD
         if abs(error) > lead + _MAX_LAG:
             raise self._tracking_error("左夹爪跟踪偏差过大", state)
         if abs(error) <= _DELTA or contact:

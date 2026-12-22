@@ -53,6 +53,12 @@ class Calibration(BaseModel):
         )
 
     @property
+    def follow_limits(self) -> tuple[int, int]:
+        """常规开合保留两端各 5 mm，向内取整到可写的编码器计数。"""
+        margin = math.ceil(5 * (self.open_count - self.closed_count) / self.open_mm)
+        return self.closed_count + margin, self.open_count - margin
+
+    @property
     def close_threshold_deg(self) -> float:
         """原映射到达 5 mm 下限的角度。"""
         fraction = (5 + self.master_travel_offset_mm) / (
@@ -81,10 +87,8 @@ class Calibration(BaseModel):
             lower = self.close_threshold_deg
             fraction = (angle - lower) / (full_open_deg - lower)
             mm = 5 + fraction * (self.open_mm - 10)
-        margin = math.ceil(5 * span / self.open_mm)
-        return self.closed_count + min(
-            span - margin, max(margin, round(span * mm / self.open_mm))
-        )
+        low, high = self.follow_limits
+        return min(high, max(low, self.closed_count + round(span * mm / self.open_mm)))
 
 
 class MasterSpring(BaseModel):
@@ -94,6 +98,17 @@ class MasterSpring(BaseModel):
     command_deg: float = Field(ge=5, le=95)
     rest_deg: float = Field(ge=5, le=95)
     force_n: float = Field(gt=0, le=0.3)
+
+
+class Squeeze(BaseModel):
+    """右手深捏时的额外闭合行程，不修改舵机限矩。"""
+
+    model_config = ConfigDict(
+        frozen=True, strict=True, extra="forbid", allow_inf_nan=False
+    )
+    full_grip_deg: float = Field(gt=0, le=100)
+    min_count: int = Field(gt=0, lt=4095)
+    max_contact_lead_mm: float = Field(gt=0, le=35)
 
 
 class GripperConfig(BaseModel):
@@ -107,6 +122,7 @@ class GripperConfig(BaseModel):
     fast_follow: bool = False
     open_on_start: bool = False
     grip_on_contact: bool = False
+    squeeze: Squeeze | None = None
     master_spring: MasterSpring | None = None
 
     @model_validator(mode="after")
@@ -123,6 +139,22 @@ class GripperConfig(BaseModel):
             raise ValueError("启动张开需要托管左夹爪、快速跟随和右爪回弹")
         if self.grip_on_contact and not self.fast_follow:
             raise ValueError("接触夹持需要托管左夹爪和快速跟随")
+        if self.squeeze:
+            cal = self.calibration
+            if not (self.grip_on_contact and self.open_on_start):
+                raise ValueError("深捏夹持需要启用接触夹持和启动张开")
+            if (
+                not cal.closed_count + 10
+                <= self.squeeze.min_count
+                < cal.follow_limits[0]
+            ):
+                raise ValueError("深捏目标须在常规闭合点以内并保留至少 10 格余量")
+            if (
+                not cal.master_closed_deg
+                <= self.squeeze.full_grip_deg
+                < cal.close_threshold_deg
+            ):
+                raise ValueError("深捏角度不在示教闭合区内")
         if self.master_spring:
             rest = self.master_spring.rest_deg
             if (
@@ -139,6 +171,22 @@ class GripperConfig(BaseModel):
                 raise ValueError("休止位与闭合区之间的示教行程不足")
         return self
 
+    @property
+    def command_limits(self) -> tuple[int, int]:
+        low, high = self.calibration.follow_limits
+        return (self.squeeze.min_count if self.squeeze else low), high
+
+    @property
+    def contact_lead_counts(self) -> int:
+        if not self.squeeze:
+            return 0
+        cal = self.calibration
+        return math.floor(
+            self.squeeze.max_contact_lead_mm
+            * (cal.open_count - cal.closed_count)
+            / cal.open_mm
+        )
+
     def follow_target(self, angle: float) -> int:
         if self.calibration is None:
             raise RuntimeError("缺少夹爪标定")
@@ -147,7 +195,17 @@ class GripperConfig(BaseModel):
             if self.open_on_start
             else None
         )
-        return self.calibration.target(angle, full_open_deg=full_open)
+        goal = self.calibration.target(angle, full_open_deg=full_open)
+        if self.squeeze and angle < self.calibration.close_threshold_deg:
+            # 旧映射的末段原本都压在 5 mm，改用这段手指行程控制最后几格。
+            lower, _ = self.calibration.follow_limits
+            fraction = max(0, angle - self.squeeze.full_grip_deg) / (
+                self.calibration.close_threshold_deg - self.squeeze.full_grip_deg
+            )
+            return self.squeeze.min_count + math.ceil(
+                fraction * (lower - self.squeeze.min_count)
+            )
+        return goal
 
 
 def load_gripper_config() -> GripperConfig | None:
