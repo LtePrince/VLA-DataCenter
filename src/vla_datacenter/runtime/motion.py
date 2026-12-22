@@ -20,6 +20,7 @@ from vla_datacenter.drivers.arm.control import (
     check_old_controllers,
     control_lock,
 )
+from vla_datacenter.runtime.controller_monitor import ControllerMonitor
 from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
 
 _PERIOD = 1 / 50
@@ -105,7 +106,7 @@ class MotionPair:
         self._last: _Poses = {}
         self._model = None
         self._gain = 0.0
-        self._next_scan = 0.0
+        self._monitor: ControllerMonitor | None = None
         self._measurement: tuple[float, _Poses] | None = None
         self._grippers: GripperPair | None = None
         self._grippers_active = False
@@ -134,11 +135,9 @@ class MotionPair:
         )
 
     def _verify(self):
-        if self._fault or len(self._leases) != 2:
+        if self._fault or len(self._leases) != 2 or self._monitor is None:
             raise ArmNotReady("双臂未就绪，请重新连接")
-        if time.monotonic() >= self._next_scan:
-            check_old_controllers()
-            self._next_scan = time.monotonic() + 0.5
+        self._monitor.verify()
         for lease in self._leases:
             lease.verify()
 
@@ -164,11 +163,14 @@ class MotionPair:
             self._fault = False
             try:
                 check_old_controllers()
-                self._next_scan = 0.0
                 configs = get_arms()
                 for channel in sorted(arm.channel for arm in configs.values()):
                     lease = self._stack.enter_context(control_lock(channel))
                     self._leases.append(lease)
+                # 双锁到手后同步复查。后续的全机进程扫描不在控制线程内执行。
+                self._monitor = self._stack.enter_context(
+                    ControllerMonitor(check_old_controllers)
+                )
                 for side, config in configs.items():
                     lease = next(x for x in self._leases if x.channel == config.channel)
                     self._arms[side] = self._connect(config, lease)
@@ -196,6 +198,7 @@ class MotionPair:
                     self._stack.close()
             finally:
                 self._grippers = None
+                self._monitor = None
                 self._leases.clear()
                 self._arms.clear()
                 self._last.clear()
@@ -466,7 +469,16 @@ class MotionPair:
                 kd=0.8 - 0.5 * self._soft,
             )
             if self._grippers_active:
-                self._gripper_sample = dict(self._grippers.step())
+                before_grip = time.monotonic()
+                try:
+                    self._gripper_sample = dict(self._grippers.step())
+                except RuntimeError as exc:
+                    exc.add_note(
+                        f"双臂循环间隔 {dt * 1000:.1f} ms，"
+                        f"关节读写 {(before_grip - now) * 1000:.1f} ms，"
+                        f"夹爪步骤 {(time.monotonic() - before_grip) * 1000:.1f} ms"
+                    )
+                    raise
             if time.monotonic() - now > _TIMEOUT:
                 raise ArmNotReady("影子模式控制周期超时")
             self._tick, self._previous = now, master

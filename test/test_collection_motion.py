@@ -3,6 +3,7 @@
 import fcntl
 import math
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
@@ -373,16 +374,20 @@ def test_old_program_blocks_without_sending(rig, tmp_path, monkeypatch, when):
         pair.prepare_shadow()
         assert not pair.ready
         _old_controller(tmp_path, "home_arms.py")
-        for _ in range(30):
-            left.clock.sleep(0.02)
-            count = len(left.sent), len(right.sent)
+        # 进程监视使用独立时钟，等待它发布结果，避免在等待中发模拟动作。
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
             try:
-                pair.step()
+                pair._verify()
             except ArmBusy:
-                assert count == (len(left.sent), len(right.sent))
                 break
+            time.sleep(0.01)
         else:
             pytest.fail("未发现新启动的旧程序")
+        count = len(left.sent), len(right.sent)
+        with pytest.raises(ArmBusy, match="home_arms"):
+            pair.step()
+        assert count == (len(left.sent), len(right.sent))
 
 
 def test_initial_gravity_check_precedes_hold(rig):

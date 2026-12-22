@@ -328,3 +328,59 @@ def test_reopen_after_offline_realignment(station):
     assert pair.ready
     pair.close()
     _check_release(station.link)
+
+
+def test_preflight_gap_restarts_full_read_only_check_once(station, caplog):
+    pair = station.make()
+    pair.open()
+    pair.step()
+    for _ in range(123):
+        station.clock.sleep(0.04)
+        pair.step()
+    station.clock.sleep(0.02)
+    pair.step()  # 节流的一轮
+    station.clock.sleep(0.10)
+    pair.step()
+    assert "采样间隔 120.0 ms" in caplog.text
+    assert "调用间隔 100.0 ms" in caplog.text
+    for _ in range(124):
+        station.clock.sleep(0.04)
+        pair.step()
+    assert not pair.ready and not station.link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+    station.clock.sleep(0.05)
+    pair.step()
+    assert pair.ready and station.link.writes.count(_ENABLE) == 1
+    pair.close()
+    _check_release(station.link)
+
+
+@pytest.mark.parametrize("cause", ["twice", "long", "changed", "stale"])
+def test_preflight_gap_cannot_hide_invalid_state(station, cause):
+    pair = station.make()
+    pair.open()
+    pair.step()
+    if cause == "twice":
+        station.clock.sleep(0.12)
+        pair.step()
+    if cause == "changed":
+        station.link.set_word(42, 2278)
+    if cause == "stale":
+        station.robot.delay = 0.12
+    station.clock.sleep(0.16 if cause == "long" else 0.12)
+    with pytest.raises(RuntimeError, match="控制周期超时|其他程序改写|过期"):
+        pair.step()
+    assert station.link.closed and not station.link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+
+
+def test_armed_timeout_releases_without_retry(station):
+    pair = _settle(station)
+    pair.step()
+    assert pair.ready
+    station.clock.sleep(0.11)
+    with pytest.raises(RuntimeError, match="夹爪控制周期超时.*110.0 ms") as error:
+        pair.step()
+    assert "调用间隔" in error.value.__notes__[0]
+    station.robot.move_gripper_deg.assert_called_once()
+    _check_release(station.link)

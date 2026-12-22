@@ -1,5 +1,6 @@
 """主从夹爪的同步采样、对位和限速跟随，在双臂运动线程中运行。"""
 
+import logging
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -20,6 +21,8 @@ from vla_datacenter.runtime.devices import open_devices
 
 _PERIOD = 0.035  # 在 50 Hz 运动线程中每两轮采样一次
 _STALE = 0.1
+_MAX_PREFLIGHT_GAP = 0.15  # 与双臂循环时限一致，超出时不能继续等待。
+_log = logging.getLogger(__name__)
 _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 每个目标最多移动三个编码器计数
 _MAX_LAG = 2 * _DELTA
@@ -54,6 +57,8 @@ class GripperPair:
         self._snapshot: dict = {}
         self._started = None
         self._last = 0.0
+        self._last_step = 0.0
+        self._restarted = False
         self._goal = self._aligned_target = None
         self._engaged = False
         self._anchor: int | None = None
@@ -88,6 +93,7 @@ class GripperPair:
         devices, self._devices = self._devices, None
         self._snapshot = {}
         self._started = self._goal = self._aligned_target = None
+        self._restarted = False
         self._engaged = False
         self._anchor = None
         self._lag_since = None
@@ -98,14 +104,38 @@ class GripperPair:
         if self._devices is None:
             raise RuntimeError("夹爪未连接")
         try:
+            entered = time.monotonic()
             self.master.check()
             now = time.monotonic()
+            step_gap = entered - self._last_step
+            self._last_step = entered
             if self._started is None:
                 self._started = now
             else:
-                if not 0 <= now - self._last <= _STALE:
-                    raise RuntimeError("夹爪控制周期超时")
-                if now - self._last < _PERIOD:
+                gap = now - self._last
+                if not 0 <= gap <= _STALE:
+                    preflight = self._config.manage_follower and not self._engaged
+                    timing = (
+                        f"采样间隔 {gap * 1000:.1f} ms，"
+                        f"调用间隔 {step_gap * 1000:.1f} ms，"
+                        f"连接检查 {(now - entered) * 1000:.1f} ms"
+                    )
+                    if not (
+                        preflight
+                        and not self._restarted
+                        and _STALE < gap <= _MAX_PREFLIGHT_GAP
+                    ):
+                        error = RuntimeError(
+                            f"夹爪控制周期超时（采样间隔 {gap * 1000:.1f} ms）"
+                        )
+                        error.add_note(timing)
+                        raise error
+                    # 只在左爪仍卸力时重做一次完整观察。保留初始位置、
+                    # 原目标和上帧反馈，继续检查是否被移动或被外部改写。
+                    self._restarted = True
+                    self._started = now
+                    _log.warning("夹爪尚未使能，重新检查静止对位，%s", timing)
+                if gap < _PERIOD:
                     return dict(self._snapshot)
             self._sample(aligned=now - self._started < _SETTLE)
             return dict(self._snapshot)
