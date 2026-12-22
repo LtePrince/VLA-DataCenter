@@ -179,14 +179,14 @@ class ST3215Gripper:
             and (limit == _BASE_LIMIT or 0 < limit - state.torque <= 50)
         ):
             raise RuntimeError("左夹爪运行限矩或加力步长异常")
+        # 2080 左爪闭合时位置减小。运动位不区分方向，正速度表示正在张开。
         if limit > _BASE_LIMIT and (
             not 0 < state.load <= state.torque
             or state.load_reverse
-            or state.speed
-            or state.moving
+            or state.speed > 0
             or state.goal >= state.position
         ):
-            raise RuntimeError("左夹爪未确认静止闭合受力，禁止加力")
+            raise RuntimeError("左夹爪未确认闭合受力，禁止加力")
         # 发包前标记，丢应答也必须走卸力及恢复路径。加力写入不重试。
         self._restore_limit = True
         self._request(3, struct.pack("<BH", 48, limit), 0, ready)

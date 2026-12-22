@@ -223,3 +223,33 @@ def test_disabled_pressure_target_requires_safe_position(
     with pytest.raises(RuntimeError, match="目标"):
         station.make().open()
     assert not station.link.writes
+
+
+def test_field_sample_during_compression_keeps_tightening(tracking):
+    station, pair = tracking
+    link = station.link
+    _reach(station, pair, 9.377, 1931)
+    link.set_word(60, 40)
+    link.set_word(58, 0x8000 | 50)
+    link.reg[66] = 1
+    # 模拟带载压缩，直到现场的 1912 / 1907。每帧更新真实反馈。
+    for _ in range(30):
+        goal = _step(station, pair, 40)["command_count"]
+        if goal is not None:
+            _position(station, max(1912, goal))
+            if goal == 1907:
+                break
+    assert link.commands[-1] == 1907
+    sample = _step(station, pair, 20)
+    assert (sample["follower_count"], sample["follower_goal"]) == (1912, 1907)
+    assert sample["follower_load"] == 40 and sample["master_deg"] == 9.377
+    # 超过 100 ms 仍有同向负载，补读和普通采样均应识别夹持。
+    station.clock.sleep(0.04)
+    pair.check_before_send()
+    for _ in range(20):
+        _step(station, pair, 20)
+    assert _limits(link) == [250, 300, 350, 400]
+    assert link.commands[-1] < 1907
+    station.robot.msg.value = 56.438
+    assert _step(station, pair, 20)["command_count"] == 1931
+    assert _limit(link) == 200

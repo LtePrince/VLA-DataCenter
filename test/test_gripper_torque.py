@@ -136,7 +136,7 @@ def test_intermediate_tick_can_restore_normal_limit(boosted, reason):
 
 @pytest.mark.parametrize(
     "condition",
-    ["unloaded", "shallow", "spike", "reverse", "cached", "moving", "speed"],
+    ["unloaded", "shallow", "spike", "reverse", "cached", "opening", "reverse_travel"],
 )
 def test_requires_two_fresh_deep_grips_and_forward_contact(contact, condition):
     station, pair = contact
@@ -146,12 +146,12 @@ def test_requires_two_fresh_deep_grips_and_forward_contact(contact, condition):
         station.robot.msg.value = 19.51
     elif condition == "reverse":
         station.link.set_word(60, 1024 + 200)
-    elif condition == "moving":
-        station.link.reg[66] = 1
-    elif condition == "speed":
+    elif condition == "opening":
         station.link.set_word(58, 1)
     _step(station, pair, 40)
-    if condition == "spike":
+    if condition == "reverse_travel":
+        station.link.set_word(56, 2701)
+    elif condition == "spike":
         station.robot.msg.value = 54
     elif condition == "cached":
         station.robot.get_gripper_status = Mock(
@@ -277,3 +277,27 @@ def test_cleanup_does_not_raise_an_externally_reduced_limit(boosted):
         pair.close()
     assert _limits(station.link) == [250]
     assert not station.link.reg[40] and _limit(station.link) == 150
+
+
+@pytest.mark.parametrize(("moving", "speed"), [(1, 0), (0, -50), (1, -50)])
+def test_deep_grip_can_raise_limit_while_closing(contact, moving, speed):
+    station, pair = contact
+    link = station.link
+    link.reg[66] = moving
+    link.set_word(58, (0x8000 | -speed) if speed else 0)
+    link.set_word(60, 40)
+    for actual in (2695, 2692, 2689, 2686):
+        link.set_word(56, actual)
+        _step(station, pair, 20)
+    assert _limits(link) == [250]
+    assert _step(station, pair, 40)["command_count"] == 2664
+    assert link.profiles[-1] == (5, 0, 100)
+    assert _step(station, pair, 40)["follower_torque_limit"] == 300
+    # 追平目标不升限，仍有同向负载时不因速度非零反复掉档。
+    link.set_word(56, 2664)
+    assert _step(station, pair, 40)["command_count"] == 2661
+    assert _limit(link) == 300
+    # 反向张开时不能继续增压。
+    link.set_word(58, 50)
+    assert _step(station, pair, 20)["follower_torque_limit"] == 200
+    assert _limits(link) == [250, 300, 200]

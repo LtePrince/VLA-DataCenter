@@ -387,10 +387,14 @@ class GripperPair:
                 elif fast:
                     new_control = control and fresh
                     confirmed = new_control and self._confirmed_angle(angle)
+                    squeeze = self._config.squeeze
+                    deep = squeeze is not None and angle <= squeeze.full_grip_deg
+                    contact = self._in_contact(state, deep=deep)
                     changed = self._adjust_limit(
                         state,
                         feedback,
                         ready,
+                        contact=contact,
                         new_control=new_control,
                         confirmed=confirmed,
                     )
@@ -418,14 +422,18 @@ class GripperPair:
                         # 失载后右手可能还在捏紧。等开度重新对上，禁止自动快闭。
                         self._check_progress(state)
                     elif not control:
-                        self._check_progress(state, contact=self._in_contact(state))
+                        self._check_progress(state, contact=contact)
                     else:
                         self._wait_for_open = False
                         command = self._track_follower(
-                            state, target, confirmed, ready, limit_changed=changed
+                            state,
+                            target,
+                            confirmed,
+                            ready,
+                            contact=contact,
+                            limit_changed=changed,
                         )
-                    squeeze = self._config.squeeze
-                    if squeeze and angle <= squeeze.full_grip_deg:
+                    if deep:
                         self._diagnostics.sample(
                             start,
                             feedback,
@@ -435,7 +443,7 @@ class GripperPair:
                             tightening=command is not None
                             and self._phase == "tightening",
                             age=time.time() - stamp,
-                            contact=self._in_contact(state),
+                            contact=contact,
                         )
                     else:
                         self._diagnostics.end_grip()
@@ -688,16 +696,26 @@ class GripperPair:
             return None
         return self._move(goal, state, ready, tracking=False)
 
-    def _in_contact(self, state: ServoState) -> bool:
-        return (
+    def _in_contact(self, state: ServoState, *, deep: bool) -> bool:
+        if not (
             self._config.grip_on_contact
             and self._closing
             and state.goal <= state.position
             and state.load > 0
             and not state.load_reverse
-            and not state.speed
-            and not state.moving
-            and abs(state.position - self._control_snapshot["follower_count"]) <= 1
+        ):
+            return False
+        previous = self._control_snapshot["follower_count"]
+        if deep:
+            # 深捏允许边闭合边施压，速度和位置只用于排除反向张开。
+            return (
+                state.speed <= 0
+                and state.position <= previous + 1
+                and state.position <= self._snapshot["follower_count"] + 1
+            )
+        # 普通跟随保留原有接触检测，避免将快速跟随时的运动负载当成夹持。
+        return (
+            not state.speed and not state.moving and abs(state.position - previous) <= 1
         )
 
     def _adjust_limit(
@@ -706,6 +724,7 @@ class GripperPair:
         feedback: MasterSample,
         ready: Callable[[], None],
         *,
+        contact: bool,
         new_control: bool,
         confirmed: bool,
     ) -> bool:
@@ -715,30 +734,32 @@ class GripperPair:
             return False
         maximum = self._config.boost_limit
         base = self._config.calibration.max_torque_pct * 10
-        contact = self._in_contact(state)
-        stable = (
+        loaded = (
             self.ready
             and contact
-            and abs(state.position - self._snapshot["follower_count"]) <= 1
             and feedback.angle_deg <= self._config.squeeze.full_grip_deg
             and 0 <= time.time() - feedback.timestamp < _SAMPLE_BUDGET
         )
-        if not stable:
+        if not loaded:
             self._deep_contact = False
         elif new_control:
             self._pressure_confirmed = self._deep_contact and confirmed
             self._deep_contact = True
         if maximum is None:
             return False
-        if not stable or state.goal >= state.position:
+        if not loaded:
             self._tighten_next = False
             if state.torque == base:
                 return False
             limit = base
         else:
-            if not self._pressure_confirmed or state.torque >= maximum:
+            if (
+                not self._pressure_confirmed
+                or state.goal >= state.position
+                or state.torque >= maximum
+            ):
                 return False
-            # 上一档已有余量时，先用一轮稳定反馈收紧位置。连续改限矩会
+            # 上一档已有余量时，先用一轮带载反馈收紧位置。连续改限矩会
             # 占满控制帧，物体稍有压缩又降档时，位置目标可能一直不变。
             if self._tighten_next and state.load < state.torque:
                 self._tighten_next = False
@@ -758,6 +779,7 @@ class GripperPair:
         confirmed: bool,
         ready: Callable[[], None],
         *,
+        contact: bool,
         limit_changed: bool,
     ) -> int | None:
         """右手决定目标。负载只能辅助判断接触，不能证明已经抓稳。"""
@@ -789,7 +811,6 @@ class GripperPair:
                 or target == normal_max
             )
         )
-        contact = self._in_contact(state)
         if releasing or (
             not self._pressure_active
             and not state.load
@@ -909,7 +930,7 @@ class GripperPair:
             and self.ready
             and self._phase == "tightening"
             and not tracking
-            and self._in_contact(state)
+            and self._in_contact(state, deep=True)
             and state.load < state.torque
             and 0 < state.goal - goal <= _DELTA
         ):

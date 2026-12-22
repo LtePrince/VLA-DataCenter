@@ -1,7 +1,7 @@
 """离线回放 2080 的 ST3215 寄存器读数，不打开串口。"""
 
 import struct
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -70,3 +70,63 @@ def test_reject_pending_command_or_fault(address, value, message):
     data[address] = value
     with pytest.raises(RuntimeError, match=message):
         _read(data)
+
+
+@pytest.fixture
+def managed_servo():
+    device = ST3215Gripper(
+        "sim", 1, lambda: None, follow=True, managed=True, boost_limit=400
+    )
+    device._must_release = True
+    device._request = Mock()
+    return device
+
+
+def _loaded_state(*, speed, moving, load=85, goal=2270, torque=200):
+    data = bytearray(_REGISTERS)
+    data[40] = 1
+    data[66] = moving
+    struct.pack_into("<H", data, 42, goal)
+    struct.pack_into("<H", data, 48, torque)
+    struct.pack_into("<HH", data, 58, speed, load)
+    return _read(data)
+
+
+@pytest.mark.parametrize("speed", [0, 0x8001, 0x8064])
+@pytest.mark.parametrize("moving", [0, 1])
+def test_boost_accepts_loaded_closing_and_verifies_limit(managed_servo, speed, moving):
+    state = _loaded_state(speed=speed, moving=moving)
+    assert state.speed <= 0 and not state.load_reverse
+    ready = Mock()
+    managed_servo._request.side_effect = [b"", struct.pack("<H", 250)]
+    managed_servo.set_torque_limit(state, 250, ready)
+    assert managed_servo._request.call_args_list == [
+        call(3, bytes((48, 250, 0)), 0, ready),
+        call(2, bytes((48, 2)), 2, cleanup=False),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("speed", "moving", "load", "goal"),
+    [
+        (1, 0, 85, 2270),
+        (1, 1, 85, 2270),
+        (0x8001, 1, 0, 2270),
+        (0x8001, 1, 0x400 | 85, 2270),
+        (0x8001, 1, 201, 2270),
+        (0x8001, 1, 85, 2278),
+        (0x8001, 1, 85, 2279),
+    ],
+)
+def test_boost_still_requires_closing_load(managed_servo, speed, moving, load, goal):
+    state = _loaded_state(speed=speed, moving=moving, load=load, goal=goal)
+    with pytest.raises(RuntimeError, match="禁止加力"):
+        managed_servo.set_torque_limit(state, 250, Mock())
+    managed_servo._request.assert_not_called()
+
+
+def test_opening_can_restore_base_limit(managed_servo):
+    state = _loaded_state(speed=1, moving=1, load=0, goal=2300, torque=250)
+    managed_servo._request.side_effect = [b"", struct.pack("<H", 200)]
+    managed_servo.set_torque_limit(state, 200, Mock())
+    assert managed_servo._request.call_args_list[0].args[1] == bytes((48, 200, 0))
