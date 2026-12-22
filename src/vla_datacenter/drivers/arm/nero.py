@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, get_args
 from vla_datacenter.configs import SDKProfile, sdk_profile_for
 
 from .base import ArmNotReady, ArmSample
-from .control import ControlLease, control_lock
+from .control import ControlLease, control_session
 
 if TYPE_CHECKING:
     from vla_datacenter.drivers.gripper import AgxGripper
@@ -88,6 +88,7 @@ class NeroArm:
         self.channel = channel
         self.firmware = firmware
         self._robot = None
+        self._lease: ControlLease | None = None
         self._resources = ExitStack()
 
     def open(
@@ -97,7 +98,7 @@ class NeroArm:
             raise RuntimeError("机械臂已连接")
         with ExitStack() as stack:
             if lease is None:
-                stack.enter_context(control_lock(self.channel))
+                (lease,) = stack.enter_context(control_session(self.channel))
             else:
                 if lease.channel != self.channel:
                     raise ArmNotReady("控制权与当前机械臂通道不符")
@@ -114,10 +115,12 @@ class NeroArm:
                 if robot.get_auto_set_motion_mode_enabled() is not False:
                     raise ArmNotReady(f"{self.channel} SDK 自动模式切换未关闭")
             self._resources = stack.pop_all()
+            self._lease = lease
             self._robot = robot
 
     def close(self) -> None:
         self._robot = None
+        self._lease = None
         self._resources.close()
 
     def _connected(self):
@@ -295,6 +298,10 @@ class NeroArm:
         if not math.isfinite(duration_s) or duration_s < 0.2:
             raise ValueError("保持时间至少 0.2 秒，以便验证 MOVE_MIT 反馈")
         robot = self._connected()
+        lease = self._lease
+        if lease is None:
+            raise ArmNotReady("机械臂未取得控制锁")
+        lease.verify()
         self.verify_firmware()
         target = self._stationary_sample()
         if not target.mit or robot.get_auto_set_motion_mode_enabled() is not False:
@@ -316,11 +323,7 @@ class NeroArm:
                 raise ArmNotReady("未收到新的 MOVE_MIT 状态反馈")
             if now >= end:
                 return target.angles
-            for j, angle in enumerate(target.angles, 1):
-                robot.move_mit(
-                    joint_index=j, p_des=angle, v_des=0.0, kp=10.0, kd=0.8, t_ff=0.0
-                )
+            self.command(target.angles, check=lease.verify)
             if first_cycle_sent is None:
                 first_cycle_sent = time.time()
-            self._connected()
             time.sleep(max(0, min(end, now + _PERIOD) - time.monotonic()))

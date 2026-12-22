@@ -15,12 +15,7 @@ from vla_datacenter.drivers.arm import (
     ArmSample,
     create_arm,
 )
-from vla_datacenter.drivers.arm.control import (
-    ControlLease,
-    check_old_controllers,
-    control_lock,
-)
-from vla_datacenter.runtime.controller_monitor import ControllerMonitor
+from vla_datacenter.drivers.arm.control import ControlLease, control_session
 from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
 
 _PERIOD = 1 / 50
@@ -96,7 +91,7 @@ class MotionPair:
         self._lock = RLock()
         self._stack = ExitStack()
         self._arms: dict[Side, Arm] = {}
-        self._leases: list[ControlLease] = []
+        self._leases: tuple[ControlLease, ...] = ()
         self._fault = False
         self._shadow = False
         self._first: float | None = None
@@ -106,7 +101,6 @@ class MotionPair:
         self._last: _Poses = {}
         self._model = None
         self._gain = 0.0
-        self._monitor: ControllerMonitor | None = None
         self._measurement: tuple[float, _Poses] | None = None
         self._grippers: GripperPair | None = None
         self._grippers_active = False
@@ -135,9 +129,8 @@ class MotionPair:
         )
 
     def _verify(self):
-        if self._fault or len(self._leases) != 2 or self._monitor is None:
+        if self._fault or len(self._leases) != 2:
             raise ArmNotReady("双臂未就绪，请重新连接")
-        self._monitor.verify()
         for lease in self._leases:
             lease.verify()
 
@@ -156,22 +149,23 @@ class MotionPair:
                     raise ArmNotReady(f"{exc}。夹爪关闭异常，{cleanup}") from exc
                 raise
 
-    def open(self) -> None:
+    def reserve(self) -> None:
+        """在应答启动请求前取得双锁，运动线程沿用这两个文件描述符。"""
         with self._lock:
             if self._leases:
-                raise ArmNotReady("双臂已连接")
+                raise ArmNotReady("已取得双臂控制锁")
+            channels = (arm.channel for arm in get_arms().values())
+            self._leases = self._stack.enter_context(control_session(*channels))
             self._fault = False
+
+    def open(self) -> None:
+        with self._lock:
+            if self._arms:
+                raise ArmNotReady("双臂已连接")
             try:
-                check_old_controllers()
-                configs = get_arms()
-                for channel in sorted(arm.channel for arm in configs.values()):
-                    lease = self._stack.enter_context(control_lock(channel))
-                    self._leases.append(lease)
-                # 双锁到手后同步复查。后续的全机进程扫描不在控制线程内执行。
-                self._monitor = self._stack.enter_context(
-                    ControllerMonitor(check_old_controllers)
-                )
-                for side, config in configs.items():
+                if not self._leases:
+                    self.reserve()
+                for side, config in get_arms().items():
                     lease = next(x for x in self._leases if x.channel == config.channel)
                     self._arms[side] = self._connect(config, lease)
                 self._stationary()
@@ -198,8 +192,7 @@ class MotionPair:
                     self._stack.close()
             finally:
                 self._grippers = None
-                self._monitor = None
-                self._leases.clear()
+                self._leases = ()
                 self._arms.clear()
                 self._last.clear()
                 self._measurement = None
@@ -285,7 +278,7 @@ class MotionPair:
         return actual
 
     def snapshot(self) -> dict[str, list[float]]:
-        # 运动线程持续更新，只复制完整的同一周期读数，采集线程不等待回 HOME 结束。
+        # 运动线程持续更新，只复制完整的同一周期读数。
         if self._lock.acquire(blocking=False):
             try:
                 with self._operation():
@@ -397,6 +390,12 @@ class MotionPair:
         raise ArmNotReady("未到达目标位置，停止后续轨迹")
 
     def home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
+        with self._lock:
+            if self._shadow:
+                raise ArmNotReady("请先停止影子模式，再回 HOME")
+            self._home(home_deg, via_deg, stop)
+
+    def _home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
         with self._operation():
             goal, via = _angles(home_deg), _angles(via_deg)
             for arm in self._arms.values():
@@ -404,8 +403,6 @@ class MotionPair:
                 arm.validate_target(via, _MARGIN)
             if stop.is_set():
                 raise ArmNotReady("回 HOME 已取消")
-            if self._shadow:
-                self.finish_shadow()
             current = self._stationary()
             near = all(_distance(q, goal) <= _MATCH for q in current.values())
             if all(_distance(q, goal) <= math.radians(0.1) for q in current.values()):

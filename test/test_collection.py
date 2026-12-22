@@ -6,12 +6,14 @@ import time
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
 from vla_datacenter.configs import get_arms
+from vla_datacenter.drivers.arm import control
 from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.drivers.arm.feedback import (
     DriverFlags,
@@ -90,10 +92,11 @@ class Pair:
         self.fail = Event()
         self.stack = ExitStack()
 
+    def reserve(self):
+        self.stack.enter_context(control.control_session(*CHANNELS.values()))
+
     def open(self):
         self.steps.append("open")
-        for channel in CHANNELS.values():
-            self.stack.enter_context(control_lock(channel))
 
     def prepare_shadow(self):
         self.steps.append("prepare")
@@ -121,7 +124,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setenv("VLA_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path / "locks"))
     monkeypatch.setenv("VLA_HOME_FILE", str(tmp_path / "home.json"))
-    monkeypatch.setattr(collection, "check_old_controllers", lambda: None)
+    monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(joints, "read_feedback", _feedback)
     pair, preview = Pair(), Preview()
     app = create_app()
@@ -199,6 +202,38 @@ def test_start_never_queues_behind_another_command(rig):
     with client.app.state.collection._command_slot():
         assert action(client, "shadow_on") == 409
     assert not pair.steps
+
+
+@pytest.mark.parametrize("name", ["shadow_on", "return_home"])
+def test_conflict_fails_before_worker_starts(rig, monkeypatch, name):
+    client, pair, _, _ = rig
+    check = Mock(side_effect=control.ArmBusy("旧控制程序正在运行"))
+    monkeypatch.setattr(control, "check_old_controllers", check)
+    args = (
+        {}
+        if name == "shadow_on"
+        else {"revision": client.get(URL + "home").json()["revision"]}
+    )
+    assert action(client, name, **args) == 409
+    check.assert_called_once()
+    assert not pair.steps
+    state = client.get(URL + "state").json()
+    assert state["shadow"]["state"] == "off" and state["state"] == "idle"
+    assert all(item["held"] is False for item in state["control"].values())
+
+
+def test_failed_worker_launch_releases_both_locks(rig, monkeypatch):
+    client, pair, _, _ = rig
+    worker = Mock()
+    worker.start.side_effect = RuntimeError("无法创建运动线程")
+    with monkeypatch.context() as patch:
+        patch.setattr(collection, "Thread", Mock(return_value=worker))
+        assert action(client, "shadow_on") == 503
+    assert pair.steps == ["close"]
+    state = client.get(URL + "state").json()
+    assert state["shadow"]["state"] == "off"
+    assert all(item["held"] is False for item in state["control"].values())
+    shadow(client)
 
 
 def test_lock_taken_during_feedback_prevents_start(rig, monkeypatch):
@@ -302,9 +337,7 @@ def test_alignment_required_only_for_shadow(rig, monkeypatch):
     assert pair.steps[0] == "open"
 
 
-def test_recheck_running_shadow_before_home_or_recording_but_never_on_stop(
-    rig, monkeypatch
-):
+def test_recheck_feedback_before_recording_but_never_on_stop(rig, monkeypatch):
     client, pair, _, folder = rig
     shadow(client)
     assert action(client, "preview_on") == 202
@@ -315,8 +348,6 @@ def test_recheck_running_shadow_before_home_or_recording_but_never_on_stop(
         )
 
     monkeypatch.setattr(joints, "read_feedback", web)
-    revision = client.get(URL + "home").json()["revision"]
-    assert action(client, "return_home", revision=revision) == 409
     assert action(client, "start") == 409
     assert not folder.exists()
     monkeypatch.setattr(joints, "read_feedback", _feedback)
@@ -330,15 +361,13 @@ def test_recheck_running_shadow_before_home_or_recording_but_never_on_stop(
     assert pair.steps == ["open", "prepare", "finish", "close"]
 
 
-def test_home_and_shadow_do_not_reopen(rig):
+def test_home_requires_separate_control_session_after_shadow_stops(rig, monkeypatch):
     client, pair, _, _ = rig
+    check = Mock()
+    monkeypatch.setattr(control, "check_old_controllers", check)
     home = client.get(URL + "home").json()
     args = dict(revision=home["revision"])
-    assert action(client, "return_home", **args) == 202
-    until(client, lambda s: s["state"] == "idle")
     target = (CAMDOWN.home_deg, CAMDOWN.via_deg)
-    assert pair.steps == ["open", target, "close"]
-    pair.steps.clear()
     shadow(client)
     assert action(client, "shadow_on") == 409
     assert (
@@ -353,15 +382,59 @@ def test_home_and_shadow_do_not_reopen(rig):
         ).status_code
         == 409
     )
-    assert action(client, "return_home", **args) == 202
-    until(client, lambda s: s["state"] == "idle" and s["shadow"]["state"] == "on")
+    response = client.post(
+        URL + "actions/return_home", json={**args, "session": None, "confirmed": True}
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "请先停止影子模式，再回 HOME"
+    assert client.get(URL + "state").json()["shadow"]["state"] == "on"
+    assert pair.steps == ["open", "prepare"]
     assert action(client, "shadow_off") == 202
     until(client, lambda s: s["shadow"]["state"] == "off")
-    assert pair.steps == ["open", "prepare", target, "prepare", "finish", "close"]
+    assert pair.steps == ["open", "prepare", "finish", "close"]
+    check.assert_called_once()
+    assert action(client, "return_home", **args) == 202
+    until(client, lambda s: s["state"] == "idle")
+    assert pair.steps[4:] == ["open", target, "close"]
+    assert check.call_count == 2
 
 
-def test_complete_recording(rig):
+@pytest.mark.parametrize("phase", ["starting", "stopping"])
+def test_home_cannot_queue_during_shadow_transition(rig, monkeypatch, phase):
+    client, pair, _, _ = rig
+    revision = client.get(URL + "home").json()["revision"]
+    method = "prepare_shadow" if phase == "starting" else "finish_shadow"
+    original = getattr(pair, method)
+    entered, resume = Event(), Event()
+
+    def pause():
+        entered.set()
+        assert resume.wait(3)
+        original()
+
+    monkeypatch.setattr(pair, method, pause)
+    if phase == "stopping":
+        shadow(client)
+    try:
+        assert (
+            action(client, "shadow_on" if phase == "starting" else "shadow_off") == 202
+        )
+        assert entered.wait(2)
+        assert client.get(URL + "state").json()["shadow"]["state"] == phase
+        assert action(client, "return_home", revision=revision) == 409
+    finally:
+        resume.set()
+    if phase == "starting":
+        until(client, lambda s: s["shadow"]["state"] == "on")
+        assert action(client, "shadow_off") == 202
+    until(client, lambda s: s["shadow"]["state"] == "off")
+    assert pair.steps == ["open", "prepare", "finish", "close"]
+
+
+def test_complete_recording(rig, monkeypatch):
     client, pair, preview, folder = rig
+    check = Mock()
+    monkeypatch.setattr(control, "check_old_controllers", check)
     shadow(client)
     assert action(client, "start") == 503
     assert action(client, "preview_on") == 202
@@ -369,6 +442,8 @@ def test_complete_recording(rig):
     assert action(client, "start", False) == 202
     state = until(client, lambda s: s["ep"] >= 3)
     sid = state["session"]
+    revision = client.get(URL + "home").json()["revision"]
+    assert action(client, "return_home", session=sid, revision=revision) == 409
     for cmd in ["preview_off", "shadow_off", "start"]:
         assert action(client, cmd, session=sid) == 409
     assert action(client, "stop", session="other") == 409
@@ -386,6 +461,7 @@ def test_complete_recording(rig):
     depth = row["images"]["depth"]
     assert depth["device_ns"] == 123 and (root / depth["path"]).read_bytes() == b"c"
     assert action(client, "preview_off") == 202
+    check.assert_called_once()
 
 
 @pytest.mark.parametrize("fault", ["control", "frames"])
@@ -452,12 +528,11 @@ def mode_rig(rig, monkeypatch):
         verify()
         sent.append((config.channel, params))
 
-    monkeypatch.setattr(arm_mode, "check_old_controllers", lambda: None)
     monkeypatch.setattr(arm_mode, "send_mode", send)
     return rig[0], rig[1], sent
 
 
-def test_manual_mode_confirmation_lock_and_release(mode_rig):
+def test_manual_mode_confirmation_lock_and_release(mode_rig, monkeypatch):
     client, pair, sent = mode_rig
     assert client.get(_MODE_URL).status_code == 405
     assert client.post(_MODE_URL + "?x=1", json=_SWITCH).status_code == 400
@@ -489,7 +564,10 @@ def test_manual_mode_confirmation_lock_and_release(mode_rig):
     ):
         assert client.post(_MODE_URL, json={**_SWITCH, **change}).status_code == 409
     assert sent == []
+    check = Mock()
+    monkeypatch.setattr(control, "check_old_controllers", check)
     response = client.post(_MODE_URL, json=_SWITCH)
+    check.assert_called_once()
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
     assert response.json() == {

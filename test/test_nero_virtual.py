@@ -5,8 +5,11 @@ import math
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
+
+from vla_datacenter.drivers.arm import control
 
 _CHANNEL = "vla_test"
 _DEGREES = (5, -10, 15, 20, -25, 30, -35)
@@ -67,6 +70,7 @@ def virtual_sdk(monkeypatch, tmp_path):
         return VirtualBus(channel=channel, **kwargs)
 
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(can, "Bus", virtual_bus)
     monkeypatch.setattr(can.interface, "Bus", virtual_bus)
 
@@ -151,19 +155,19 @@ def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
 
 @pytest.mark.parametrize("accept_mit", [False, True])
 def test_explicit_left_mit_only_sends_one_mode_request(
-    virtual_sdk, monkeypatch, tmp_path, capsys, accept_mit
+    virtual_sdk, monkeypatch, capsys, accept_mit
 ):
     import probe_left_mit
 
     from vla_datacenter.configs import ArmConfig
-    from vla_datacenter.drivers.arm import control
     from vla_datacenter.runtime import arm
 
     sdk, can, virtual_bus = virtual_sdk
     cfg = ArmConfig(_CHANNEL, "1.23")
     monkeypatch.setattr(arm, "get_arms", lambda: {"left": cfg})
     monkeypatch.setattr(probe_left_mit, "get_arms", arm.get_arms)
-    monkeypatch.setattr(control, "_PROC", tmp_path)
+    check = Mock(wraps=control.check_old_controllers)
+    monkeypatch.setattr(control, "check_old_controllers", check)
     driver = sdk.AgxArmFactory.load_class(
         sdk.create_agx_arm_config(robot="nero", firmeware_version="v121")
     )
@@ -182,6 +186,7 @@ def test_explicit_left_mit_only_sends_one_mode_request(
             code = probe_left_mit.main(["--execute"])
         finally:
             stop.set()
+        check.assert_called_once()
         assert controller.result() == [
             (0x4AF, b"\x01"),
             (0x151, bytes.fromhex("01 06 32 ad 00 00 00 00")),

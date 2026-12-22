@@ -130,6 +130,14 @@ def read_once(kind, builders):
 | `flange.linear_velocity_m_s`、`linear_acceleration_m_s2` | 末端线速度（m/s）与线加速度（m/s²）上限 |
 | `flange.angular_velocity_rad_s`、`angular_acceleration_rad_s2` | 末端角速度（rad/s）与角加速度（rad/s²）上限 |
 
+## 协作锁与进程检查
+
+[control_session](../../src/vla_datacenter/drivers/arm/control.py) 管理一次控制会话。人工模式切换、`arm check`、`arm hold` 和左臂 MIT 诊断只锁定所选通道。独立回 HOME、启动影子模式各建立一次双臂会话。
+
+1. 拒绝空通道列表和重复通道。按通道名排序，依次取得所有非阻塞 `flock` 写锁。默认目录为 `/tmp/stellar_locks`，可通过 `STELLAR_LOCK_DIR` 指定。锁文件名和持有者字段与 UMI 的 `oversea/hw_lock.py` 兼容。
+2. 全部锁取得后、首次打开驱动前，调用一次 `check_old_controllers()` 排查已知的旧控制程序，再核验每个锁。锁忙、发现冲突或检查失败时，`ExitStack` 逆序释放已取得的锁。不会终止其他进程或删除锁文件。
+3. 运行期间不启动进程扫描线程。`ControlLease.verify()` 比对路径与已持有文件描述符的设备号及 inode，通过 `/proc/self/fdinfo` 核实当前 PID 和写锁。控制结束先断开驱动，再释放锁。未使用协作锁的程序仍可独立写入 CAN，启动后新出现的旧控制程序不会被自动发现。
+
 ## 人工模式切换与启动检查
 
 关节 GET 保留 `control_mode` 和 `mode_feedback` 的 SDK 枚举。新增 `startup_issue` 和 `mode_issue`，各自为当前单臂阻塞原因或 null。二者基于同一个被动快照，不包含任务互斥、控制锁、固件查询或双臂对位。采集动作在提交时重新读取两臂并检查锁。条件冲突返回 409，无需启动运动线程。持锁连接建立后、发送目标和跟随期间继续检查两臂是否保持 CAN 与 MOVE_MIT。开始影子时再次核对七轴差。
@@ -151,16 +159,16 @@ def read_once(kind, builders):
 
 [运行层](../../src/vla_datacenter/runtime/arm.py) 为每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
 
-1. [控制锁](../../src/vla_datacenter/drivers/arm/control.py) 使用与 UMI 的 `oversea/hw_lock.py` 相同的 Linux `flock`、文件名和持有者字段。默认路径为 `/tmp/stellar_locks/<channel>.lock`，可通过 `STELLAR_LOCK_DIR` 配置。锁忙时在创建 SDK 对象前退出。断开后关闭锁文件描述符，保留文件。
+1. 单臂命令由 `NeroArm.open()` 建立控制会话。双臂任务和左臂 MIT 诊断传入已持有的 `ControlLease`，驱动核验通道和持锁状态后复用，避免重复加锁和扫描。
 2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。每条连接在 `_ctx.get_comm().send_bus` 包装一层 `_GuardedSender`，记录发送失败并拦截后续帧，直到断开。这样即使 SDK 忽略 `ENOBUFS`、`ENETDOWN` 并在接收后清空 `last_error`，发送失败也不会丢失。
 3. `arm hold` 由 `--execute` 显式触发。查询固件并确认与选定驱动兼容后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。该臂必须已处于 CAN 与 MIT。常规连接关闭并回读 SDK 自动选择模式开关，发送保护拒绝 `0x151`，七轴目标帧 `0x15A–0x160` 逐周期发送。`v121` 保留各关节目标速度符号，当前指令的目标速度均为零。控制目标始终使用同一姿态，不跟随之后的测量漂移。
-4. 首轮七轴发送完成后要求更新的状态帧确认 `ModeFeedback.MOVE_MIT`。故障、丢帧、反馈中断、超出偏差或退出 MIT 模式都会终止发送。正常和异常退出均断开并释放锁。这里没有自动清错、使能、失能、回 HOME、退出拖动模式或夹爪命令。
+4. 每个关节发送前核验持锁状态，首轮七轴发送完成后要求更新的状态帧确认 `ModeFeedback.MOVE_MIT`。失锁、故障、丢帧、反馈中断、超出偏差或退出 MIT 模式都会终止发送。正常和异常退出均断开并释放锁。这里没有自动清错、使能、失能、回 HOME、退出拖动模式或夹爪命令。
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
 
 ### 左臂显式 MIT 请求诊断
 
-[独立入口](../../test/probe_left_mit.py) 调用 `runtime.arm.probe_left_mit()`。仅为左臂创建 [NeroMITProbe](../../src/vla_datacenter/drivers/arm/mit_probe.py)，持锁连接后只允许一次 `0x4AF` 固件查询与一次 `0x151` 模式请求。每次发送前复核旧控制进程与锁。实测固件必须和配置一致，七轴已使能且静止，起始模式须为 `MOVE_J`。脚本对当前实例关闭并回读 SDK 自动模式开关，再调用一次 `set_motion_mode("mit")`。退出时断开并释放锁，不切回、不重试。
+[独立入口](../../test/probe_left_mit.py) 调用 `runtime.arm.probe_left_mit()`。仅为左臂创建 [NeroMITProbe](../../src/vla_datacenter/drivers/arm/mit_probe.py)，持锁连接后只允许一次 `0x4AF` 固件查询与一次 `0x151` 模式请求。每次发送前复核持锁状态。实测固件必须和配置一致，七轴已使能且静止，起始模式须为 `MOVE_J`。脚本对当前实例关闭并回读 SDK 自动模式开关，再调用一次 `set_motion_mode("mit")`。退出时断开并释放锁，不切回、不重试。
 
 TX 内容来自 SDK 编码后提交给本机总线的帧。RX 来自同一连接的 SDK 回调，仅统计发送完成后 150 ms 内时间戳有效的标准 `0x2A1` 数据帧。模式字节为 `0x06` 表示控制器上报 MIT，不能证明特定电机已接收透传目标。
 
@@ -195,7 +203,9 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
 
-[MotionPair](../../src/vla_datacenter/runtime/motion.py) 在连接前按通道名顺序取得两把非阻塞锁，然后按每一侧配置直接创建对应驱动并查询固件，每侧仅连接一次。检查路径与描述符指向同一文件，并读取内核 fdinfo 确认 PID 和写锁。任一失败都释放已取得的资源。获取双锁前后各同步检查一次可能同时发送指令的进程。连接期间由 [ControllerMonitor](../../src/vla_datacenter/runtime/controller_monitor.py) 的独立线程每 200 ms 查看一次进程列表。运动线程只读取检查结果，逐帧的双锁核验保持不变。如果发现冲突、检查异常、监视线程停止或上次成功检查的起点已过去 500 ms，停止下发。锁外的任意 CAN 写入无法用此机制排除。核对固件、反馈、驱动状态与静止条件后才能接管，运动下发逐轴复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。
+回 HOME 与影子模式互斥。`shadow.state` 为 `starting`、`on` 或 `stopping` 时，`return_home` 返回 409，不排队、不暂停跟随。停止录制后，影子模式仍保持开启。需单独提交 `shadow_off`，等待状态为 `off` 且双锁释放后才能请求回位。回位结束释放本次控制会话，后续跟随需另行提交 `shadow_on`。
+
+[MotionPair.reserve()](../../src/vla_datacenter/runtime/motion.py) 在受理回 HOME 或影子启动请求前取得双臂控制锁，按上述流程排查一次旧控制程序。运动线程沿用同一组锁，每侧仅连接一次。核对固件、反馈、驱动状态与静止条件后才能接管。逐轴发送前复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。录制沿用影子模式的控制会话，启动录制仍核对任务归属、设备反馈和画面时效，不重新加锁或扫描进程。
 
 `_establish()` 在首轮发送前开始计时，确认窗口为 150 ms。首轮双臂目标都发完后记录时间，每次检查要求两侧最新状态帧同时晚于该时间且模式为 `MOVE_MIT`。超时提示取自最近一次检查，不补发指令或补读状态。服务日志附加首轮耗时和左右状态帧相对首轮结束的时间差。若时间差小于或等于零，即使模式为 `MOVE_MIT` 也不能确认。
 

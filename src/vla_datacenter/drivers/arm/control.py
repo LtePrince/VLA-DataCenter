@@ -6,7 +6,7 @@ import socket
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,6 +102,21 @@ def control_lock(channel: str) -> Iterator[ControlLease]:
         yield ControlLease(channel, fd)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def control_session(*channels: str) -> Iterator[tuple[ControlLease, ...]]:
+    """按固定顺序取得全部通道，在接管前检查一次冲突，退出时一起释放。"""
+    if not channels or len(set(channels)) != len(channels):
+        raise ValueError("控制通道不能为空或重复")
+    with ExitStack() as stack:
+        leases = tuple(
+            stack.enter_context(control_lock(channel)) for channel in sorted(channels)
+        )
+        check_old_controllers()
+        for lease in leases:
+            lease.verify()
+        yield leases
 
 
 # 只匹配有运动控制能力的旧程序，避免误把浏览、数据转换或采集页服务认作控制者。

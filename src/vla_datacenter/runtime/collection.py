@@ -8,10 +8,7 @@ from threading import Event, Lock, RLock, Thread
 
 from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.configs.gripper import gripper_status
-from vla_datacenter.drivers.arm.control import (
-    check_old_controllers,
-    observe_control_lock,
-)
+from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.home import HomeConflict, HomeSnapshot
 from vla_datacenter.runtime.arm_mode import ModeChange, change_mode
@@ -137,6 +134,8 @@ class CollectionRuntime:
                     raise Conflict("HOME 版本参数不符合要求")
                 if session != (self._record.id if self._record else None):
                     raise Conflict("采集会话已变化，请刷新后重试")
+                if name == "return_home" and self._shadow != "off":
+                    raise Conflict("请先停止影子模式，再回 HOME")
                 if name == "stop":
                     if not self._record or self._record.closing:
                         raise Conflict("没有可停止的采集")
@@ -204,7 +203,6 @@ class CollectionRuntime:
     def _start_recording(self):
         if self._shadow != "on" or not self._motion or not self._motion.is_alive():
             raise Conflict("请先开启影子模式")
-        check_old_controllers()
         self._require_ready()
         validate_frames(self.cameras.frames(), time.time_ns())
         record = Recording(get_home().model_dump(mode="json"), self._finished)
@@ -221,26 +219,37 @@ class CollectionRuntime:
             self._record = None
 
     def _request_motion(self, name, revision):
-        if self._motion and (name != "return_home" or self._shadow != "on"):
+        if self._motion:
             raise Conflict("已经在执行运动任务")
         self._check_locks()
-        check_old_controllers()
+        home = None
         if name == "return_home":
-            snapshot = get_home()
-            if snapshot.revision != revision:
+            home = get_home()
+            if home.revision != revision:
                 raise Conflict("HOME 已更改，请重新确认")
             self._require_ready()
-            self._home = snapshot
         else:
             self._require_ready(align=True)
             if gripper_status()["gripper_mode"] == "invalid":
                 raise Conflict("夹爪配置无效，请检查设备标定和文件权限")
-            self._shadow = "starting"
-        self._error = None
-        if not self._motion:
+        pair = self._pair_factory()
+        worker = Thread(
+            target=self._run, args=(pair, home), name="vla-motion", daemon=True
+        )
+        # 在返回 202 之前排除控制冲突，交给运动线程时不释放再申请。
+        pair.reserve()
+        try:
             self._halt.clear()
-            self._motion = Thread(target=self._run, name="vla-motion", daemon=True)
-            self._motion.start()
+            self._home = home
+            self._shadow = "off" if home else "starting"
+            self._motion = worker
+            worker.start()
+        except BaseException:
+            self._motion = self._home = None
+            self._shadow = "off"
+            pair.close()
+            raise
+        self._error = None
 
     def _return_home(self, pair, home: HomeSnapshot):
         # 连接和固件确认需要时间。发给驱动前再次核对操作员看到的版本。
@@ -248,16 +257,14 @@ class CollectionRuntime:
             raise Conflict("连接期间 HOME 已更改，本次操作已取消")
         pair.home(home.current.home_deg, home.current.via_deg, self._halt)
 
-    def _run(self):
+    def _run(self, pair: MotionPair, home: HomeSnapshot | None):
         error = None
         try:
-            pair = self._pair_factory()
             try:
                 pair.open()
                 with self._lock:
                     self._connected = True
                     self._owned()
-                    home = self._home
                 if home:
                     self._return_home(pair, home)
                 elif not self._halt.is_set():
@@ -283,18 +290,6 @@ class CollectionRuntime:
         pair.prepare_shadow()
         while not self._halt.is_set():
             started = time.monotonic()
-            home = self._home
-            if home:
-                # 由当前持锁线程完成，禁止启动另一个控制进程。
-                self._owned()
-                self._return_home(pair, home)
-                with self._lock:
-                    self._home = None
-                    self._shadow = "starting"
-                if self._halt.is_set():
-                    break
-                pair.prepare_shadow()
-                continue
             pair.step()
             if pair.ready and self._shadow == "starting":
                 with self._lock:

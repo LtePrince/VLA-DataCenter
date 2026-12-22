@@ -17,16 +17,17 @@ uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 
 第四组检查手动读取的路由、按臂限频、控制锁独立性和异常恢复。模拟总线逐字节比对 16 帧与 SDK 打包的查询帧，验证参数单位、时间戳、缺帧、过期帧、超时及套接字关闭。
 
-运行以下测试可验证双臂独立实例、双锁、夹爪对象和影子模式初始化。虚拟 CAN 从 `MOVE_J` 开始，收到正确模式指令后才切换。另模拟左臂持续回复 `MOVE_J`、右臂确认和状态帧未更新。模拟串口验证只读模式、重新打开与故障清理。
+以下测试覆盖双臂独立实例、控制会话、影子模式与回 HOME 互斥、设备反馈和夹爪故障清理。启动前按通道名顺序取得所需锁，持锁检查一次旧控制程序。锁冲突或初始化失败时应释放已取得的资源。运行期间保留逐轴持锁和反馈检查，开始录制不重复扫描进程。
 
 ```sh
-uv run pytest -q -rs test/test_arm_factory.py test/test_collection_motion.py
+uv run pytest -q -rs test/test_arm_factory.py test/test_arm_mode.py
+uv run pytest -q -rs test/test_collection.py test/test_collection_motion.py
 uv run pytest -q test/test_gripper_shadow.py test/test_arm_gripper_integration.py
 ```
 
 ## 现场检查
 
-以下命令用于接入真机，当前尚未做现场验证。先由现场操作员确认正确的机械臂、CAN 接口、固件和工作区状态。确认其他控制者已退出，特别是未使用共享锁的 `zerog.py`。配合旧系统时，同一设备的各个进程需要看到同一目录下的锁文件。
+以下命令用于接入真机，当前尚未做现场验证。先由现场操作员确认正确的机械臂、CAN 接口、固件和工作区状态。每条命令单独取得控制锁，连接前只检查一次已知的旧控制程序。所有使用协作锁的程序都需访问同一目录下的锁文件。操作期间请保持其他控制程序关闭，尤其是未使用共享锁的 `zerog.py`。
 
 用 `--side` 指定一侧，程序从对应文件读取 CAN 通道并根据固件版本选择驱动。2080 的默认配置如下。
 

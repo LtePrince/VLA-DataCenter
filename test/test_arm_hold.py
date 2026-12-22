@@ -1,9 +1,10 @@
 import math
+from unittest.mock import Mock
 
 import pytest
 
 from vla_datacenter.cli.main import main
-from vla_datacenter.drivers.arm import ArmNotReady
+from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control
 from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.runtime.arm import hold_current
 
@@ -12,6 +13,8 @@ CHANNEL = "can_test"
 
 def test_fixed_seven_axis_mit_target_despite_mutable_feedback(robot, monkeypatch):
     robot.status.mode_feedback = 6
+    check = Mock()
+    monkeypatch.setattr(control, "check_old_controllers", check)
     initial = tuple(robot.angles)
     send = robot.move_mit
 
@@ -21,6 +24,7 @@ def test_fixed_seven_axis_mit_target_despite_mutable_feedback(robot, monkeypatch
 
     monkeypatch.setattr(robot, "move_mit", drifting_feedback)
     assert hold_current(CHANNEL, "v111", 0.2) == initial
+    check.assert_called_once()
     cycle = [
         dict(joint_index=j, p_des=q, v_des=0.0, kp=10.0, kd=0.8, t_ff=0.0)
         for j, q in enumerate(initial, 1)
@@ -28,6 +32,20 @@ def test_fixed_seven_axis_mit_target_despite_mutable_feedback(robot, monkeypatch
     assert len(robot.sent) >= 7 * 10
     assert robot.sent == cycle * (len(robot.sent) // 7)
     assert not robot.connected
+
+
+def test_hold_loses_lease_before_next_joint(robot, tmp_path, monkeypatch):
+    robot.status.mode_feedback = 6
+    send = robot.move_mit
+
+    def remove_lock(**command):
+        send(**command)
+        (tmp_path / f"{CHANNEL}.lock").unlink()
+
+    monkeypatch.setattr(robot, "move_mit", remove_lock)
+    with pytest.raises(ArmBusy, match="控制锁"):
+        hold_current(CHANNEL, "v111", 0.2)
+    assert len(robot.sent) == 1 and not robot.connected
 
 
 @pytest.mark.parametrize(

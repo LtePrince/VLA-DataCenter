@@ -12,7 +12,7 @@ export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
 
 服务进程同样需要该环境变量。文件应由服务用户或 root 持有，不可由组或其他用户写入，不接受符号链接、超过 16 KiB 或未知字段。未设置变量时不开启夹爪。只读观察可仅提供 `mode: observe`、`port`、`servo_id` 三个 JSON 字段。观察模式禁止配置回弹和自动使能。
 
-[配置解析](../../src/vla_datacenter/configs/gripper.py) 将有效配置映射到采集状态中的 `shadow.gripper_configured`、`gripper_mode`（off、observe、follow、invalid）、`gripper_managed` 和 `gripper_spring`。这些字段描述配置，读取不接触设备。运行时使用启动时的配置副本，影子中回 HOME 后重新打开前检查配置一致性。
+[配置解析](../../src/vla_datacenter/configs/gripper.py) 将有效配置映射到采集状态中的 `shadow.gripper_configured`、`gripper_mode`（off、observe、follow、invalid）、`gripper_managed` 和 `gripper_spring`。这些字段描述配置，读取不接触设备。每次启动影子模式都加载配置，在打开夹爪前复核配置一致性，本次运行沿用启动时的配置副本。独立回 HOME 不创建夹爪对象。
 
 | 字段 | 2080 的值与含义 |
 | --- | --- |

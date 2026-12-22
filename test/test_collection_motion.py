@@ -3,7 +3,6 @@
 import fcntl
 import math
 import os
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
@@ -351,43 +350,56 @@ def _old_controller(tmp_path, name):
     (entry / "cmdline").write_bytes(b"/bin/python3\0-u\0/old/" + name.encode() + b"\0")
 
 
-@pytest.mark.parametrize("when", ["before", "after", "while"])
-def test_old_program_blocks_without_sending(rig, tmp_path, monkeypatch, when):
+@pytest.mark.parametrize("name", ["zerog.py", "bringup_hold.py", "gripper_master.py"])
+def test_conflict_checked_under_both_locks_before_sdk(rig, tmp_path, monkeypatch, name):
+    pair, left, right = rig
+    scan = control.check_old_controllers
+
+    def check():
+        for channel in CHANNELS.values():
+            assert control.observe_control_lock(channel) == (True, os.getpid())
+        _old_controller(tmp_path, name)
+        scan()
+
+    monkeypatch.setattr(control, "check_old_controllers", check)
+    with pytest.raises(ArmBusy, match=name):
+        pair.open()
+    nero._create_robot.assert_not_called()
+    assert not left.sent and not right.sent
+    for channel in CHANNELS.values():
+        assert control.observe_control_lock(channel) == (False, None)
+
+
+def test_reservation_continues_until_disconnect_without_rescans(
+    rig, tmp_path, monkeypatch
+):
     pair, left, right = rig
     _old_controller(tmp_path, "teleop_to_lerobot.py")
-    if when == "before":
-        _old_controller(tmp_path, "zerog.py")
-    elif when == "after":
-        old = motion.check_old_controllers
-
-        def appearing():
-            old()
-            _old_controller(tmp_path, "bringup_hold.py")
-
-        monkeypatch.setattr(motion, "check_old_controllers", appearing)
-    if when != "while":
-        with pytest.raises(ArmBusy):
-            pair.open()
-        nero._create_robot.assert_not_called()
-    else:
-        pair.open()
-        pair.prepare_shadow()
-        assert not pair.ready
-        _old_controller(tmp_path, "home_arms.py")
-        # 进程监视使用独立时钟，等待它发布结果，避免在等待中发模拟动作。
-        deadline = time.monotonic() + 1
-        while time.monotonic() < deadline:
-            try:
-                pair._verify()
-            except ArmBusy:
-                break
-            time.sleep(0.01)
-        else:
-            pytest.fail("未发现新启动的旧程序")
-        count = len(left.sent), len(right.sent)
-        with pytest.raises(ArmBusy, match="home_arms"):
-            pair.step()
-        assert count == (len(left.sent), len(right.sent))
+    scan = Mock(wraps=control.check_old_controllers)
+    monkeypatch.setattr(control, "check_old_controllers", scan)
+    pair.reserve()
+    scan.assert_called_once()
+    nero._create_robot.assert_not_called()
+    leases = pair._leases
+    for channel in CHANNELS.values():
+        with pytest.raises(ArmBusy), control.control_lock(channel):
+            pytest.fail("接管期间不应允许其他控制者取得锁")
+    pair.open()
+    assert pair._leases is leases
+    pair.prepare_shadow()
+    for _ in range(30):
+        left.clock.sleep(0.02)
+        pair.step()
+    pair.finish_shadow()
+    assert pair._leases is leases
+    for lease in leases:
+        lease.verify()
+    pair.close()
+    scan.assert_called_once()
+    _old_controller(tmp_path, "home_arms.py")
+    with pytest.raises(ArmBusy, match="home_arms"):
+        pair.reserve()
+    assert scan.call_count == 2
 
 
 def test_initial_gravity_check_precedes_hold(rig):
@@ -425,16 +437,20 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     assert pair.gripper_snapshot is None
     pair.step()
     assert pair.gripper_snapshot == {"width": 0.4}
-    pair.home(GOAL, VIA, Event())
-    assert pair.gripper_snapshot is None
-    device.close.assert_called_once()
-    pair.prepare_shadow()
-    assert device.open.call_count == 2
+    count = len(left.sent), len(right.sent)
+    with pytest.raises(ArmNotReady, match="请先停止影子模式"):
+        pair.home(GOAL, VIA, Event())
+    assert count == (len(left.sent), len(right.sent))
+    assert pair.gripper_snapshot == {"width": 0.4}
+    device.close.assert_not_called()
+    left.clock.sleep(0.02)
+    pair.step()
+    device.open.assert_called_once()
     gripper.assert_called_once_with(pair._arms["right"], pair._verify)
     _, check = gripper.call_args.args
     check()
     pair.close()
-    assert device.close.call_count == 2
+    device.close.assert_called_once()
     with pytest.raises(ArmNotReady):
         check()
 

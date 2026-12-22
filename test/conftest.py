@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vla_datacenter.drivers.arm import nero
+from vla_datacenter.drivers.arm import control, nero
 
 
 class Clock:
@@ -116,6 +116,7 @@ class FakeNero:
 def robot(monkeypatch, tmp_path):
     device = FakeNero()
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(nero, "_create_robot", lambda *args: device)
     monkeypatch.setattr(nero, "time", device.clock)
     return device

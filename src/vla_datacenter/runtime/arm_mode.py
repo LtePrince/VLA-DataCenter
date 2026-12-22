@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.drivers.arm.base import ArmNotReady
-from vla_datacenter.drivers.arm.control import check_old_controllers, control_lock
+from vla_datacenter.drivers.arm.control import control_session
 from vla_datacenter.drivers.arm.mode import send_mode
 from vla_datacenter.runtime.joints import JointSnapshot, read_joints
 from vla_datacenter.runtime.readiness import device_issue
@@ -59,8 +59,7 @@ def change_mode(side: Side, command: ModeChange) -> None:
     if expected == target:
         raise ArmNotReady("控制来源与运动模式均未改变")
     config = get_arms()[side]
-    check_old_controllers()
-    with control_lock(config.channel) as lease:
+    with control_session(config.channel) as (lease,):
 
         def check():
             lease.verify()
@@ -90,12 +89,10 @@ def change_mode(side: Side, command: ModeChange) -> None:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
-            check_old_controllers()
             lease.verify()
             if time.time() - last > 0.15:
                 raise ArmNotReady("切换前反馈已过期")
 
-        check_old_controllers()
         send_mode(
             config,
             control_mode=command.control_mode,
