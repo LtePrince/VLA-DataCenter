@@ -1,4 +1,4 @@
-"""右侧 AGX 主夹爪，借用手臂的 SDK 连接，仅接收反馈。"""
+"""右侧 AGX 主夹爪，借用手臂的 SDK 连接读取角度，可选低力回弹。"""
 
 import math
 import time
@@ -49,6 +49,14 @@ class AgxGripper:
             if frame is not None and frame.timestamp > previous:
                 return
             time.sleep(0.005)
+
+    def spring(self, angle: float, force: float, ready: Callable[[], None]) -> None:
+        if not 5 <= angle <= 95 or not 0 < force <= 0.3:
+            raise RuntimeError("右夹爪回弹指令超出范围")
+        self.check()
+        ready()
+        self._effector.move_gripper_deg(angle, force=force)
+        self.check()
 
     def read(self) -> MasterSample:
         self.check()

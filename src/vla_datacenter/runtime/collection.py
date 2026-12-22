@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from threading import Event, Lock, RLock, Thread
 
 from vla_datacenter.configs import Side, get_arms
+from vla_datacenter.configs.gripper import gripper_status
 from vla_datacenter.drivers.arm.control import (
     check_old_controllers,
     observe_control_lock,
@@ -17,7 +18,7 @@ from vla_datacenter.runtime.arm_mode import ModeChange, change_mode
 from vla_datacenter.runtime.cameras import CameraHub
 from vla_datacenter.runtime.home import apply_home, get_home
 from vla_datacenter.runtime.joints import read_joints
-from vla_datacenter.runtime.motion import MotionPair, aligned
+from vla_datacenter.runtime.motion import ALIGNMENT_HINT, MotionPair, aligned
 from vla_datacenter.runtime.readiness import startup_issue
 from vla_datacenter.runtime.recording import Recording, validate_frames
 
@@ -101,7 +102,7 @@ class CollectionRuntime:
                 "sdk_auto_motion_mode": MotionPair.SDK_AUTO_MOTION_MODE,
                 "shadow": {
                     "state": self._shadow,
-                    "gripper_configured": bool(os.getenv("VLA_GRIPPER_CONFIG")),
+                    **gripper_status(),
                     "msg": _SHADOW[self._shadow],
                     "busy": self._shadow in ("starting", "stopping"),
                 },
@@ -198,7 +199,7 @@ class CollectionRuntime:
             tuple(j.position_rad for j in snapshots["left"].joints),
             tuple(j.position_rad for j in snapshots["right"].joints),
         ):
-            raise Conflict("双臂关节差超过 3°，请先完成对位")
+            raise Conflict(ALIGNMENT_HINT)
 
     def _start_recording(self):
         if self._shadow != "on" or not self._motion or not self._motion.is_alive():
@@ -232,6 +233,8 @@ class CollectionRuntime:
             self._home = snapshot
         else:
             self._require_ready(align=True)
+            if gripper_status()["gripper_mode"] == "invalid":
+                raise Conflict("夹爪配置无效，请检查设备标定和文件权限")
             self._shadow = "starting"
         self._error = None
         if not self._motion:

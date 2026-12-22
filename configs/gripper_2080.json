@@ -1,0 +1,25 @@
+{
+  "mode": "follow",
+  "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5AB0179833-if00",
+  "servo_id": 1,
+  "manage_follower": true,
+  "master_spring": {
+    "command_deg": 63.985,
+    "rest_deg": 56.49,
+    "force_n": 0.3
+  },
+  "calibration": {
+    "master_closed_deg": 11.2,
+    "master_min_deg": 4.1,
+    "master_open_deg": 100.0,
+    "master_homed": false,
+    "master_travel_offset_mm": 25.0,
+    "closed_count": 1921,
+    "open_count": 2722,
+    "open_mm": 179.0,
+    "offset_raw": 0,
+    "max_torque_pct": 20,
+    "min_voltage_v": 10.0,
+    "max_voltage_v": 13.0
+  }
+}

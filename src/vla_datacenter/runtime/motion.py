@@ -26,6 +26,7 @@ _PERIOD = 1 / 50
 _TIMEOUT = 0.15
 _TRACKING = math.radians(5)
 _MATCH = math.radians(3)
+ALIGNMENT_HINT = "运动后跟随误差大于 3°，请回 HOME 校正"
 _MARGIN = math.radians(MARGIN_DEG)
 _HOME_SPEED = math.radians(15)
 _ZERO = (0.0,) * 7
@@ -128,6 +129,7 @@ class MotionPair:
             and not self._fault
             and self._confirmed
             and self._soft >= 1.0
+            and (not self._grippers_active or self._grippers.ready)
             and time.monotonic() - self._tick < _TIMEOUT
         )
 
@@ -151,7 +153,8 @@ class MotionPair:
                 try:
                     self._close_grippers()
                 except Exception as cleanup:
-                    exc.add_note(f"夹爪关闭异常 {cleanup}")
+                    # 前端只显示异常正文，卸力失败不能只记入日志。
+                    raise ArmNotReady(f"{exc}。夹爪关闭异常，{cleanup}") from exc
                 raise
 
     def open(self) -> None:
@@ -422,7 +425,7 @@ class MotionPair:
                 self._grippers.open()
             current = self._stationary()
             if not aligned(current["left"], current["right"]):
-                raise ArmNotReady("双臂关节差超过 3°，请先完成对位")
+                raise ArmNotReady(ALIGNMENT_HINT)
             self._gravity_load(current["right"])
             self._establish(current)
             self._previous = self._measure()["right"]

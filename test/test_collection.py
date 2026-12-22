@@ -290,7 +290,11 @@ def test_alignment_required_only_for_shadow(rig, monkeypatch):
         return sample
 
     monkeypatch.setattr(joints, "read_feedback", offset)
-    assert action(client, "shadow_on") == 409
+    response = client.post(
+        URL + "actions/shadow_on", json={"session": None, "confirmed": True}
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "运动后跟随误差大于 3°，请回 HOME 校正"
     assert not pair.steps
     revision = client.get(URL + "home").json()["revision"]
     assert action(client, "return_home", revision=revision) == 202

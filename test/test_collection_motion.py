@@ -284,7 +284,7 @@ def test_alignment_before_shadow(rig):
     pair, left, right = rig
     right.angles[0] = math.radians(4)
     pair.open()
-    with pytest.raises(ArmNotReady, match="对位"):
+    with pytest.raises(ArmNotReady, match="运动后跟随误差大于 3°，请回 HOME 校正"):
         pair.prepare_shadow()
     assert not left.sent and not right.sent
 
@@ -432,6 +432,18 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     assert device.close.call_count == 2
     with pytest.raises(ArmNotReady):
         check()
+
+
+def test_arm_and_gripper_cleanup_failures_both_reach_operator(rig, gripper):
+    pair, left, _ = rig
+    device = Mock()
+    gripper.return_value = device
+    pair.open()
+    pair.prepare_shadow()
+    device.close.side_effect = RuntimeError("无法确认左夹爪已卸力")
+    left.clock.sleep(0.2)
+    with pytest.raises(ArmNotReady, match="控制循环超时.*无法确认左夹爪已卸力"):
+        pair.step()
 
 
 @pytest.mark.parametrize("failure", ["open", "step", "lease"])

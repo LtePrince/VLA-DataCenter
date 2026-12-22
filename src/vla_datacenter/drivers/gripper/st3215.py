@@ -1,10 +1,12 @@
-"""ST3215 独立串口链路。只读寄存器和受限的位置写入，不改变扭矩和校准。"""
+"""ST3215 独立串口链路。只写 RAM 中的位置与使能，不改变限矩和校准。"""
 
 import os
 import re
 import stat
 import struct
+import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from .base import ServoState
@@ -61,12 +63,20 @@ def _serial(name: str):
 
 class ST3215Gripper:
     def __init__(
-        self, port: str, servo_id: int, check: Callable[[], None], *, follow: bool
+        self,
+        port: str,
+        servo_id: int,
+        check: Callable[[], None],
+        *,
+        follow: bool,
+        managed: bool = False,
     ):
         self._port = port
         self._id = servo_id
         self._check = check
         self._follow = follow
+        self._managed = managed
+        self._must_release = False
         self._link = None
 
     def open(self) -> None:
@@ -76,9 +86,32 @@ class ST3215Gripper:
         self._link = _serial(self._port)
 
     def close(self) -> None:
-        link, self._link = self._link, None
-        if link is not None:
+        if self._link is None:
+            return
+        try:
+            if self._must_release:
+                self._release()
+        finally:
+            link, self._link = self._link, None
+            self._must_release = False
             link.close()
+
+    def _release(self) -> None:
+        # 本次连接发过使能才允许卸力。CAN 故障时仍持有排他串口，
+        # 只允许关力矩和回读，任何位置指令都不得重发。
+        for _ in range(3):
+            try:
+                if self._link.in_waiting:
+                    self._link.reset_input_buffer()
+                self._request(3, bytes((40, 0)), 0)
+                time.sleep(0.003)
+                if all(
+                    self._request(2, bytes((40, 1)), 1) == bytes((0,)) for _ in range(2)
+                ):
+                    return
+            except (RuntimeError, OSError):
+                continue
+        raise RuntimeError("无法确认左夹爪已卸力，请立即核对现场")
 
     def _request(
         self,
@@ -91,7 +124,12 @@ class ST3215Gripper:
             raise RuntimeError("从夹爪未连接")
         body = bytes((self._id, len(payload) + 2, opcode)) + payload
         packet = b"\xff\xff" + body + bytes((255 - sum(body) % 256,))
-        self._check()
+        releasing = self._must_release and (
+            (opcode == 3 and payload == bytes((40, 0)))
+            or (opcode == 2 and payload == bytes((40, 1)))
+        )
+        if not releasing:
+            self._check()
         if ready is not None:
             ready()
         if self._link.in_waiting or self._link.write(packet) != len(packet):
@@ -119,8 +157,17 @@ class ST3215Gripper:
         def word(address):
             return struct.unpack_from("<H", data, address - 3)[0]
 
+        def signed_word(address):
+            # ST3215 用最高位表示方向，低 15 位为幅值。
+            raw = word(address)
+            return -(raw & 0x7FFF) if raw & 0x8000 else raw
+
         if word(3) != 2825 or data[5 - 3] != self._id or data[33 - 3] != 0:
             raise RuntimeError("从夹爪型号、ID 或位置模式不符")
+        if data[64 - 3]:
+            raise RuntimeError("从夹爪存在待执行指令")
+        if data[65 - 3]:
+            raise RuntimeError(f"从夹爪舵机故障 0x{data[65 - 3]:02X}")
         if (
             not 0 <= word(9) < word(11) <= 4095
             or word(31) > 4095
@@ -142,7 +189,42 @@ class ST3215Gripper:
             voltage=data[62 - 3] / 10,
             temperature=data[63 - 3],
             moving=bool(data[66 - 3]),
+            speed=signed_word(58),
+            current=signed_word(69),
+            feedback_goal=word(67),
         )
+
+    def engage(self, state: ServoState, ready: Callable[[], None]) -> None:
+        if not self._managed or not self._follow or self._must_release:
+            raise RuntimeError("不允许接管左夹爪")
+        if state.enabled or state.feedback_goal != state.position:
+            raise RuntimeError("左夹爪已使能或反馈目标与位置不符")
+        if state.goal != state.position:
+            # 卸力后手动对位可能留下旧目标。只同步到当前实测位置，
+            # 不在接管过程中追踪主端。写完必须回读确认仍然静止、卸力。
+            self.move(state.position, ready)
+            actual = self.read()
+            unchanged = replace(
+                state,
+                goal=state.position,
+                voltage=actual.voltage,
+                temperature=actual.temperature,
+            )
+            if (
+                actual != unchanged
+                or not 11.7 <= actual.voltage <= 13
+                or not 15 <= actual.temperature <= 41
+                or abs(actual.voltage - state.voltage) > 0.11
+                or abs(actual.temperature - state.temperature) > 1
+            ):
+                raise RuntimeError("左夹爪原位目标未确认或状态已变化")
+
+        def before_enable():
+            ready()
+            # 即使使能应答丢失，关闭链路时也需核对卸力。
+            self._must_release = True
+
+        self._request(3, bytes((40, 1)), 0, before_enable)
 
     def move(self, position: int, ready: Callable[[], None]):
         # RAM 41..47 为加速度、目标位置、时间和速度。没有通用写寄存器接口。

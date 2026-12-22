@@ -32,7 +32,11 @@ def create_gripper_pair(
         return None
     master = right_arm.create_master_gripper(check)
     follower = ST3215Gripper(
-        config.port, config.servo_id, master.check, follow=config.mode == "follow"
+        config.port,
+        config.servo_id,
+        master.check,
+        follow=config.mode == "follow",
+        managed=config.manage_follower,
     )
     return GripperPair(master, follower, config)
 
@@ -49,6 +53,14 @@ class GripperPair:
         self._started = None
         self._last = 0.0
         self._goal = self._aligned_target = None
+        self._engaged = False
+        self._anchor: int | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self._devices is not None and (
+            not self._config.manage_follower or self._engaged
+        )
 
     def open(self) -> None:
         if self._devices is not None:
@@ -73,6 +85,8 @@ class GripperPair:
         devices, self._devices = self._devices, None
         self._snapshot = {}
         self._started = self._goal = self._aligned_target = None
+        self._engaged = False
+        self._anchor = None
         if devices is not None:
             devices.close()
 
@@ -107,22 +121,70 @@ class GripperPair:
         cal = self._config.calibration
         command = None
         if self._config.mode == "follow":
-            if status != 0xC0 or abs(force) > 1:
-                raise RuntimeError("主夹爪未使能、未归零或受力异常")
+            expected_status = 0xC0 if cal.master_homed else 0x40
+            if status != expected_status or abs(force) > 1:
+                raise RuntimeError("右夹爪未使能、归零状态与标定不符或受力异常")
             if self._snapshot and (
                 (not aligned and stamp <= self._snapshot["master_timestamp"])
                 or abs(angle - self._snapshot["master_deg"]) > 10
             ):
                 raise RuntimeError("主夹爪反馈停滞或跳变")
-            command = self._follow(cal, angle, state, aligned, start, stamp)
+
+            def ready():
+                if (
+                    not 0 <= time.monotonic() - start < _PERIOD
+                    or not 0 <= time.time() - stamp <= _STALE
+                ):
+                    raise RuntimeError("夹爪读数过期")
+
+            target = cal.target(angle)
+            spring = self._config.master_spring
+            if (
+                spring
+                and (aligned or not self.ready)
+                and abs(spring.rest_deg - angle) > 1
+            ):
+                raise RuntimeError("请松开右夹爪，将开度恢复至示教休止位")
+            self._validate_follower(cal, state)
+            if self._config.manage_follower and not self._engaged:
+                self._check_unloaded(state, target)
+                if not aligned:
+                    self.follower.engage(state, ready)
+                    self._goal = state.position
+                    torque = state.torque
+                    state = self.follower.read()
+                    sampled_at = time.time()
+                    self._validate_follower(cal, state)
+                    ready()
+                    if (
+                        not state.enabled
+                        or state.torque != torque
+                        or state.moving
+                        or state.speed
+                        or state.load > 30
+                        or abs(state.current) > 30
+                        or abs(state.position - self._goal) > 1
+                        or abs(state.feedback_goal - self._goal) > 1
+                    ):
+                        raise RuntimeError("左夹爪使能后原位或负载异常")
+                    self._engaged = True
+            else:
+                if not state.enabled:
+                    raise RuntimeError("左夹爪未使能，已停止跟随")
+                command = self._follow(target, state, aligned, ready)
+            if spring and not aligned and self.ready:
+                # 只在左端已经确认接管后回弹，左端目标始终来自实测角度。
+                self.master.spring(spring.command_deg, spring.force_n, ready)
         self._last = start
         self._snapshot = {
             "mode": self._config.mode,
             "master_timestamp": stamp,
             "master_deg": angle,
             "master_force_n": force,
+            "master_status": status,
             "follower_timestamp": sampled_at,
             "follower_count": state.position,
+            "follower_goal": state.goal,
             "follower_offset_raw": state.offset,
             "follower_mm": (
                 cal.width(state.position)
@@ -138,19 +200,9 @@ class GripperPair:
             "command_count": command,
         }
 
-    def _follow(
-        self,
-        cal: Calibration,
-        angle: float,
-        state: ServoState,
-        aligned: bool,
-        start: float,
-        stamp: float,
-    ) -> int | None:
-        target = cal.target(angle)
+    def _validate_follower(self, cal: Calibration, state: ServoState) -> None:
         if (
-            not state.enabled
-            or not 0 < state.torque <= cal.max_torque_pct * 10
+            not 0 < state.torque <= cal.max_torque_pct * 10
             or not cal.min_voltage_v <= state.voltage <= cal.max_voltage_v
             or not 0 < state.temperature < 55
             or state.load >= state.torque
@@ -163,6 +215,38 @@ class GripperPair:
         if self._goal is not None and self._goal != state.goal:
             raise RuntimeError("从夹爪位置指令未生效或被其他程序改写")
         self._goal = state.goal
+
+    def _check_unloaded(self, state: ServoState, target: int) -> None:
+        if state.enabled:
+            raise RuntimeError("左夹爪已使能，无法确认控制归属")
+        if self._anchor is None:
+            self._anchor = state.position
+        if (
+            state.moving
+            or state.speed
+            or state.load
+            or abs(state.current) > 4
+            or not 11.7 <= state.voltage <= 13
+            or not 15 <= state.temperature <= 41
+            or abs(self._anchor - state.position) > 1
+            or state.feedback_goal != state.position
+        ):
+            raise RuntimeError("左夹爪接管失败，请检查空载、静止、供电和原位目标")
+        if abs(state.position - target) > 10:
+            cal = self._config.calibration
+            raise RuntimeError(
+                f"夹爪开度未对齐，左爪 {cal.width(state.position):.1f} mm，"
+                f"右爪对应 {cal.width(target):.1f} mm"
+            )
+        self._aligned_target = target
+
+    def _follow(
+        self,
+        target: int,
+        state: ServoState,
+        aligned: bool,
+        ready: Callable[[], None],
+    ) -> int | None:
         if aligned:
             if (
                 state.moving
@@ -185,13 +269,6 @@ class GripperPair:
         goal = state.goal + max(-_DELTA, min(change, _DELTA))
         if abs(goal - state.position) > 2 * _DELTA:
             raise RuntimeError("从夹爪运动受阻")
-
-        def ready():
-            if (
-                not 0 <= time.monotonic() - start < _PERIOD
-                or not 0 <= time.time() - stamp <= _STALE
-            ):
-                raise RuntimeError("夹爪读数过期")
 
         self.follower.move(goal, ready)
         self._aligned_target = None
