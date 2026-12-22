@@ -384,9 +384,61 @@ def test_slave_not_tracking_stops_further_goals(rig):
     for _ in range(2):
         grip.step()
         rig.clock.sleep(0.04)
-    with pytest.raises(RuntimeError, match="运动受阻"):
+    # 电机滞后时不能继续加目标。即使主端回到死区也不能重置超时。
+    for value in (55, 50.6, 55):
+        rig.robot.msg.value = value
+        assert grip.step()["command_count"] is None
+        rig.clock.sleep(0.04)
+    with pytest.raises(RuntimeError, match="未跟上.*实测 2200，目标 2206"):
         grip.step()
     assert rig.link.commands == [2203, 2206]
+    assert rig.link.closed
+
+
+@pytest.mark.parametrize("lag", [4, 5, 6])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_wait_for_feedback_then_resume_both_directions(rig, lag, direction):
+    grip = rig.settled()
+    rig.robot.msg.value = 50 + 5 * direction
+    for _ in range(2):
+        grip.step()
+        rig.clock.sleep(0.04)
+    goal = 2200 + 6 * direction
+    rig.link.set_word(56, goal - lag * direction)
+    for _ in range(3):
+        assert grip.step()["command_count"] is None
+        rig.clock.sleep(0.04)
+    assert rig.link.commands == [2200 + 3 * direction, goal]
+    # 计时到期时先检查最新实测，已经追上则恢复。
+    rig.link.set_word(56, goal - 3 * direction)
+    assert grip.step()["command_count"] == goal + 3 * direction
+    rig.clock.sleep(0.04)
+    assert grip.step()["command_count"] is None
+    grip.close()
+
+
+def test_large_lag_stops_without_waiting(rig):
+    grip = rig.settled()
+    rig.robot.msg.value = 55
+    grip.step()
+    rig.clock.sleep(0.04)
+    rig.link.set_word(56, 2196)
+    with pytest.raises(RuntimeError, match="跟踪偏差过大.*偏差 7"):
+        grip.step()
+    assert rig.link.closed and rig.link.commands == [2203]
+
+
+def test_reversal_during_catch_up_uses_latest_input(rig):
+    grip = rig.settled()
+    rig.robot.msg.value = 55
+    for _ in range(2):
+        grip.step()
+        rig.clock.sleep(0.04)
+    assert grip.step()["command_count"] is None
+    rig.clock.sleep(0.04)
+    rig.robot.msg.value = 48
+    assert grip.step()["command_count"] == 2203
+    assert rig.link.commands == [2203, 2206, 2203]
 
 
 def test_file_permissions_and_port(rig):

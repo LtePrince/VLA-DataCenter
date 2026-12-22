@@ -22,6 +22,8 @@ _PERIOD = 0.035  # 在 50 Hz 运动线程中每两轮采样一次
 _STALE = 0.1
 _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 每个目标最多移动三个编码器计数
+_MAX_LAG = 2 * _DELTA
+_CATCH_UP_S = 0.1  # 暂停推进左爪目标，等待下一轮实测。不能阻塞双臂线程。
 
 
 def create_gripper_pair(
@@ -55,6 +57,7 @@ class GripperPair:
         self._goal = self._aligned_target = None
         self._engaged = False
         self._anchor: int | None = None
+        self._lag_since: float | None = None
 
     @property
     def ready(self) -> bool:
@@ -87,6 +90,7 @@ class GripperPair:
         self._started = self._goal = self._aligned_target = None
         self._engaged = False
         self._anchor = None
+        self._lag_since = None
         if devices is not None:
             devices.close()
 
@@ -266,21 +270,43 @@ class GripperPair:
                 raise RuntimeError("主从夹爪未静止对位")
             self._aligned_target = target
             return None
-        if abs(state.position - state.goal) > 2 * _DELTA:
-            raise RuntimeError("从夹爪跟踪偏差过大")
+        lag = abs(state.position - state.goal)
+        if lag > _MAX_LAG:
+            raise self._tracking_error("左夹爪跟踪偏差过大", state)
+        change = target - state.goal
+        # 旧目标尚未到达。继续同向走一步会超出 6 个计数，暂停写入。
+        # 反向操作可以缩小偏差。主端回到死区不代表舵机已经追上。
+        reducing_error = (
+            abs(change) >= _DELTA and change * (state.position - state.goal) > 0
+        )
+        if lag > _DELTA and not reducing_error:
+            now = time.monotonic()
+            if self._lag_since is None:
+                self._lag_since = now
+            elif now - self._lag_since >= _CATCH_UP_S:
+                raise self._tracking_error("左夹爪未跟上，请检查是否受阻", state)
+            return None
+        self._lag_since = None
         if self._aligned_target is not None:
             # 不把初始对位的容差转换成运动，需主端主动越过初始误差区。
             lo, hi = sorted((state.goal, self._aligned_target))
             if lo - _DELTA < target < hi + _DELTA:
                 return None
-        change = target - state.goal
         if abs(change) < _DELTA:
             return None
         goal = state.goal + max(-_DELTA, min(change, _DELTA))
-        if abs(goal - state.position) > 2 * _DELTA:
-            raise RuntimeError("从夹爪运动受阻")
+        if abs(goal - state.position) > _MAX_LAG:
+            raise self._tracking_error("左夹爪目标超出跟踪范围", state)
 
         self.follower.move(goal, ready)
         self._aligned_target = None
         self._goal = goal
         return goal
+
+    @staticmethod
+    def _tracking_error(reason: str, state: ServoState) -> RuntimeError:
+        return RuntimeError(
+            f"{reason}（实测 {state.position}，目标 {state.goal}，"
+            f"偏差 {abs(state.position - state.goal)} 个计数，"
+            f"速度原值 {state.speed}，负载原值 {state.load}）"
+        )

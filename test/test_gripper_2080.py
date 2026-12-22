@@ -274,6 +274,39 @@ def test_unaligned_opening_reports_width_without_chasing(station, position, widt
     station.robot.move_gripper_deg.assert_not_called()
 
 
+@pytest.mark.parametrize("fault", ["lock", "load", "stall", "recovered"])
+def test_managed_wait_keeps_monitoring_and_releases_on_fault(station, fault):
+    pair = _settle(station)
+    pair.step()
+    station.robot.msg.value = 52
+    for _ in range(2):
+        station.clock.sleep(0.04)
+        pair.step()
+    assert station.link.commands[-1] == 2272
+    station.clock.sleep(0.04)
+    assert pair.step()["command_count"] is None
+    assert station.robot.move_gripper_deg.call_count == 4
+    if fault == "recovered":
+        station.link.set_word(56, 2271)
+        station.clock.sleep(0.04)
+        assert pair.step()["command_count"] == 2269
+        pair.close()
+    else:
+        if fault == "lock":
+            station.robot.locked = False
+        elif fault == "load":
+            station.link.set_word(60, 200)
+        else:
+            for _ in range(2):
+                station.clock.sleep(0.04)
+                assert pair.step()["command_count"] is None
+        station.clock.sleep(0.04)
+        with pytest.raises(RuntimeError, match="失锁|反馈异常|未跟上"):
+            pair.step()
+        assert station.link.commands[-1] == 2272
+    _check_release(station.link)
+
+
 def test_reopen_after_offline_realignment(station):
     pair = _settle(station)
     pair.step()
