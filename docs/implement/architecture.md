@@ -141,6 +141,12 @@ def read_once(kind, builders):
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
 
+### 左臂显式 MIT 请求诊断
+
+[独立入口](../../test/probe_left_mit.py) 调用 `runtime.arm.probe_left_mit()`。仅为左臂创建 [NeroMITProbe](../../src/vla_datacenter/drivers/arm/mit_probe.py)，持锁连接后只允许一次 `0x4AF` 固件查询与一次 `0x151` 模式请求。每次发送前复核旧控制进程与锁。实测固件必须和配置一致，七轴已使能且静止，起始模式须为 `MOVE_J`。脚本对当前实例关闭并回读 SDK 自动模式开关，再调用一次 `set_motion_mode("mit")`。退出时断开并释放锁，不切回、不重试。
+
+TX 内容来自 SDK 编码后提交给本机总线的帧。RX 来自同一连接的 SDK 回调，仅统计发送完成后 150 ms 内时间戳有效的标准 `0x2A1` 数据帧。模式字节为 `0x06` 表示控制器上报 MIT，不能证明特定电机已接收透传目标。
+
 CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙返回 3，键盘中断返回 130。锁只协调使用同一锁文件的程序，不能替代控制器的状态反馈或阻止独立的 CAN 写入。
 
 ## HTTP 与验证

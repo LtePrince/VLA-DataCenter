@@ -147,3 +147,48 @@ def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
         assert ref == pytest.approx(expected[cid - 0x15A], abs=25 / 65535)
         # Four 12-bit fields for v_des=0, kp=10, kd=0.8 and t_ff=0.
         assert payload[2:] == bytes.fromhex("7f f0 51 94 77 ff")
+
+
+@pytest.mark.parametrize("accept_mit", [False, True])
+def test_explicit_left_mit_only_sends_one_mode_request(
+    virtual_sdk, monkeypatch, tmp_path, capsys, accept_mit
+):
+    import probe_left_mit
+
+    from vla_datacenter.configs import ArmConfig
+    from vla_datacenter.drivers.arm import control
+    from vla_datacenter.runtime import arm
+
+    sdk, can, virtual_bus = virtual_sdk
+    cfg = ArmConfig(_CHANNEL, "1.23")
+    monkeypatch.setattr(arm, "get_arms", lambda: {"left": cfg})
+    monkeypatch.setattr(probe_left_mit, "get_arms", arm.get_arms)
+    monkeypatch.setattr(control, "_PROC", tmp_path)
+    driver = sdk.AgxArmFactory.load_class(
+        sdk.create_agx_arm_config(robot="nero", firmeware_version="v121")
+    )
+    original = driver.set_motion_mode
+    calls = []
+
+    def explicit(robot, mode):
+        calls.append((mode, robot.get_auto_set_motion_mode_enabled()))
+        original(robot, mode)
+
+    monkeypatch.setattr(driver, "set_motion_mode", explicit)
+    stop = Event()
+    with virtual_bus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
+        controller = pool.submit(_controller, can, peer, stop, 23, accept_mit)
+        try:
+            code = probe_left_mit.main(["--execute"])
+        finally:
+            stop.set()
+        assert controller.result() == [
+            (0x4AF, b"\x01"),
+            (0x151, bytes.fromhex("01 06 32 ad 00 00 00 00")),
+        ]
+    output = capsys.readouterr().out
+    assert calls == [("mit", False)]
+    assert "RX 0x2A1" in output
+    assert ("收到 MOVE_MIT" if accept_mit else "持续反馈 MOVE_J") in output
+    assert code == (0 if accept_mit else 1)
+    assert control.observe_control_lock(_CHANNEL) == (False, None)

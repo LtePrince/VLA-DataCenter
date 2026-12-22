@@ -50,6 +50,23 @@ uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
 
 成功时输出 `control_checked` 和 `angles_rad`。程序退出时锁已经释放。失败时先检查占用和设备状态，不删除锁文件或绕过故障。
 
+## 左臂显式请求 MIT
+
+直接运行只显示目标配置。测试用内存总线验证 `MOVE_J` 保持不变和切换至 `MOVE_MIT` 两种情况。
+
+```sh
+.venv/bin/python test/probe_left_mit.py
+.venv/bin/python -m pytest -q test/test_mit_probe.py test/test_nero_virtual.py
+```
+
+**以下命令会改变左臂控制模式，可能导致下坠。** 事先可靠支撑左臂，清空运动范围，确认急停可用，退出其他运动控制程序。仅在起始状态为 `MOVE_J` 时单次请求，不发送关节目标，不自动恢复模式。操作结束后继续支撑并核对实际状态。
+
+```sh
+.venv/bin/python test/probe_left_mit.py --execute
+```
+
+脚本显示 `0x151` 请求内容及随后 150 ms 内的 `0x2A1` 原始反馈和时间差。执行模式下收到 MIT 且未再退出时返回 0。未确认或异常返回非零。
+
 ## 现场保持
 
 **下一条命令会给真机发送运动控制报文。** MIT 为低层控制模式，参数与负载会影响实际位置，可能出现下沉或振荡。执行前应确认设备有适当支撑、人员远离机械臂运动范围且现场急停可用。将 `SIDE` 设为已经核对过的 `left` 或 `right`。参见 [AgileX NERO 的 MIT 说明](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
