@@ -145,8 +145,9 @@ class GripperPair:
                 and abs(spring.rest_deg - angle) > 1
             ):
                 raise RuntimeError("请松开右夹爪，将开度恢复至示教休止位")
-            self._validate_follower(cal, state)
-            if self._config.manage_follower and not self._engaged:
+            takeover = self._config.manage_follower and not self._engaged
+            self._validate_follower(cal, state, target if takeover else None)
+            if takeover:
                 self._check_unloaded(state, target)
                 if not aligned:
                     self.follower.engage(state, ready)
@@ -200,7 +201,9 @@ class GripperPair:
             "command_count": command,
         }
 
-    def _validate_follower(self, cal: Calibration, state: ServoState) -> None:
+    def _validate_follower(
+        self, cal: Calibration, state: ServoState, initial_target: int | None = None
+    ) -> None:
         if (
             not 0 < state.torque <= cal.max_torque_pct * 10
             or not cal.min_voltage_v <= state.voltage <= cal.max_voltage_v
@@ -208,12 +211,25 @@ class GripperPair:
             or state.load >= state.torque
             or state.offset != cal.offset_raw
             or not state.low <= cal.closed_count < cal.open_count <= state.high
-            or not 5 <= cal.width(state.position) <= cal.open_mm - 5
-            or not 5 <= cal.width(state.goal) <= cal.open_mm - 5
+            or not cal.closed_count <= state.position <= cal.open_count
         ):
             raise RuntimeError("从夹爪标定、力矩、供电或反馈异常")
         if self._goal is not None and self._goal != state.goal:
             raise RuntimeError("从夹爪位置指令未生效或被其他程序改写")
+        width = cal.width(state.position)
+        outside = not 5 <= width <= cal.open_mm - 5
+        if (
+            initial_target is not None
+            and not state.enabled
+            and (outside or abs(state.position - initial_target) > 10)
+        ):
+            raise RuntimeError(
+                f"左爪当前开度 {width:.1f} mm，"
+                f"目标约 {cal.width(initial_target):.1f} mm。"
+                "请确认夹爪卸力、空载，对齐开度后重试"
+            )
+        if outside or not 5 <= cal.width(state.goal) <= cal.open_mm - 5:
+            raise RuntimeError("左夹爪位置或目标超出跟随范围")
         self._goal = state.goal
 
     def _check_unloaded(self, state: ServoState, target: int) -> None:
@@ -232,12 +248,6 @@ class GripperPair:
             or state.feedback_goal != state.position
         ):
             raise RuntimeError("左夹爪接管失败，请检查空载、静止、供电和原位目标")
-        if abs(state.position - target) > 10:
-            cal = self._config.calibration
-            raise RuntimeError(
-                f"夹爪开度未对齐，左爪 {cal.width(state.position):.1f} mm，"
-                f"右爪对应 {cal.width(target):.1f} mm"
-            )
         self._aligned_target = target
 
     def _follow(

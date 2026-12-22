@@ -263,6 +263,17 @@ def test_cannot_enable_if_goal_or_position_changed_during_takeover(station):
     assert not station.link.writes
 
 
+@pytest.mark.parametrize(("position", "width"), [(1938, "3.8"), (2200, "62.3")])
+def test_unaligned_opening_reports_width_without_chasing(station, position, width):
+    station.link.set_word(56, position)
+    station.link.set_word(67, position)
+    with pytest.raises(RuntimeError) as error:
+        station.make().open()
+    assert f"左爪当前开度 {width} mm，目标约 78.9 mm" in str(error.value)
+    assert not station.link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+
+
 def test_reopen_after_offline_realignment(station):
     pair = _settle(station)
     pair.step()
