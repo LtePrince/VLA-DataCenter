@@ -2,12 +2,24 @@
 
 import math
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 
-from .control import control_lock
+from .control import ControlLease, control_lock
 
 FIRMWARE = {"v111": "1.11", "v112": "1.12"}
+# UMI pyAgxArm 的 NERO 角度限位。J6 正向上限采用现场 follower_mit 的 50°。
+LIMITS_DEG = (
+    (-155, 155),
+    (-100, 100),
+    (-158, 158),
+    (-58, 123),
+    (-158, 158),
+    (-42, 50),
+    (-90, 90),
+)
+MARGIN_DEG = 2
 _PERIOD = 1 / 50
 _MAX_AGE = 0.15
 _GROUPS = ("joint_12", "joint_34", "joint_56", "joint_7")
@@ -22,6 +34,7 @@ class _Sample:
     angles: tuple[float, ...]
     status_time: float
     angle_times: tuple[float, ...]
+    oldest_time: float
     mit: bool
 
 
@@ -55,11 +68,16 @@ class NeroArm:
         self._robot = None
         self._resources = ExitStack()
 
-    def open(self) -> None:
+    def open(self, *, lease: ControlLease | None = None) -> None:
         if self._robot is not None:
             raise RuntimeError("机械臂已连接")
         with ExitStack() as stack:
-            stack.enter_context(control_lock(self.channel))
+            if lease is None:
+                stack.enter_context(control_lock(self.channel))
+            else:
+                if lease.channel != self.channel:
+                    raise ArmNotReady("控制权与当前机械臂通道不符")
+                lease.verify()
             robot = _create_robot(self.channel, self.firmware)
             stack.callback(robot.disconnect)
             robot.connect()
@@ -82,7 +100,7 @@ class NeroArm:
             raise ArmNotReady("检测到 CAN 发送丢帧")
         return robot
 
-    def _sample(self) -> _Sample | None:
+    def poll(self) -> _Sample | None:
         robot = self._connected()
         status = robot.get_arm_status()
         # 此 SDK 的聚合读数会用 0 填充还未收到的组，时间戳也只取最后一组。
@@ -97,7 +115,8 @@ class NeroArm:
             return None
         q = tuple(feedback.msg)  # SDK 缓存会在下一次读取时原地更新
         now = time.time()
-        for stamp in (ts, *angle_times, *(s.timestamp for s in states)):
+        timestamps = (ts, *angle_times, *(s.timestamp for s in states))
+        for stamp in timestamps:
             if not 0 <= now - stamp <= _MAX_AGE:
                 raise ArmNotReady("CAN 反馈时间戳异常或已过期")
         msg = status.msg
@@ -123,19 +142,23 @@ class NeroArm:
             if state.msg.foc_status_code != 0x40:
                 raise ArmNotReady(f"关节 {j} 未使能或驱动器报告故障")
             lo, hi = limits[f"joint{j}"]
-            if j == 6:
-                hi = min(hi, math.radians(50))  # 与现场 follower_mit 一致
+            lo = max(lo, math.radians(LIMITS_DEG[j - 1][0]))
+            hi = min(hi, math.radians(LIMITS_DEG[j - 1][1]))
             if not math.isfinite(angle) or not lo <= angle <= hi:
                 raise ArmNotReady(f"关节 {j} 角度无效或越界")
         return _Sample(
-            q, ts, angle_times, msg.mode_feedback == enums.ModeFeedback.MOVE_MIT
+            q,
+            ts,
+            angle_times,
+            min(timestamps),
+            msg.mode_feedback == enums.ModeFeedback.MOVE_MIT,
         )
 
     def _stationary_sample(self) -> _Sample:
         deadline = time.monotonic() + 2.0
         first = None
         while time.monotonic() < deadline:
-            current = self._sample()
+            current = self.poll()
             if current is None:
                 if first is not None:
                     raise ArmNotReady("关节反馈中断")
@@ -150,6 +173,61 @@ class NeroArm:
                 return current
             time.sleep(_PERIOD)
         raise ArmNotReady("等待完整、持续的七轴反馈超时")
+
+    def firmware_version(self) -> str:
+        info = self._connected().get_firmware(timeout=1.0, min_interval=0.0)
+        for key, version in FIRMWARE.items():
+            if info and info.get("software_version") == version:
+                return key
+        raise ArmNotReady(f"{self.channel} 固件版本未知或不支持")
+
+    def create_gripper(self, check: Callable[[], None]):
+        """复用当前 SDK 连接，末端执行器的生命周期由双臂控制线程管理。"""
+        from vla_datacenter.drivers.gripper import create_gripper
+
+        check()
+        return create_gripper(self._connected(), check)
+
+    def sample(self) -> _Sample:
+        sample = self.poll()
+        if sample is None:
+            raise ArmNotReady(f"{self.channel} 七轴反馈中断")
+        return sample
+
+    def validate_target(self, target: tuple[float, ...], margin: float = 0.0) -> None:
+        limits = self._connected().get_config()["joint_limits"]
+        if len(target) != 7:
+            raise ArmNotReady("需要七个关节目标")
+        for j, angle in enumerate(target, 1):
+            lo, hi = limits[f"joint{j}"]
+            lo = max(lo, math.radians(LIMITS_DEG[j - 1][0]))
+            hi = min(hi, math.radians(LIMITS_DEG[j - 1][1]))
+            if (
+                not math.isfinite(angle)
+                or not lo + margin - 1e-12 <= angle <= hi - margin + 1e-12
+            ):
+                raise ArmNotReady(f"{self.channel} 关节 {j} 目标超出工作限位")
+
+    def command(
+        self,
+        target: tuple[float, ...],
+        *,
+        check: Callable[[], None],
+        kp: float = 10.0,
+        kd: float = 0.8,
+        torque: tuple[float, ...] = (0.0,) * 7,
+    ) -> None:
+        self.validate_target(target)
+        if not 0 < kp <= 10 or not 0 < kd <= 0.8:
+            raise ArmNotReady("MIT 刚度或阻尼异常")
+        if len(torque) != 7 or any(not -16 <= t <= 16 for t in torque):
+            raise ArmNotReady("重力补偿力矩无效")
+        for j, (angle, effort) in enumerate(zip(target, torque, strict=True), 1):
+            check()
+            self._connected().move_mit(
+                joint_index=j, p_des=angle, v_des=0.0, kp=kp, kd=kd, t_ff=effort
+            )
+        self._connected()
 
     def check_control(self) -> tuple[float, ...]:
         """已持锁时仅检查已有的 CAN 控制状态与反馈，不发运动指令。"""
@@ -169,7 +247,7 @@ class NeroArm:
         confirmed = False
         first_cycle_sent = None
         while True:
-            sample = self._sample()
+            sample = self.poll()
             if sample is None or _drift(sample, target) > math.radians(5):
                 raise ArmNotReady("关节反馈中断或偏离初始姿态超过 5 度")
             now = time.monotonic()

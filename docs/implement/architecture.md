@@ -13,15 +13,20 @@ src/vla_datacenter/
 ├── api/
 │   ├── app.py               create_app() 创建 FastAPI 实例
 │   ├── joints.py            七轴反馈和手动参数查询，校验左右臂
+│   ├── collection.py、home.py  采集命令、流和配置
 │   └── health.py            进程健康检查
 ├── runtime/
 │   ├── devices.py           显式连接与逆序释放
 │   ├── joints.py            通道映射与关节状态快照
 │   ├── parameters.py        按臂限制手动查询频率
+│   ├── collection.py        采集台状态与命令串行化
+│   ├── home.py、motion.py   配置与双臂运动
+│   ├── cameras.py、recording.py  预览和采集归档
 │   └── arm.py               机械臂检查与保持流程
 ├── types/frames.py          单路数据与帧组
 ├── inputs/cameras/
 │   ├── base.py              Camera 协议
+│   ├── x3.py、gemini.py     两个相机驱动
 │   └── factory.py           CameraFactory
 └── drivers/
     ├── base.py              DeviceDriver 协议
@@ -29,7 +34,7 @@ src/vla_datacenter/
     ├── arm/feedback.py      被动接收 SocketCAN 并用 NERO 协议解析
     ├── arm/parameters.py    固定的 NERO 参数查询和应答解析
     ├── arm/nero.py          pyAgxArm 接入、反馈检查与 MIT 保持
-    └── gripper/             预留独立串口夹爪驱动
+    └── gripper/             主端夹爪读数与独立 ST3215 驱动
 ```
 
 [pyproject.toml](../../pyproject.toml) 将 `vla-datacenter` 注册到 [cli.main:main](../../src/vla_datacenter/cli/main.py)。`python -m vla_datacenter` 调用相同入口。`serve` 才加载 Uvicorn 并调用 [create_app](../../src/vla_datacenter/api/app.py)。[src/main.py](../../src/main.py) 保留旧启动命令 `uv run uvicorn src.main:app`。CLI 的机械臂命令在独立进程内运行，不经 HTTP。
@@ -123,4 +128,26 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | `GET /docs`         | Swagger UI 交互文档                 |
 | `GET /openapi.json` | FastAPI 生成的 OpenAPI 描述         |
 
-前端采集和管理路由仍指向旧系统。当前没有暴露机械臂控制 HTTP 路由。测试入口统一在 [test/](../../test/)，包括[控制权](../../test/test_arm_control.py)、[保持指令](../../test/test_arm_hold.py)和[虚拟 CAN 报文](../../test/test_nero_virtual.py)。
+测试入口统一在 [test/](../../test/)，包括[控制权](../../test/test_arm_control.py)、[保持指令](../../test/test_arm_hold.py)和[虚拟 CAN 报文](../../test/test_nero_virtual.py)。
+
+## 数据采集 API
+
+[采集路由](../../src/vla_datacenter/api/collection.py) 和 [HOME 路由](../../src/vla_datacenter/api/home.py) 的前缀均为 `/api/collection`。一个 FastAPI 实例持有一个 [CollectionRuntime](../../src/vla_datacenter/runtime/collection.py)。部署单进程，启动不连接硬件。关闭时通知工作线程退出并等待归档，释放相机。
+
+| 方法 | 路径 | 行为 |
+| --- | --- | --- |
+| GET | `/state` | 读取 session、state、错误、shadow、preview、control。ep 为当前已写样本数，ep_saved 为本进程上次保存数，ep_time 为秒 |
+| GET | `/home` | 读取 current、内置 versions 和 revision |
+| POST | `/home` | 校验 home_deg、via_deg、revision、confirmed，原子替换独立文件并备份旧版 |
+| POST | `/actions/{action}` | 只接受 preview_on、preview_off、return_home、shadow_on、shadow_off、start、stop |
+| GET | `/cameras/{camera}` | 只读已就绪的 wrist、gemini、depth。返回 multipart/x-mixed-replace，分隔符为 frame |
+
+动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
+
+[MotionPair](../../src/vla_datacenter/runtime/motion.py) 在连接前按通道名顺序取得两把非阻塞锁。检查路径与描述符指向同一文件，并读取内核 fdinfo 确认 PID 和写锁。任一失败都释放已取得的资源。连接前后及运行期间每 0.5 秒额外检查已知旧控制程序。锁外的任意 CAN 写入无法用此机制排除。核对固件、反馈、驱动状态与静止条件后才能接管，运动下发逐轴复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。
+
+回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。夹爪见[独立驱动](gripper.md)。没有碰撞检测或工作区地图。
+
+[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备，预检占用并用独占锁防止重复打开。X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
+
+[Recording](../../src/vla_datacenter/runtime/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。

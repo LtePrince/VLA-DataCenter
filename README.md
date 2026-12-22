@@ -1,6 +1,6 @@
 # VLA-DataCenter
 
-机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。HTTP 服务提供七轴反馈、电机参数查询、健康检查和文档。机械臂控制由本地 CLI 显式发起。
+机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。通过 FastAPI 提供七轴反馈、电机参数查询、双臂 HOME、影子跟随、三路预览和采集。保留单臂检查和保持 CLI。
 
 ## 启动
 
@@ -22,6 +22,28 @@ uv run vla-datacenter serve --reload
 ```sh
 uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/pyAgxArm 'python-can>=4.3,<5'
 ```
+
+## 独立采集服务
+
+现场使用一个服务进程，绑定回环地址，禁用热重载。VLA-DataPanel 通过同源路由连接此服务。没有登录鉴权，只在可信主机和 SSH 隧道内使用。设备动作必须由操作员显式发起。所有工作线程均在服务端运行，关闭浏览器或断开隧道不会停止运动和录制。
+
+2080 使用 Python 3.12、厂商 CameraSDK 2.1.8 和 Orbbec SDK 2.1.3。以下命令在已安装 pyAgxArm 的环境中执行。`CAMERA_SDK` 指向厂商 SDK 根目录。只安装 Orbbec 原生绑定，避免其示例程序所需的另一套 OpenCV、PyAV 和桌面依赖覆盖本项目的版本。
+
+```sh
+uv sync --frozen --inexact --extra cameras --extra teleop
+uv pip install --no-deps pyorbbecsdk2==2.1.3
+g++ -O2 -std=c++17 -pthread src/vla_datacenter/inputs/cameras/x3_capture.cpp \
+  -I"$CAMERA_SDK/include" -L"$CAMERA_SDK/lib" -Wl,-rpath,"$CAMERA_SDK/lib" \
+  -lCameraSDK -o .venv/bin/vla-x3-capture
+.venv/bin/vla-datacenter serve
+```
+
+- `VLA_X3_BRIDGE` 可指定自编译的 X3 采集程序绝对路径。Gemini 同时提供彩色和深度。
+- `VLA_HOME_FILE` 默认指向 `~/.config/vla-datacenter/home.json`。首次读取使用内置的相机朝下版本，保存时才写文件。
+- `VLA_DATA_DIR` 默认为 `~/.local/share/vla-datacenter/recordings`。每次采集生成一个独立目录。
+- `VLA_GRIPPER_CONFIG` 未配置时仅控制双臂，夹爪数据为空。启用方法见[夹爪配置](docs/implement/gripper.md)。
+
+上线验证限于只读查询、模拟硬件及虚拟 CAN。启动运动前需在现场核对安装方式、载荷、路径、夹爪状态和硬件急停，退出其他控制和相机程序。服务没有环境避障功能，也不会自动使能或清错。控制锁不能阻止绕过锁的外部程序写 CAN。
 
 ## 只读关节与末端位姿 API
 

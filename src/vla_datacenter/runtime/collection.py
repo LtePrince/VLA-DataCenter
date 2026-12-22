@@ -1,0 +1,258 @@
+"""单进程采集台。请求只提交动作，唯一的运动线程拥有双臂及其控制锁。"""
+
+import logging
+import os
+import time
+from threading import Event, RLock, Thread
+
+from vla_datacenter.drivers.arm.control import (
+    check_old_controllers,
+    observe_control_lock,
+)
+from vla_datacenter.drivers.arm.home import HomeConflict, HomeSnapshot
+from vla_datacenter.runtime.cameras import CameraHub
+from vla_datacenter.runtime.home import apply_home, get_home
+from vla_datacenter.runtime.joints import CHANNELS
+from vla_datacenter.runtime.motion import MotionPair
+from vla_datacenter.runtime.recording import Recording, validate_frames
+
+_log = logging.getLogger(__name__)
+_SHADOW = {
+    "off": "已关闭",
+    "starting": "正在接管双臂，请保持静止",
+    "on": "跟随中",
+    "stopping": "正在恢复持位",
+}
+_CONFIRM = {"return_home", "shadow_on", "shadow_off", "stop"}
+
+
+class Conflict(RuntimeError):
+    """动作与采集台当前状态冲突。"""
+
+
+class CollectionRuntime:
+    def __init__(self, cameras=None, pair_factory=MotionPair):
+        self.cameras = cameras or CameraHub()
+        self._pair_factory = pair_factory
+        self._commands = RLock()
+        self._lock = RLock()
+        self._closed = False
+        self._motion: Thread | None = None
+        self._connected = False
+        self._halt = Event()
+        self._home: HomeSnapshot | None = None
+        self._shadow = "off"
+        self._error = None
+        self._record: Recording | None = None
+        self._saved = 0
+
+    def _controls(self):
+        arms = {}
+        for side, channel in CHANNELS.items():
+            held, pid = observe_control_lock(channel)
+            arms[side] = {
+                "held": held,
+                "pid": pid,
+                "owned": (self._connected and held is True and pid == os.getpid()),
+            }
+        return arms
+
+    def state(self):
+        with self._lock:
+            rec = self._record
+            if rec:
+                state, text = (
+                    ("stopping", "正在保存") if rec.closing else ("recording", "采集中")
+                )
+            elif self._home:
+                state, text = "homing", "正在回 HOME"
+            elif self._error:
+                state, text = "error", "任务中断"
+            else:
+                state, text = "idle", "待采集"
+            return {
+                "state": state,
+                "text": text,
+                "error": self._error,
+                "session": rec.id if rec else None,
+                "ep": rec.count if rec else 0,
+                "ep_saved": self._saved,
+                "ep_time": round(time.monotonic() - rec.started, 2) if rec else None,
+                "shadow": {
+                    "state": self._shadow,
+                    "gripper_configured": bool(os.getenv("VLA_GRIPPER_CONFIG")),
+                    "msg": _SHADOW[self._shadow],
+                    "busy": self._shadow in ("starting", "stopping"),
+                },
+                "control": self._controls(),
+                "preview": self.cameras.status(),
+            }
+
+    def set_home(self, angles, revision):
+        with self._commands, self._lock:
+            if self._closed or self._motion or self._record:
+                raise HomeConflict("请先停止采集、回 HOME 和影子模式")
+            return apply_home(angles, revision)
+
+    def action(self, name, session, confirmed, revision=None):
+        with self._commands:
+            with self._lock:
+                if self._closed:
+                    raise Conflict("采集服务正在关闭")
+                if name in _CONFIRM and not confirmed:
+                    raise Conflict("需要现场明确确认")
+                if (name == "return_home") != (revision is not None):
+                    raise Conflict("HOME 版本参数不符合要求")
+                if session != (self._record.id if self._record else None):
+                    raise Conflict("采集会话已变化，请刷新后重试")
+                if name == "stop":
+                    if not self._record or self._record.closing:
+                        raise Conflict("没有可停止的采集")
+                    self._record.stop()
+                    return
+                if (
+                    self._record
+                    or self._home
+                    or self._shadow in ("starting", "stopping")
+                ):
+                    raise Conflict("采集台忙，请等待当前操作完成")
+                if name == "shadow_off":
+                    if self._shadow != "on":
+                        raise Conflict("影子模式未开启")
+                    self._shadow = "stopping"
+                    self._halt.set()
+                    return
+                if name in ("shadow_on", "return_home"):
+                    self._request_motion(name, revision)
+                    return
+                if name == "start":
+                    self._start_recording()
+                    return
+            # 不在状态锁内等待相机线程退出。
+            if name == "preview_on":
+                self.cameras.start()
+            elif name == "preview_off":
+                self.cameras.stop()
+            else:
+                raise Conflict("操作不受支持")
+
+    def _owned(self):
+        if not all(arm["owned"] for arm in self._controls().values()):
+            raise Conflict("无法确认本服务持有双臂控制锁")
+
+    def _start_recording(self):
+        if self._shadow != "on":
+            raise Conflict("请先开启影子模式")
+        self._owned()
+        validate_frames(self.cameras.frames(), time.time_ns())
+        record = Recording(get_home().model_dump(mode="json"), self._finished)
+        record.start()
+        self._error = None
+        self._record = record
+
+    def _finished(self, record: Recording):
+        with self._lock:
+            if record.error:
+                self._error = record.error
+            else:
+                self._saved = record.count
+            self._record = None
+
+    def _request_motion(self, name, revision):
+        if self._motion:
+            if name != "return_home" or self._shadow != "on":
+                raise Conflict("已经在执行运动任务")
+            self._owned()
+        elif any(arm["held"] is not False for arm in self._controls().values()):
+            raise Conflict("双臂控制锁被占用或无法核实")
+        check_old_controllers()
+        if name == "return_home":
+            snapshot = get_home()
+            if snapshot.revision != revision:
+                raise Conflict("HOME 已更改，请重新确认")
+            self._home = snapshot
+        else:
+            self._shadow = "starting"
+        self._error = None
+        if not self._motion:
+            self._halt.clear()
+            self._motion = Thread(target=self._run, name="vla-motion", daemon=True)
+            self._motion.start()
+
+    def _return_home(self, pair, home: HomeSnapshot):
+        # 连接和固件确认需要时间。发给驱动前再次核对操作员看到的版本。
+        if home.revision != get_home().revision:
+            raise Conflict("连接期间 HOME 已更改，本次操作已取消")
+        pair.home(home.current.home_deg, home.current.via_deg, self._halt)
+
+    def _run(self):
+        error = None
+        try:
+            pair = self._pair_factory()
+            try:
+                pair.open()
+                with self._lock:
+                    self._connected = True
+                    self._owned()
+                    home = self._home
+                if home:
+                    self._return_home(pair, home)
+                elif not self._halt.is_set():
+                    self._follow(pair)
+            finally:
+                pair.close()
+        except Exception as exc:
+            _log.exception("双臂任务中断")
+            error = (
+                str(exc) if isinstance(exc, RuntimeError) else "双臂初始化或通信失败"
+            )
+        finally:
+            with self._lock:
+                if self._record:
+                    self._record.stop(error or "影子模式已中断")
+                if error:
+                    self._error = error
+                self._connected = False
+                self._shadow = "off"
+                self._motion = self._home = None
+
+    def _follow(self, pair):
+        pair.prepare_shadow()
+        while not self._halt.is_set():
+            started = time.monotonic()
+            home = self._home
+            if home:
+                # 由当前持锁线程完成，禁止启动另一个控制进程。
+                self._owned()
+                self._return_home(pair, home)
+                with self._lock:
+                    self._home = None
+                    self._shadow = "starting"
+                if self._halt.is_set():
+                    break
+                pair.prepare_shadow()
+                continue
+            pair.step()
+            if pair.ready and self._shadow == "starting":
+                with self._lock:
+                    self._shadow = "on"
+            rec = self._record
+            if rec and not rec.closing:
+                rec.submit(
+                    pair.snapshot(), self.cameras.frames(), pair.gripper_snapshot
+                )
+            self._halt.wait(max(0, started + 0.02 - time.monotonic()))
+        pair.finish_shadow()
+
+    def close(self):
+        with self._commands, self._lock:
+            self._closed = True
+            rec, motion = self._record, self._motion
+            if rec:
+                rec.stop("服务退出，采集中断")
+            self._halt.set()
+        if motion:
+            motion.join()
+        if rec:
+            rec.join()
+        self.cameras.stop()

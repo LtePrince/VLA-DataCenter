@@ -1,0 +1,397 @@
+"""所有测试只使用内存串口与模拟 SDK，不访问现场。"""
+
+import json
+import struct
+from types import SimpleNamespace
+
+import pytest
+
+from vla_datacenter.drivers.gripper import create_gripper, shadow, st3215
+
+
+class Clock:
+    now = 1000.0
+
+    def time(self):
+        return self.now
+
+    monotonic = time
+
+    def sleep(self, dt):
+        self.now += dt
+
+
+class Robot:
+    def __init__(self, clock):
+        self.clock = clock
+        self.msg = SimpleNamespace(mode="angle", value=50, force=0.15, status_code=0xC0)
+        self.registrations = 0
+        self.delay = 0.001
+        self.locked = True
+
+    def check(self):
+        if not self.locked:
+            raise RuntimeError("失锁")
+
+    def is_connected(self):
+        return True
+
+    def has_comm_error(self):
+        return False
+
+    def init_effector(self, name):
+        assert name == "agx_gripper"
+        self.registrations += 1
+        return self
+
+    def get_gripper_status(self):
+        return SimpleNamespace(msg=self.msg, timestamp=self.clock.now - self.delay)
+
+
+class Link:
+    in_waiting = 0
+    closed = False
+    echo = False
+    error = False
+    bad_ack = False
+    truncate = False
+    on_read = None
+
+    def __init__(self):
+        self.requests = []
+        self.commands = []
+        self.reg = bytearray(71)
+        for index, value in [
+            (3, 2825),
+            (11, 4095),
+            (31, 21),
+            (42, 2200),
+            (48, 150),
+            (56, 2200),
+        ]:
+            self.set_word(index, value)
+        self.reg[5] = self.reg[40] = 1
+        self.reg[62] = 76
+        self.reg[63] = 30
+
+    def set_word(self, address, value):
+        struct.pack_into("<H", self.reg, address, value)
+
+    def write(self, request):
+        assert request[:3] == b"\xff\xff\x01"
+        assert sum(request[2:]) % 256 == 255 and len(request) == request[3] + 4
+        self.requests.append(request)
+        if request[4] == 2:
+            assert request[5:-1] == bytes((3, 68))
+            data = self.reg[3:]
+            if self.on_read:
+                self.on_read()
+        else:
+            assert request[4] == 3
+            address, acc, target, period, speed = struct.unpack("<BBHHH", request[5:-1])
+            assert (address, acc, period, speed) == (41, 5, 0, 100)
+            self.commands.append(target)
+            self.set_word(42, target)
+            data = b""
+        body = bytes((1, len(data) + 2, int(self.error))) + data
+        self.pending = (
+            (request if self.echo else b"")
+            + b"\xff\xff"
+            + body
+            + bytes((~sum(body) & 255,))
+        )
+        if self.truncate or (self.bad_ack and not data):
+            self.pending = self.pending[:-1]
+        return len(request)
+
+    def read(self, size):
+        part, self.pending = self.pending[:size], self.pending[size:]
+        return part
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def rig(monkeypatch, tmp_path):
+    path = tmp_path / "new.json"
+    clock = Clock()
+    robot = Robot(clock)
+    link = Link()
+    config = {
+        "mode": "follow",
+        "port": "/dev/serial/by-id/usb-fake-test",
+        "servo_id": 1,
+        "calibration": {
+            "master_closed_deg": 10,
+            "master_open_deg": 90,
+            "open_mm": 160,
+            "closed_count": 1800,
+            "open_count": 2600,
+            "max_torque_pct": 15,
+            "min_voltage_v": 7,
+            "max_voltage_v": 8,
+            "offset_raw": 21,
+        },
+    }
+    monkeypatch.setenv("VLA_GRIPPER_CONFIG", str(path))
+    monkeypatch.setattr(shadow, "time", clock)
+    monkeypatch.setattr(st3215, "_serial", lambda name: link)
+
+    def make():
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+        return create_gripper(robot, robot.check)
+
+    def settled():
+        grip = make()
+        grip.open()
+        for _ in range(127):
+            grip.step()
+            clock.sleep(0.04)
+        assert not link.commands
+        return grip
+
+    return SimpleNamespace(
+        clock=clock,
+        robot=robot,
+        link=link,
+        config=config,
+        make=make,
+        settled=settled,
+        path=path,
+    )
+
+
+def test_no_config_or_invalid_config_cannot_touch_hardware(monkeypatch, rig):
+    monkeypatch.delenv("VLA_GRIPPER_CONFIG")
+    assert create_gripper(None, None) is None
+    monkeypatch.setenv("VLA_GRIPPER_CONFIG", str(rig.path))
+    for key, value in [
+        ("master_open_deg", 11),
+        ("open_count", 4222),
+        ("max_torque_pct", 21),
+        ("open_mm", float("nan")),
+    ]:
+        cal = rig.config["calibration"]
+        original, cal[key] = cal[key], value
+        with pytest.raises(ValueError):
+            rig.make()
+        cal[key] = original
+    rig.config.pop("calibration")
+    with pytest.raises(ValueError):
+        rig.make()
+    assert not rig.link.requests and not rig.robot.registrations
+
+
+def test_guard_and_reconfiguration_before_connect(rig):
+    grip = rig.make()
+    rig.robot.locked = False
+    with pytest.raises(RuntimeError, match="失锁"):
+        grip.open()
+    rig.robot.locked = True
+    rig.config["mode"] = "observe"
+    rig.make()
+    with pytest.raises(RuntimeError, match="已变更"):
+        grip.open()
+    assert not rig.link.requests and not rig.robot.registrations
+
+
+def test_observe_only_does_not_enable_or_write_even_after_reopen(rig):
+    rig.config.update(mode="observe", calibration=None)
+    rig.link.reg[40] = 0
+    rig.link.echo = True
+    rig.robot.msg.status_code = 0
+    grip = rig.settled()
+    rig.robot.msg.value = 70
+    s = grip.step()
+    assert s["master_deg"] == 70 and s["follower_mm"] is None
+    assert s["follower_count"] == 2200 and s["follower_offset_raw"] == 21
+    assert not s["follower_enabled"] and s["command_count"] is None
+    grip.close()
+    grip.open()
+    grip.close()
+    grip.close()
+    assert rig.link.closed and rig.robot.registrations == 1 and not rig.link.commands
+
+
+def test_bounded_follow_after_alignment(rig):
+    rig.link.echo = True
+    grip = rig.settled()
+    rig.robot.msg.value = 55
+    s = grip.step()
+    assert s["follower_mm"] == 80 and s["command_count"] == 2203
+    s.clear()
+    assert grip.step()["command_count"] == 2203
+    rig.robot.msg.value = 49
+    rig.link.set_word(56, 2203)
+    rig.clock.sleep(0.04)
+    assert grip.step()["command_count"] == 2200
+    grip.close()
+    assert rig.link.commands == [2203, 2200]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("value", 0.1),
+        ("value", 90),
+        ("value", float("nan")),
+        ("force", float("inf")),
+        ("status_code", 0xC8),
+        ("status_code", 0x40),
+        ("mode", "width"),
+    ],
+)
+def test_invalid_master_fails_closed(rig, field, value):
+    grip = rig.settled()
+    setattr(rig.robot.msg, field, value)
+    with pytest.raises(RuntimeError):
+        grip.step()
+    assert rig.link.closed and not rig.link.commands
+    with pytest.raises(RuntimeError, match="未连接"):
+        grip.step()
+
+
+@pytest.mark.parametrize(
+    ("address", "value"),
+    [
+        (3, 2811),
+        (31, 10),
+        (33, 1),
+        (40, 0),
+        (42, 2000),
+        (48, 151),
+        (56, 2220),
+        (60, 180),
+        (62, 95),
+        (63, 65),
+        (66, 1),
+    ],
+)
+def test_servo_faults_refuse_start_without_mutation(rig, address, value):
+    rig.link.set_word(address, value)
+    with pytest.raises(RuntimeError):
+        rig.make().open()
+    assert rig.link.closed and not rig.link.commands
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "alarm", "missing", "drift", "stale", "busy"]
+)
+def test_feedback_required(rig, failure):
+    grip = rig.make()
+    if failure == "timeout":
+        rig.link.truncate = True
+    if failure == "alarm":
+        rig.link.error = True
+    if failure == "missing":
+        rig.robot.get_gripper_status = lambda: None
+    if failure == "drift":
+        rig.robot.msg.value = 55
+    if failure == "stale":
+        rig.robot.delay = 0.4
+    if failure == "busy":
+        rig.link.in_waiting = 1
+    with pytest.raises(RuntimeError):
+        grip.open()
+    assert rig.link.closed and not rig.link.commands
+
+
+@pytest.mark.parametrize(
+    "failure", ["lock", "expired", "expired_master", "serial", "loop"]
+)
+def test_recheck_before_write(rig, failure):
+    grip = rig.settled()
+    rig.robot.msg.value = 55
+    if failure == "lock":
+        rig.link.on_read = lambda: setattr(rig.robot, "locked", False)
+    if failure == "expired":
+        rig.link.on_read = lambda: rig.clock.sleep(0.05)
+    if failure == "expired_master":
+        rig.robot.delay = 0.15
+    if failure == "serial":
+        rig.link.set_word(42, 2201)
+    if failure == "loop":
+        rig.clock.sleep(0.1)
+    with pytest.raises(RuntimeError):
+        grip.step()
+    assert rig.link.closed and not rig.link.commands
+
+
+def test_no_retransmission_on_lost_ack(rig):
+    grip = rig.settled()
+    rig.robot.msg.value = 55
+    rig.link.bad_ack = True
+    with pytest.raises(RuntimeError):
+        grip.step()
+    with pytest.raises(RuntimeError):
+        grip.step()
+    assert rig.link.commands == [2203] and rig.link.closed
+
+
+def test_endpoints_keep_distance(rig):
+    cal = shadow.Calibration(**rig.config["calibration"])
+    assert cal.width(cal.target(cal.master_closed_deg)) == 5
+    assert cal.width(cal.target(cal.master_open_deg)) == 155
+    with pytest.raises(RuntimeError):
+        cal.target(0.1)
+
+
+def test_inconsistent_sdk_sample_cannot_trigger_motion(rig):
+    grip = rig.settled()
+
+    class ChangingFrame:
+        timestamp = rig.clock.now - 0.001
+
+        @property
+        def msg(self):
+            return self
+
+        @property
+        def value(self):
+            self.timestamp += 0.001
+            return 55
+
+        mode = "angle"
+        status_code = 0xC0
+        force = 0.1
+
+    rig.robot.get_gripper_status = ChangingFrame
+    with pytest.raises(RuntimeError):
+        grip.step()
+    assert rig.link.closed and not rig.link.commands
+
+
+def test_slave_not_tracking_stops_further_goals(rig):
+    grip = rig.settled()
+    rig.robot.msg.value = 55
+    for _ in range(2):
+        grip.step()
+        rig.clock.sleep(0.04)
+    with pytest.raises(RuntimeError, match="运动受阻"):
+        grip.step()
+    assert rig.link.commands == [2203, 2206]
+
+
+def test_file_permissions_and_port(rig):
+    rig.make()
+    rig.path.chmod(0o666)
+    with pytest.raises(RuntimeError, match="权限异常"):
+        create_gripper(rig.robot, rig.robot.check)
+    rig.config["port"] = "/dev/ttyACM0"
+    with pytest.raises(ValueError):
+        rig.make()
+    assert not rig.link.requests and not rig.robot.registrations
+
+
+def test_no_spontaneous_motion_after_settling_with_alignment_tolerance(rig):
+    rig.robot.msg.value = 50.9  # 9 counts from initial goal, within tolerance
+    grip = rig.settled()
+    rig.robot.msg.value = 50.5
+    grip.step()
+    assert not rig.link.commands
+    rig.clock.sleep(0.04)
+    rig.robot.msg.value = 49
+    grip.step()
+    assert rig.link.commands == [2197]

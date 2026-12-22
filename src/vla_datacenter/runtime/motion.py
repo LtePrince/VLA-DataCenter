@@ -1,0 +1,427 @@
+"""单个运动线程同步驱动左从臂、右主臂。任何异常都会使本次连接停止下发。"""
+
+import math
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from threading import Event, RLock
+
+from vla_datacenter.drivers.arm.control import (
+    ControlLease,
+    check_old_controllers,
+    control_lock,
+)
+from vla_datacenter.drivers.arm.nero import MARGIN_DEG, ArmNotReady, NeroArm
+from vla_datacenter.runtime.joints import CHANNELS
+
+_PERIOD = 1 / 50
+_TIMEOUT = 0.15
+_TRACKING = math.radians(5)
+_MATCH = math.radians(3)
+_MARGIN = math.radians(MARGIN_DEG)
+_HOME_SPEED = math.radians(15)
+_ZERO = (0.0,) * 7
+_Position = tuple[float, ...]
+_Poses = dict[str, _Position]
+
+
+def _distance(a: _Position, b: _Position) -> float:
+    return max(abs(x - y) for x, y in zip(a, b, strict=True))
+
+
+def _smooth(fraction: float) -> float:
+    # 五次插值，两端速度和加速度均为零，导数最大值为 1.875。
+    u = max(0.0, min(1.0, fraction))
+    return u**3 * (10 + u * (6 * u - 15))
+
+
+def _home_progress(distance: float) -> Iterator[float]:
+    """先平滑加速、长行程匀速、再对称减速。双臂使用同一进度。"""
+    # 速度曲线 3u²-2u³ 的峰值导数为 1.5。加速度上限取 1 rad/s²。
+    ramp = min(1.5 * _HOME_SPEED, math.sqrt(1.5 * distance))
+    duration = max(2 * ramp, ramp + distance / _HOME_SPEED)
+    count = math.ceil(duration / _PERIOD)
+    # 取整只延长时间。积分速度得到位置，首尾速度和加速度均为 0。
+    for i in range(1, count + 1):
+        t = duration * min(i, count - i) / count
+        if t < ramp:
+            u = t / ramp
+            travel = ramp * u**3 * (1 - u / 2)
+        else:
+            travel = t - ramp / 2
+        progress = travel / (duration - ramp)
+        yield progress if i * 2 <= count else 1 - progress
+
+
+def _angles(values: list[float]) -> _Position:
+    if len(values) != 7 or any(
+        type(v) not in (int, float) or not math.isfinite(v) for v in values
+    ):
+        raise ArmNotReady("HOME 和途经点必须各有七个有效角度")
+    return tuple(map(math.radians, values))
+
+
+def _gravity():
+    from vla_datacenter.drivers.arm.gravity import Gravity
+
+    return Gravity()
+
+
+class MotionPair:
+    def __init__(self):
+        self._lock = RLock()
+        self._stack = ExitStack()
+        self._arms: dict[str, NeroArm] = {}
+        self._leases: list[ControlLease] = []
+        self._fault = False
+        self._shadow = False
+        self._first: float | None = None
+        self._confirmed = False
+        self._last: _Poses = {}
+        self._model = None
+        self._gain = 0.0
+        self._next_scan = 0.0
+        self._measurement: tuple[float, _Poses] | None = None
+        self._gripper = None
+        self._gripper_active = False
+        self._gripper_sample: dict | None = None
+
+    @property
+    def gripper_snapshot(self) -> dict | None:
+        snapshot = self._gripper_sample
+        return None if snapshot is None else dict(snapshot)
+
+    def _close_gripper(self):
+        self._gripper_sample = None
+        if self._gripper_active:
+            self._gripper_active = False
+            self._gripper.close()
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self._shadow
+            and not self._fault
+            and self._confirmed
+            and self._soft >= 1.0
+            and time.monotonic() - self._tick < _TIMEOUT
+        )
+
+    def _verify(self):
+        if self._fault or len(self._leases) != 2:
+            raise ArmNotReady("双臂未就绪，请重新连接")
+        if time.monotonic() >= self._next_scan:
+            check_old_controllers()
+            self._next_scan = time.monotonic() + 0.5
+        for lease in self._leases:
+            lease.verify()
+
+    @contextmanager
+    def _operation(self):
+        with self._lock:
+            try:
+                self._verify()
+                yield
+            except BaseException as exc:
+                self._fault = True
+                try:
+                    self._close_gripper()
+                except Exception as cleanup:
+                    exc.add_note(f"夹爪关闭异常 {cleanup}")
+                raise
+
+    def open(self) -> None:
+        with self._lock:
+            if self._leases:
+                raise ArmNotReady("双臂已连接")
+            self._fault = False
+            try:
+                check_old_controllers()
+                self._next_scan = 0.0
+                for channel in sorted(CHANNELS.values()):
+                    lease = self._stack.enter_context(control_lock(channel))
+                    self._leases.append(lease)
+                for side, channel in CHANNELS.items():
+                    lease = next(x for x in self._leases if x.channel == channel)
+                    self._arms[side] = self._connect(lease)
+                self._stationary()
+            except BaseException:
+                self.close()
+                raise
+
+    def _connect(self, lease: ControlLease) -> NeroArm:
+        # 两版 SDK 的固件查询相同，确认实际版本后才允许控制。
+        for firmware in ("v111", "v112"):
+            self._verify()
+            arm = NeroArm(lease.channel, firmware=firmware)
+            arm.open(lease=lease)
+            self._stack.callback(arm.close)
+            self._verify()
+            if arm.firmware_version() == firmware:
+                return arm
+            arm.close()
+        raise ArmNotReady(f"{lease.channel} 固件版本不一致")
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                try:
+                    self._close_gripper()
+                finally:
+                    self._stack.close()
+            finally:
+                self._gripper = None
+                self._leases.clear()
+                self._arms.clear()
+                self._last.clear()
+                self._measurement = None
+                self._first = None
+                self._shadow = self._confirmed = False
+                self._gain = 0.0
+                self._model = None
+
+    def _stationary(self) -> _Poses:
+        deadline = time.monotonic() + 2
+        first = None
+        while time.monotonic() < deadline:
+            self._verify()
+            samples = {side: arm.poll() for side, arm in self._arms.items()}
+            if any(s is None for s in samples.values()):
+                if first:
+                    raise ArmNotReady("接管前反馈中断")
+            elif self._confirmed and not all(s.mit for s in samples.values()):
+                raise ArmNotReady("控制器已退出 MOVE_MIT")
+            elif first is None:
+                first = samples
+                start = time.monotonic()
+            else:
+                if any(
+                    _distance(s.angles, first[k].angles) > math.radians(0.5)
+                    for k, s in samples.items()
+                ):
+                    raise ArmNotReady("接管前检测到关节移动")
+                if time.monotonic() - start >= 0.2 and all(
+                    new > old
+                    for k, s in samples.items()
+                    for new, old in zip(
+                        s.angle_times, first[k].angle_times, strict=True
+                    )
+                ):
+                    return {k: s.angles for k, s in samples.items()}
+            time.sleep(_PERIOD)
+        raise ArmNotReady("等待双臂持续、完整的反馈超时")
+
+    def _measure(self) -> _Poses:
+        self._verify()
+        samples = {k: arm.sample() for k, arm in self._arms.items()}
+        if self._first is not None:
+            if self._confirmed and not all(s.mit for s in samples.values()):
+                raise ArmNotReady("控制器已退出 MOVE_MIT")
+            if all(s.status_time > self._first and s.mit for s in samples.values()):
+                self._confirmed = True
+            if not self._confirmed and time.time() - self._first >= _TIMEOUT:
+                raise ArmNotReady("未收到双臂新的 MOVE_MIT 确认")
+        actual = {k: s.angles for k, s in samples.items()}
+        self._measurement = (min(s.oldest_time for s in samples.values()), actual)
+        return actual
+
+    def snapshot(self) -> dict[str, list[float]]:
+        # 运动线程持续更新，只复制完整的同一周期读数，采集线程不等待回 HOME 结束。
+        if self._lock.acquire(blocking=False):
+            try:
+                with self._operation():
+                    actual = self._measure()
+            finally:
+                self._lock.release()
+        else:
+            cached = self._measurement
+            if (
+                self._fault
+                or cached is None
+                or not 0 <= time.time() - cached[0] <= _TIMEOUT
+            ):
+                raise ArmNotReady("暂无新鲜双臂快照")
+            actual = cached[1]
+        return {k: list(q) for k, q in actual.items()}
+
+    def _gravity_load(self, right: _Position) -> _Position:
+        load = tuple(float(x) for x in self._model.torque(right))
+        if len(load) != 7 or any(not -16 <= x <= 16 for x in load):
+            raise ArmNotReady("主臂重力补偿超出 MIT 范围")
+        return load
+
+    def _drive(
+        self,
+        targets: _Poses,
+        *,
+        kp: float = 10.0,
+        kd: float = 0.8,
+        stop: Event | None = None,
+    ) -> _Poses:
+        started = time.monotonic()
+        effort = _ZERO
+        if self._gain:
+            effort = tuple(x * self._gain for x in self._gravity_load(targets["right"]))
+        measured = self._measure()
+        oldest = self._measurement[0]
+        for side, arm in self._arms.items():
+            arm.validate_target(targets[side], _MARGIN)
+            if _distance(measured[side], targets[side]) > _TRACKING:
+                raise ArmNotReady(f"{arm.channel} 跟踪偏差超过 5°")
+
+        def check():
+            if stop is not None and stop.is_set():
+                raise ArmNotReady("回 HOME 已取消")
+            self._verify()
+            if time.monotonic() - started > _TIMEOUT:
+                raise ArmNotReady("双臂控制周期超时")
+            if not 0 <= time.time() - oldest <= _TIMEOUT:
+                raise ArmNotReady("双臂反馈过期")
+
+        self._arms["left"].command(targets["left"], check=check)
+        self._arms["right"].command(
+            targets["right"], check=check, kp=kp, kd=kd, torque=effort
+        )
+        if self._first is None:
+            self._first = time.time()
+        self._last = targets
+        return measured
+
+    @staticmethod
+    def _pause(start: float):
+        elapsed = time.monotonic() - start
+        if elapsed > _TIMEOUT:
+            raise ArmNotReady("双臂控制周期超时")
+        time.sleep(max(0.0, _PERIOD - elapsed))
+
+    def _establish(self, q: _Poses, stop: Event | None = None):
+        self._first = None
+        self._confirmed = False
+        deadline = time.monotonic() + _TIMEOUT
+        while not self._confirmed:
+            start = time.monotonic()
+            if start >= deadline:
+                raise ArmNotReady("未收到双臂新的 MOVE_MIT 确认")
+            self._drive(q, stop=stop)
+            self._pause(start)
+
+    def _segment(self, goal: _Position, stop: Event):
+        origin = self._last
+        distance = max(_distance(q, goal) for q in origin.values())
+        if distance <= math.radians(0.1):
+            return
+        for scale in _home_progress(distance):
+            start = time.monotonic()
+            self._drive(
+                {
+                    k: tuple(x + (y - x) * scale for x, y in zip(q, goal, strict=True))
+                    for k, q in origin.items()
+                },
+                stop=stop,
+            )
+            self._pause(start)
+        deadline = time.monotonic() + 1.5
+        stable = None
+        while time.monotonic() < deadline:
+            start = time.monotonic()
+            actual = self._drive(self._last, stop=stop)
+            if all(_distance(q, goal) <= _MATCH for q in actual.values()):
+                if stable is None:
+                    stable = start
+                elif start - stable >= 0.16:
+                    return
+            else:
+                stable = None
+            self._pause(start)
+        raise ArmNotReady("未到达目标位置，停止后续轨迹")
+
+    def home(self, home_deg: list[float], via_deg: list[float], stop: Event) -> None:
+        with self._operation():
+            goal, via = _angles(home_deg), _angles(via_deg)
+            for arm in self._arms.values():
+                arm.validate_target(goal, _MARGIN)
+                arm.validate_target(via, _MARGIN)
+            if stop.is_set():
+                raise ArmNotReady("回 HOME 已取消")
+            if self._shadow:
+                self.finish_shadow()
+            current = self._stationary()
+            near = all(_distance(q, goal) <= _MATCH for q in current.values())
+            if all(_distance(q, goal) <= math.radians(0.1) for q in current.values()):
+                return
+            self._establish(current, stop)
+            if not near:
+                self._segment(via, stop)
+            self._segment(goal, stop)
+
+    def prepare_shadow(self) -> None:
+        with self._operation():
+            if self._shadow:
+                raise ArmNotReady("影子模式已启动")
+            if self._model is None:
+                self._model = _gravity()
+            if self._gripper is None:
+                self._gripper = self._arms["right"].create_gripper(self._verify)
+            if self._gripper is not None:
+                self._gripper_active = True
+                self._gripper.open()
+            current = self._stationary()
+            if _distance(current["left"], current["right"]) > _MATCH:
+                raise ArmNotReady("双臂关节差超过 3°，请先完成对位")
+            self._gravity_load(current["right"])
+            self._establish(current)
+            self._previous = self._measure()["right"]
+            self._began = time.monotonic()
+            self._tick = self._began - _PERIOD
+            self._start = current["right"]
+            self._gain_start = self._gain
+            self._soft = 0.0
+            self._shadow = True
+
+    def step(self) -> None:
+        with self._operation():
+            if not self._shadow:
+                raise ArmNotReady("影子模式未就绪")
+            now = time.monotonic()
+            dt = now - self._tick
+            if not 0 <= dt <= _TIMEOUT:
+                raise ArmNotReady("影子模式控制循环超时")
+            current = self._measure()
+            master = current["right"]
+            if _distance(master, self._previous) > 2 * max(dt, 0.001):
+                raise ArmNotReady("主臂移动过快")
+            age = now - self._began
+            self._gain = self._gain_start + (1 - self._gain_start) * _smooth(age / 2)
+            self._soft = _smooth((age - 2) / 3)
+            if age < 5 and _distance(master, self._start) > _MATCH:
+                raise ArmNotReady("主臂柔顺过渡期间偏移过大")
+            if _distance(master, current["left"]) > math.radians(15):
+                raise ArmNotReady("主从臂位置偏差过大")
+            max_delta = min(dt, _PERIOD) * (0.3 if age < 1.5 else 1.0)
+            follower = tuple(
+                x + max(-max_delta, min(y - x, max_delta))
+                for x, y in zip(self._last["left"], master, strict=True)
+            )
+            self._drive(
+                {"left": follower, "right": self._start if age < 5 else master},
+                kp=10 - 8.5 * self._soft,
+                kd=0.8 - 0.5 * self._soft,
+            )
+            if self._gripper_active:
+                self._gripper_sample = dict(self._gripper.step())
+            if time.monotonic() - now > _TIMEOUT:
+                raise ArmNotReady("影子模式控制周期超时")
+            self._tick, self._previous = now, master
+
+    def finish_shadow(self) -> None:
+        with self._operation():
+            if not self._shadow:
+                return
+            self._shadow = False
+            self._close_gripper()
+            q = self._measure()
+            for i in range(1, 51):
+                now = time.monotonic()
+                soft = self._soft * (1 - _smooth(i / 50))
+                self._drive(q, kp=10 - 8.5 * soft, kd=0.8 - 0.5 * soft)
+                self._pause(now)

@@ -1,0 +1,455 @@
+"""双臂运动测试只使用模拟硬件和临时控制锁。"""
+
+import fcntl
+import math
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from test_nero_virtual import _controller
+
+from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control, nero
+from vla_datacenter.drivers.arm.home import LIMITS_DEG
+from vla_datacenter.runtime import motion
+from vla_datacenter.runtime.joints import CHANNELS
+
+GOAL = [7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+VIA = [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+@pytest.fixture(autouse=True)
+def gripper(monkeypatch):
+    stub = SimpleNamespace(create_gripper=Mock(return_value=None))
+    monkeypatch.setitem(sys.modules, "vla_datacenter.drivers.gripper", stub)
+    return stub
+
+
+@pytest.fixture
+def rig(robot, monkeypatch, tmp_path):
+    monkeypatch.setattr(control, "_PROC", tmp_path)
+    left, right = robot, type(robot)()
+    right.clock = left.clock
+    right.version = "1.12"
+    for arm in (left, right):
+        arm.angles = [0.0] * 7
+
+        def move(*, device=arm, send=arm.move_mit, **command):
+            send(**command)
+            device.angles[command["joint_index"] - 1] = command["p_des"]
+
+        arm.move_mit = move
+
+    def create(channel, firmware):
+        for name in CHANNELS.values():
+            assert control.observe_control_lock(name) == (True, os.getpid())
+        return left if channel == CHANNELS["left"] else right
+
+    monkeypatch.setattr(nero, "_create_robot", Mock(side_effect=create))
+    monkeypatch.setattr(motion, "time", left.clock)
+    model = Mock()
+    model.torque.return_value = (0.25,) * 7
+    monkeypatch.setattr(motion, "_gravity", lambda: model)
+    pair = motion.MotionPair()
+    yield pair, left, right
+    pair.close()
+    assert not left.connected and not right.connected
+    for name in CHANNELS.values():
+        assert control.observe_control_lock(name) == (False, None)
+
+
+def test_busy_second_lock_opens_neither_sdk(rig):
+    pair, left, right = rig
+    with control.control_lock(CHANNELS["right"]):
+        with pytest.raises(ArmBusy):
+            pair.open()
+        nero._create_robot.assert_not_called()
+        assert control.observe_control_lock(CHANNELS["left"]) == (False, None)
+    assert not left.sent and not right.sent
+
+
+@pytest.mark.parametrize(
+    "fault", ["firmware", "moving", "disabled", "estop", "stale", "bad_group"]
+)
+def test_both_checked_before_any_motion(rig, fault):
+    pair, left, right = rig
+    if fault == "firmware":
+        right.version = "1.99"
+    elif fault == "moving":
+        original = right.get_joint_angles
+
+        def movement():
+            right.angles[0] += 0.02
+            return original()
+
+        right.get_joint_angles = movement
+    elif fault == "disabled":
+        right.foc[4] = 0
+    elif fault == "estop":
+        right.status.arm_status = 1
+    elif fault == "stale":
+        left.group_delay = 1
+    else:
+        right.angles.pop()
+    with pytest.raises(ArmNotReady):
+        pair.open()
+    assert not left.connected and not right.connected
+    assert not left.sent and not right.sent
+
+
+def test_auto_firmware_snapshot_and_smooth_home(rig):
+    pair, left, right = rig
+    pair.open()
+    assert not left.sent and not right.sent
+    assert [call.args[1] for call in nero._create_robot.call_args_list] == [
+        "v111",
+        "v111",
+        "v112",
+    ]
+    right.angles[0] = 0.01
+    assert pair.snapshot()["right"][0] == 0.01
+    right.angles[0] = 0
+    pair.home(GOAL, VIA, Event())
+    for arm in [left, right]:
+        joint1 = [c["p_des"] for c in arm.sent[0::7]]
+        joint2 = [c["p_des"] for c in arm.sent[1::7]]
+        assert max(joint2) == pytest.approx(math.radians(4))
+        assert joint1[joint2.index(max(joint2))] == 0
+        assert joint1[-1] == pytest.approx(math.radians(7))
+        assert (
+            max(abs(a - b) for a, b in zip(joint1, joint1[1:])) <= math.radians(15) / 50
+        )
+        assert all(c["kp"] == 10 and c["kd"] == 0.8 for c in arm.sent)
+    assert left.sent == right.sent
+    count = len(left.sent)
+    pair.home(GOAL, VIA, Event())
+    assert len(left.sent) == count
+    pair.close()
+    pair.close()
+
+
+@pytest.mark.parametrize(
+    "target", [[0] * 6, [float("nan")] * 7, [0, 0, 0, 0, 0, 52, 0]]
+)
+def test_validate_both_waypoints_before_commands(rig, target):
+    pair, left, right = rig
+    pair.open()
+    with pytest.raises(ArmNotReady):
+        pair.home(target, VIA, Event())
+    assert not left.sent and not right.sent
+
+
+def test_stuck_and_tracking_failures(rig):
+    pair, left, right = rig
+    right.move_mit = type(right).move_mit.__get__(right)
+    pair.open()
+    with pytest.raises(ArmNotReady, match="未到达"):
+        pair.home(GOAL, VIA, Event())
+    assert not any(x["p_des"] for x in left.sent[0::7])
+
+
+def test_cancel_mid_cycle(rig):
+    pair, left, right = rig
+    pair.open()
+    stop = Event()
+    send = left.move_mit
+
+    def cancel(**cmd):
+        send(**cmd)
+        stop.set()
+
+    left.move_mit = cancel
+    with pytest.raises(ArmNotReady, match="取消"):
+        pair.home(GOAL, VIA, stop)
+    assert len(left.sent) == 1 and not right.sent
+
+
+def test_fault_or_drop_stops_without_more_frames(rig):
+    pair, left, right = rig
+    pair.open()
+    send = left.move_mit
+
+    def fail(**cmd):
+        send(**cmd)
+        left.tx_drops = 1
+
+    left.move_mit = fail
+    with pytest.raises(ArmNotReady, match="丢帧"):
+        pair.home(GOAL, VIA, Event())
+    assert len(left.sent) == 1 and not right.sent
+
+
+@pytest.mark.parametrize("fault", ["removed", "unlocked"])
+def test_loss_of_either_lock_stops_both(rig, fault):
+    pair, left, right = rig
+    pair.open()
+    pair.prepare_shadow()
+    count = len(left.sent), len(right.sent)
+    if fault == "removed":
+        control._lock_path(CHANNELS["right"]).unlink()
+    else:
+        fcntl.flock(pair._leases[0].descriptor, fcntl.LOCK_UN)
+    with pytest.raises(ArmBusy):
+        pair.step()
+    assert count == (len(left.sent), len(right.sent))
+
+
+def test_new_mit_feedback_required(rig):
+    pair, left, right = rig
+    right.auto_mit = False
+    right.status.mode_feedback = 1
+    pair.open()
+    with pytest.raises(ArmNotReady, match="MOVE_MIT"):
+        pair.prepare_shadow()
+    assert not any(c["t_ff"] for c in right.sent)
+
+
+def test_alignment_before_shadow(rig):
+    pair, left, right = rig
+    right.angles[0] = math.radians(4)
+    pair.open()
+    with pytest.raises(ArmNotReady, match="对位"):
+        pair.prepare_shadow()
+    assert not left.sent and not right.sent
+
+
+def test_gravity_ramp_rate_limit_and_hold(rig):
+    pair, left, right = rig
+    pair.open()
+    pair.prepare_shadow()
+    assert left.sent[0]["p_des"] == right.sent[0]["p_des"] == 0
+    for _ in range(252):
+        left.clock.sleep(0.02)
+        pair.step()
+    assert pair.ready
+    assert right.sent[-1]["kp"] == pytest.approx(1.5)
+    assert right.sent[-1]["t_ff"] == 0.25
+    assert all(c["kp"] > 0 and c["kd"] > 0 for c in right.sent)
+    right.angles[0] = 0.03
+    left.clock.sleep(0.02)
+    pair.step()
+    assert right.angles[0] == 0.03
+    assert left.angles[0] == pytest.approx(0.02)
+    pair.finish_shadow()
+    assert not pair.ready
+    assert right.sent[-1]["kp"] == 10 and right.sent[-1]["kd"] == 0.8
+    assert right.sent[-1]["t_ff"] == 0.25
+    offset = len(right.sent)
+    pair.home(GOAL, VIA, Event())
+    pair.prepare_shadow()
+    assert all(c["t_ff"] == 0.25 for c in right.sent[offset:])
+    assert pair.snapshot()["left"][0] == pytest.approx(math.radians(7))
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "stale", "overspeed", "mit", "disabled"]
+)
+def test_stop_without_fault_recovery_commands(rig, failure):
+    pair, left, right = rig
+    pair.open()
+    pair.prepare_shadow()
+    count = len(left.sent), len(right.sent)
+    left.clock.sleep(0.02)
+    if failure == "timeout":
+        left.clock.sleep(0.2)
+    elif failure == "stale":
+        right.group_delay = 0.25
+    elif failure == "overspeed":
+        right.angles[0] += 0.1
+    elif failure == "mit":
+        left.status.mode_feedback = 1
+    else:
+        right.foc[1] = 0
+    with pytest.raises(ArmNotReady):
+        pair.step()
+    with pytest.raises(ArmNotReady):
+        pair.finish_shadow()
+    assert (len(left.sent), len(right.sent)) == count
+
+
+def _old_controller(tmp_path, name):
+    entry = tmp_path / "1234567"
+    entry.mkdir(exist_ok=True)
+    (entry / "comm").write_text("python3")
+    (entry / "cmdline").write_bytes(b"/bin/python3\0-u\0/old/" + name.encode() + b"\0")
+
+
+@pytest.mark.parametrize("when", ["before", "after", "while"])
+def test_old_program_blocks_without_sending(rig, tmp_path, monkeypatch, when):
+    pair, left, right = rig
+    _old_controller(tmp_path, "teleop_to_lerobot.py")
+    if when == "before":
+        _old_controller(tmp_path, "zerog.py")
+    elif when == "after":
+        old = motion.check_old_controllers
+
+        def appearing():
+            old()
+            _old_controller(tmp_path, "bringup_hold.py")
+
+        monkeypatch.setattr(motion, "check_old_controllers", appearing)
+    if when != "while":
+        with pytest.raises(ArmBusy):
+            pair.open()
+        nero._create_robot.assert_not_called()
+    else:
+        pair.open()
+        pair.prepare_shadow()
+        assert not pair.ready
+        _old_controller(tmp_path, "home_arms.py")
+        for _ in range(30):
+            left.clock.sleep(0.02)
+            count = len(left.sent), len(right.sent)
+            try:
+                pair.step()
+            except ArmBusy:
+                assert count == (len(left.sent), len(right.sent))
+                break
+        else:
+            pytest.fail("未发现新启动的旧程序")
+
+
+def test_initial_gravity_check_precedes_hold(rig):
+    pair, left, right = rig
+    motion._gravity().torque.return_value = (19.0,) * 7
+    pair.open()
+    with pytest.raises(ArmNotReady, match="重力补偿"):
+        pair.prepare_shadow()
+    assert not left.sent and not right.sent
+
+
+def test_group_becomes_stale_mid_cycle(rig):
+    pair, left, right = rig
+    pair.open()
+    left.group_delay = 0.13
+    send = left.move_mit
+
+    def stall(**command):
+        send(**command)
+        left.clock.sleep(0.03)
+
+    left.move_mit = stall
+    with pytest.raises(ArmNotReady, match="反馈过期"):
+        pair.prepare_shadow()
+    assert len(left.sent) == 1 and not right.sent
+
+
+def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
+    pair, left, right = rig
+    device = Mock()
+    device.step.return_value = {"width": 0.4}
+    gripper.create_gripper.return_value = device
+    pair.open()
+    pair.prepare_shadow()
+    assert pair.gripper_snapshot is None
+    pair.step()
+    assert pair.gripper_snapshot == {"width": 0.4}
+    pair.home(GOAL, VIA, Event())
+    assert pair.gripper_snapshot is None
+    device.close.assert_called_once()
+    pair.prepare_shadow()
+    assert device.open.call_count == 2
+    gripper.create_gripper.assert_called_once_with(right, pair._verify)
+    _, check = gripper.create_gripper.call_args.args
+    check()
+    pair.close()
+    assert device.close.call_count == 2
+    with pytest.raises(ArmNotReady):
+        check()
+
+
+@pytest.mark.parametrize("failure", ["open", "step", "lease"])
+def test_gripper_closed_on_failure(rig, failure, gripper):
+    pair, left, right = rig
+    device = Mock()
+    gripper.create_gripper.return_value = device
+    pair.open()
+    if failure == "open":
+        device.open.side_effect = RuntimeError("open")
+        with pytest.raises(RuntimeError, match="open"):
+            pair.prepare_shadow()
+        assert not left.sent and not right.sent
+    else:
+        pair.prepare_shadow()
+        if failure == "lease":
+            fcntl.flock(pair._leases[1].descriptor, fcntl.LOCK_UN)
+        else:
+            device.step.side_effect = RuntimeError("step")
+        with pytest.raises(RuntimeError):
+            pair.step()
+    assert pair.gripper_snapshot is None
+    count = len(left.sent), len(right.sent)
+    with pytest.raises(ArmNotReady):
+        pair.step()
+    pair.close()
+    assert count == (len(left.sent), len(right.sent))
+    device.close.assert_called_once()
+
+
+def test_dual_firmware_virtual_can(monkeypatch, tmp_path):
+    """真实 SDK 编解码，仅连接两个进程内虚拟总线。"""
+    can = pytest.importorskip("can")
+    from can.interfaces.virtual import VirtualBus
+
+    channels = {"left": "sim_111", "right": "sim_112"}
+    monkeypatch.setattr(motion, "CHANNELS", channels)
+    monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(control, "_PROC", tmp_path)
+    monkeypatch.setattr(motion, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7))
+
+    def bus(*, interface, channel, **kwargs):
+        if interface != "virtual" or channel not in channels.values():
+            pytest.fail("只允许虚拟总线")
+        return VirtualBus(channel=channel, **kwargs)
+
+    monkeypatch.setattr(can, "Bus", bus)
+    monkeypatch.setattr(can.interface, "Bus", bus)
+    sdk = pytest.importorskip("pyAgxArm")
+    original = sdk.create_agx_arm_config
+
+    def config(*args, **kwargs):
+        kwargs["interface"] = "virtual"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sdk, "create_agx_arm_config", config)
+    pair = motion.MotionPair()
+    stop = Event()
+    with ExitStack() as stack:
+        peers = [
+            stack.enter_context(VirtualBus(channel=name)) for name in channels.values()
+        ]
+        pool = stack.enter_context(ThreadPoolExecutor(2))
+        jobs = [
+            pool.submit(_controller, can, peer, stop, minor)
+            for peer, minor in zip(peers, [11, 12], strict=True)
+        ]
+        try:
+            pair.open()
+            for arm in pair._arms.values():
+                for bound in zip(*LIMITS_DEG, strict=True):
+                    arm.validate_target(tuple(map(math.radians, bound)), motion._MARGIN)
+            pair.prepare_shadow()
+            pair.step()
+        finally:
+            stop.set()
+            pair.close()
+        for job in jobs:
+            ids = [cid for cid, _ in job.result()]
+            assert ids[0] == 0x4AF
+            assert set(ids) == {0x4AF, 0x151, *range(0x15A, 0x161)}
+
+
+@pytest.mark.parametrize("degrees", [0.11, 1, 5, 9.02, 30, 150, 305])
+def test_home_profile_limits(degrees):
+    distance = math.radians(degrees)
+    poses = [0] + [distance * p for p in motion._home_progress(distance)]
+    speeds = [0] + [50 * (y - x) for x, y in zip(poses, poses[1:])] + [0]
+    assert poses[-1] == distance
+    assert min(speeds) >= 0 and max(speeds) <= math.radians(15) + 1e-12
+    assert max(50 * abs(y - x) for x, y in zip(speeds, speeds[1:])) <= 1
+    if degrees == 30:
+        assert len(poses) - 1 <= 120  # 单段 2.4 s，尚未加到位复核
