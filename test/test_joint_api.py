@@ -1,0 +1,151 @@
+"""只给 SDK 解析器提供合成反馈，测试总线没有发送接口。"""
+
+import math
+import os
+import struct
+import sys
+import time
+from unittest.mock import MagicMock, Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from vla_datacenter.api.app import create_app
+from vla_datacenter.drivers.arm.control import control_lock
+
+
+def test_sdk_only_required_for_joint_requests(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "can", None)
+    monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    with TestClient(create_app()) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+        assert client.get("/api/arms/can0/joints").status_code == 422
+        response = client.get("/api/arms/left/joints")
+        assert response.status_code == 503
+        assert "pyAgxArm" in response.json()["detail"]
+        assert client.get("/health").status_code == 200
+
+
+@pytest.fixture
+def reader(monkeypatch, tmp_path):
+    can = pytest.importorskip("can")
+    bus = MagicMock(spec_set=["__enter__", "__exit__", "recv"])
+    bus.__enter__.return_value = bus
+    frames = []
+    bus.recv.side_effect = lambda timeout: frames.pop(0) if frames else None
+    factory = Mock(return_value=bus)
+    monkeypatch.setattr(can, "Bus", factory)
+    monkeypatch.setattr(can.interface, "Bus", factory)
+    monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    pytest.importorskip("pyAgxArm")
+
+    def emit(identifier, data, *, age=0, **flags):
+        frames.append(
+            can.Message(
+                arbitration_id=identifier,
+                data=data,
+                is_extended_id=False,
+                timestamp=time.time() - age,
+                **flags,
+            )
+        )
+
+    with TestClient(create_app()) as client:
+        factory.assert_not_called()
+        yield client, factory, emit
+
+
+def _angles(emit):
+    for identifier, degrees in zip(
+        (0x2A5, 0x2A6, 0x2A7, 0x2A9), (1, 3, 5, 7), strict=True
+    ):
+        emit(identifier, struct.pack(">ii", degrees * 1000, -(degrees + 1) * 1000))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_read_joints_during_control(reader, side):
+    client, factory, emit = reader
+    channel = f"can_nero_{side}"
+    with control_lock(channel):
+        emit(0x2A1, bytes.fromhex("01 00 06 00 00 00 00 00"))
+        for j in range(1, 8):
+            emit(0x250 + j, struct.pack(">hhi", -100 * j, -200, 0))
+            emit(0x260 + j, bytes([0, 0, 0, 0, 0, 0x40 if j != 2 else 0, 0, 0]))
+        _angles(emit)
+        response = client.get(f"/api/arms/{side}/joints")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["channel"] == channel
+    factory.return_value.__exit__.assert_called_once()
+    data = response.json()
+    assert (data["channel"], data["side"]) == (channel, side)
+    assert data["lock_held"] is True and data["lock_pid"] == os.getpid()
+    assert (data["control_mode"], data["mode_feedback"]) == ("CAN_CTRL", "MOVE_MIT")
+    assert data["arm_status"] == "NORMAL" and data["error_code"] == 0
+    assert data["timestamp"] <= time.time() and 0 <= data["age_ms"] <= 150
+    assert len(data["joints"]) == 7
+    for i, joint in enumerate(data["joints"], 1):
+        assert joint["index"] == i
+        degrees = i if i % 2 else -i
+        assert joint["position_rad"] == pytest.approx(math.radians(degrees))
+        assert joint["velocity_rad_s"] == pytest.approx(-i / 10)
+        assert joint["torque_nm"] < 0
+        assert joint["enabled"] is (i != 2)
+
+    # 锁文件保留旧 PID，解锁后不能继续把它显示成持锁人。
+    _angles(emit)
+    released = client.get(f"/api/arms/{side}/joints").json()
+    assert released["lock_held"] is False and released["lock_pid"] is None
+
+
+def test_optional_feedback_not_fabricated(reader, tmp_path):
+    client, _, emit = reader
+    emit(0x2A1, bytes(8), age=0.3)
+    emit(0x251, bytes(8), is_rx=False)
+    emit(0x261, bytes(8), is_error_frame=True)
+    _angles(emit)
+    response = client.get("/api/arms/left/joints")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["control_mode"] is None and data["error_code"] is None
+    for joint in data["joints"]:
+        for field in ("velocity_rad_s", "torque_nm", "enabled"):
+            assert joint[field] is None
+    assert not list(tmp_path.iterdir())
+
+
+def test_released_lock_is_not_reported_as_held(reader):
+    client, _, emit = reader
+    with control_lock("can_nero_left"):
+        pass  # 锁文件仍有 PID，但进程已经释放锁。
+    _angles(emit)
+    data = client.get("/api/arms/left/joints").json()
+    assert data["lock_held"] is False and data["lock_pid"] is None
+
+
+@pytest.mark.parametrize("fault", ["missing", "short", "stale", "bus"])
+def test_unavailable_joints(reader, fault):
+    client, factory, emit = reader
+    if fault == "bus":
+        factory.side_effect = OSError("CAN down")
+    elif fault == "short":
+        emit(0x2A5, bytes(4))
+    elif fault == "stale":
+        emit(0x2A5, bytes(8), age=0.3)
+    for identifier in (0x2A6, 0x2A7, 0x2A9):
+        emit(identifier, bytes(8))
+    response = client.get("/api/arms/right/joints")
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["detail"]
+    if fault != "bus":
+        factory.return_value.__exit__.assert_called_once()
+
+
+def test_reject_arbitrary_channel_and_writes(reader):
+    client, factory, _ = reader
+    assert client.get("/api/arms/can0/joints").status_code == 422
+    assert client.post("/api/arms/left/joints").status_code == 405
+    factory.assert_not_called()

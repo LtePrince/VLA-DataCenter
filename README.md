@@ -1,6 +1,6 @@
 # VLA-DataCenter
 
-机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。HTTP 服务只提供健康检查和文档。机械臂控制由本地 CLI 显式发起。
+机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。HTTP 服务提供七轴反馈查询、健康检查和文档。机械臂控制由本地 CLI 显式发起。
 
 ## 启动
 
@@ -15,12 +15,28 @@ uv run vla-datacenter serve --reload
 
 默认监听 `127.0.0.1:8000`。可访问 [健康检查](http://127.0.0.1:8000/health)、[Swagger UI](http://127.0.0.1:8000/docs) 和 [OpenAPI](http://127.0.0.1:8000/openapi.json)。启动服务不会加载机械臂 SDK 或打开设备。
 
-## 机械臂 CLI
+## 机械臂依赖
 
 使用同级 `umi` 仓库 `amper` 分支所带的 pyAgxArm。此版本含 CAN 丢帧统计，按需安装到当前项目的 `.venv`。它是本地可选依赖，未写入通用锁文件。同步环境时使用 `--inexact` 保留已额外安装的 SDK。
 
 ```sh
-uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/pyAgxArm
+uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/pyAgxArm 'python-can>=4.3,<5'
+```
+
+## 只读关节 API
+
+在已有 NERO v1.11 或 v1.12 反馈的 Linux 主机上启动服务。查询下列任一接口都会在对应的 SocketCAN 通道上短暂监听，读取后关闭。无需获取控制权或运行保持命令。
+
+```sh
+curl -fsS http://127.0.0.1:8000/api/arms/left/joints
+curl -fsS http://127.0.0.1:8000/api/arms/right/joints
+```
+
+前端服务设置 `DATACENTER_BACKEND_URL=http://127.0.0.1:8000`，浏览器通过前端同源路由读取。服务器本地部署时只需转发前端端口。若设备或 SDK 不可用，关节请求返回 HTTP 503，健康检查仍可用。字段和时效见[实现文档](docs/implement/architecture.md)。
+
+## 机械臂 CLI
+
+```sh
 uv run vla-datacenter arm check --help
 uv run vla-datacenter arm hold --help
 ```

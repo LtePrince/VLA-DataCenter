@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 
 from vla_datacenter import __version__
-from vla_datacenter.api import health
+from vla_datacenter.api import health, joints
 
 
 def create_app() -> FastAPI:
@@ -11,4 +11,5 @@ def create_app() -> FastAPI:
         version=__version__,
     )
     app.include_router(health.router)
+    app.include_router(joints.router)
     return app

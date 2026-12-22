@@ -1,4 +1,4 @@
-# 机械臂控制权与原位保持测试
+# 机械臂反馈、控制权与原位保持测试
 
 ## 离线验证
 
@@ -7,9 +7,12 @@
 ```sh
 uv run pytest -q test/test_arm_control.py test/test_arm_hold.py
 uv run pytest -q -rs test/test_nero_virtual.py
+uv run pytest -q -rs test/test_joint_api.py
 ```
 
 第一组验证锁冲突、无指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [UMI 自带的 SDK](../README.md)，用 python-can 的 VirtualBus 模拟 NERO 1.11 和 1.12，检查固件应答、模式和七轴实际编码。没有连接物理 CAN。
+
+第三组通过 FastAPI TestClient 验证只读接口，给 UMI 解析器提供合成帧，模拟总线只有接收能力。检查左右通道、单位换算、持锁与释放、缺帧与超时。没有安装 SDK 时仍会验证服务可启动且反馈查询返回 503。
 
 ## 现场检查
 

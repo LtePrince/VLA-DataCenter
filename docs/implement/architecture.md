@@ -12,9 +12,11 @@ src/vla_datacenter/
 ├── cli/main.py              serve、arm check、arm hold
 ├── api/
 │   ├── app.py               create_app() 创建 FastAPI 实例
+│   ├── joints.py            只读七轴反馈，校验左右臂
 │   └── health.py            进程健康检查
 ├── runtime/
 │   ├── devices.py           显式连接与逆序释放
+│   ├── joints.py            通道映射与关节状态快照
 │   └── arm.py               机械臂检查与保持流程
 ├── types/frames.py          单路数据与帧组
 ├── inputs/cameras/
@@ -22,7 +24,8 @@ src/vla_datacenter/
 │   └── factory.py           CameraFactory
 └── drivers/
     ├── base.py              DeviceDriver 协议
-    ├── arm/control.py       按 CAN 通道加锁
+    ├── arm/control.py       按 CAN 通道加锁及只读观察锁表
+    ├── arm/feedback.py      被动接收 SocketCAN 并用 NERO 协议解析
     ├── arm/nero.py          pyAgxArm 接入、反馈检查与 MIT 保持
     └── gripper/             预留独立串口夹爪驱动
 ```
@@ -51,6 +54,22 @@ def read_once(kind, builders):
 
 超时返回 `None`，故障抛出异常。[CameraFrame](../../src/vla_datacenter/types/frames.py) 保存主机接收的 Unix 纳秒时间戳和至少一路 `StreamFrame`。每路包含唯一名称、编码、不可变字节和可选设备时间戳。不同设备的时钟原点可能不同。单路视频和同步彩色、深度帧组使用同一接口。[相机工厂测试](../../test/test_camera_factory.py) 提供可运行示例，未预注册真实 X3 或 Gemini 驱动。
 
+## 关节状态读取
+
+`GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
+
+[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，使用 v1.11 与 v1.12 共用的 v111 反馈解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机反馈为 `0x251–257`，使能为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
+
+| 响应字段 | 含义 |
+| --- | --- |
+| `side`、`channel` | 所选侧和服务器 CAN 通道 |
+| `timestamp`、`age_ms` | 四组角度中最早的主机接收时间（Unix 秒），以及采样时该组的年龄（毫秒），不含浏览器和隧道延迟 |
+| `joints` | 七项，按 `index` 1 至 7 排序。每项包含 `position_rad`、`velocity_rad_s`、电流估算的 `torque_nm` 和布尔值 `enabled` |
+| `control_mode`、`mode_feedback`、`arm_status`、`motion_status`、`teach_status`、`error_code` | SDK 控制模式、运动模式、机械臂状态、运动状态、示教状态枚举名及整数故障码 |
+| `lock_held`、`lock_pid` | 按锁文件设备号和 inode 查询 Linux `/proc/locks`，不读取残留 PID、不创建或试拿锁。无法确认时为 `null` |
+
+无效侧别返回 422。缺少 SDK、通道不可用、角度不齐或任一必需帧超过 150 ms 时返回 503 和 `detail`，其余缺失的反馈字段为 `null`。快照及不可用响应使用 `Cache-Control: no-store`。请求不会调用 CLI 控制路径。
+
 ## NERO 控制流程
 
 [运行层](../../src/vla_datacenter/runtime/arm.py) 为每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。驱动参考本地 `umi` 的 `amper` 分支（`ecf27254`），使用其 `software/deployment/adapters/stellar/oversea/third_party/pyAgxArm`。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
@@ -69,6 +88,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | HTTP 接口           | 成功响应                            |
 | ------------------- | ----------------------------------- |
 | `GET /health`       | HTTP 200，JSON 为 `{"status":"ok"}` |
+| `GET /api/arms/{side}/joints` | HTTP 200，单臂七轴关节快照 |
 | `GET /docs`         | Swagger UI 交互文档                 |
 | `GET /openapi.json` | FastAPI 生成的 OpenAPI 描述         |
 
