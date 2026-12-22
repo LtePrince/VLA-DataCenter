@@ -1,0 +1,36 @@
+# 机械臂控制权与原位保持测试
+
+## 离线验证
+
+从 VLA-DataCenter 根目录执行。
+
+```sh
+uv run pytest -q test/test_arm_control.py test/test_arm_hold.py
+uv run pytest -q -rs test/test_nero_virtual.py
+```
+
+第一组验证锁冲突、无指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [UMI 自带的 SDK](../README.md)，用 python-can 的 VirtualBus 模拟 NERO 1.11 和 1.12，检查固件应答、模式和七轴实际编码。没有连接物理 CAN。
+
+## 现场检查
+
+以下命令用于接入真机，当前尚未做现场验证。先由现场操作员确认正确的机械臂、CAN 接口、固件和工作区状态。确认其他控制者已退出，特别是未使用共享锁的 `zerog.py`。配合旧系统时，同一设备的各个进程需要看到同一目录下的锁文件。
+
+`CHANNEL` 填实际接口名，`FW` 对应现场固件，1.11 选 `v111`，1.12 选 `v112`。下面的命令会打开指定通道、读取反馈并退出。程序要求控制器已处于 CAN 控制状态、没有故障，且七关节已使能并静止。
+
+```sh
+uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
+```
+
+成功时输出 `control_checked` 和 `angles_rad`。程序退出时锁已经释放。失败时先检查占用和设备状态，不删除锁文件或绕过故障。
+
+## 现场保持
+
+**下一条命令会给真机发送运动控制报文。** MIT 为低层控制模式，参数与负载会影响实际位置，可能出现下沉或振荡。执行前应确认设备有适当支撑、人员远离机械臂运动范围且现场急停可用。参见 [AgileX NERO 的 MIT 说明](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
+
+```sh
+uv run vla-datacenter arm hold --channel "${CHANNEL:?}" --firmware "${FW:?}" --duration 1 --execute
+```
+
+`--duration` 指持续发指令的秒数。程序重新拿锁并核对实际固件，静止检查通过后冻结当前角度。成功时返回 `hold_finished` 和目标角度。模式反馈只能表明控制器报告了 MOVE_MIT，不能证明每条命令均已执行或机械臂绝对静止。
+
+结束、异常或 Ctrl+C 时，程序停止继续发包、断开 CAN 并释放协作锁。该动作不等于失能、制动或急停。控制器可能继续执行最后的目标，退出后的姿态须由现场确认。

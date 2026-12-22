@@ -1,0 +1,106 @@
+"""不依赖物理设备或 SDK 的 NERO 测试替身。"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from vla_datacenter.drivers.arm import nero
+
+
+class Clock:
+    now = 1000.0
+
+    def time(self):
+        return self.now
+
+    monotonic = time
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeNero:
+    ARM_STATUS = SimpleNamespace(
+        ArmStatus=SimpleNamespace(NORMAL=0),
+        CtrlMode=SimpleNamespace(CAN_CTRL=1),
+        TeachingState=SimpleNamespace(DISABLED=0),
+        MotionStatus=SimpleNamespace(REACH_TARGET_POS_SUCCESSFULLY=0),
+        ModeFeedback=SimpleNamespace(MOVE_MIT=6, UNKNOWN=255),
+    )
+
+    def __init__(self):
+        self.clock = Clock()
+        self.connected = False
+        self.version = "1.11"
+        self.tx_drops = 0
+        self._ctx = SimpleNamespace(get_comm=lambda: self)
+        self.angles = [-0.31, 0.4, 0.7, 0.12, -0.5, 0.22, -0.14]
+        self.status = SimpleNamespace(
+            ctrl_mode=1,
+            arm_status=0,
+            err_code=0,
+            teach_status=0,
+            mode_feedback=1,
+            motion_status=0,
+        )
+        self.foc = [0x40] * 7
+        self.sent = []
+        self.reads = 0
+        self.auto_mit = True
+        self.group_delay = 0.0
+
+    def connect(self):
+        self.connected = True
+
+    def disconnect(self):
+        self.connected = False
+
+    def is_connected(self):
+        return self.connected
+
+    def has_comm_error(self):
+        return False
+
+    def get_firmware(self, **kwargs):
+        return {"software_version": self.version}
+
+    def get_config(self):
+        return {"joint_limits": {f"joint{i}": (-1.5, 1.5) for i in range(1, 8)}}
+
+    def get_arm_status(self):
+        self.reads += 1
+        return SimpleNamespace(msg=self.status, timestamp=self.clock.time())
+
+    @property
+    def _parser(self):
+        packet = SimpleNamespace(timestamp=self.clock.time())
+        return SimpleNamespace(
+            joint_12=packet,
+            joint_34=SimpleNamespace(timestamp=self.clock.time() - self.group_delay),
+            joint_56=packet,
+            joint_7=packet,
+        )
+
+    def get_joint_angles(self):
+        return SimpleNamespace(msg=self.angles, timestamp=self.clock.time())
+
+    def get_driver_states(self, j):
+        return SimpleNamespace(
+            msg=SimpleNamespace(foc_status_code=self.foc[j - 1]),
+            timestamp=self.clock.time(),
+        )
+
+    def move_mit(self, **command):
+        assert self.connected
+        self.sent.append(command)
+        if self.auto_mit:
+            self.status.mode_feedback = 6
+
+
+@pytest.fixture
+def robot(monkeypatch, tmp_path):
+    device = FakeNero()
+    monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(nero, "_create_robot", lambda *args: device)
+    monkeypatch.setattr(nero, "time", device.clock)
+    return device

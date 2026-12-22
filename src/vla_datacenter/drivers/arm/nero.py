@@ -1,0 +1,191 @@
+"""NERO 七轴机械臂。仅显式 open 时打开 CAN，不接管拖动模式或清除故障。"""
+
+import math
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+
+from .control import control_lock
+
+FIRMWARE = {"v111": "1.11", "v112": "1.12"}
+_PERIOD = 1 / 50
+_MAX_AGE = 0.15
+_GROUPS = ("joint_12", "joint_34", "joint_56", "joint_7")
+
+
+class ArmNotReady(RuntimeError):
+    """控制器或反馈不满足原位保持条件。"""
+
+
+@dataclass(frozen=True)
+class _Sample:
+    angles: tuple[float, ...]
+    status_time: float
+    angle_times: tuple[float, ...]
+    mit: bool
+
+
+def _create_robot(channel: str, firmware: str):
+    try:
+        import pyAgxArm as sdk
+    except ImportError as exc:
+        raise RuntimeError("缺少 UMI 的 pyAgxArm 或其依赖，请参阅 README") from exc
+
+    config = sdk.create_agx_arm_config(
+        robot=sdk.ArmModel.NERO,
+        firmeware_version=getattr(sdk.NeroFW, firmware.upper()),
+        interface="socketcan",
+        channel=channel,
+    )
+    robot = sdk.AgxArmFactory.create_arm(config)
+    robot.set_joint_limits_enabled(True)
+    return robot
+
+
+def _drift(a: _Sample, b: _Sample) -> float:
+    return max(abs(x - y) for x, y in zip(a.angles, b.angles, strict=True))
+
+
+class NeroArm:
+    def __init__(self, channel: str, *, firmware: str):
+        if firmware not in FIRMWARE:
+            raise ValueError("仅支持已核对的 NERO v111 和 v112 配置")
+        self.channel = channel
+        self.firmware = firmware
+        self._robot = None
+        self._resources = ExitStack()
+
+    def open(self) -> None:
+        if self._robot is not None:
+            raise RuntimeError("机械臂已连接")
+        with ExitStack() as stack:
+            stack.enter_context(control_lock(self.channel))
+            robot = _create_robot(self.channel, self.firmware)
+            stack.callback(robot.disconnect)
+            robot.connect()
+            self._resources = stack.pop_all()
+            self._robot = robot
+
+    def close(self) -> None:
+        self._robot = None
+        self._resources.close()
+
+    def _connected(self):
+        robot = self._robot
+        if robot is None or not robot.is_connected() or robot.has_comm_error():
+            raise ArmNotReady("机械臂未连接或 CAN 通信异常")
+        # UMI 的 SDK 在 ENOBUFS / ENETDOWN 时可能丢帧而不抛出异常。
+        drops = getattr(robot._ctx.get_comm(), "tx_drops", None)
+        if drops is None:
+            raise ArmNotReady("SDK 缺少丢帧计数，请使用 UMI amper 附带的 pyAgxArm")
+        if drops:
+            raise ArmNotReady("检测到 CAN 发送丢帧")
+        return robot
+
+    def _sample(self) -> _Sample | None:
+        robot = self._connected()
+        status = robot.get_arm_status()
+        # 此 SDK 的聚合读数会用 0 填充还未收到的组，时间戳也只取最后一组。
+        parts = [getattr(robot._parser, k, None) for k in _GROUPS]
+        states = [robot.get_driver_states(j) for j in range(1, 8)]
+        if status is None or any(m is None for m in (*parts, *states)):
+            return None
+        ts = status.timestamp
+        angle_times = tuple(m.timestamp for m in parts)
+        feedback = robot.get_joint_angles()
+        if feedback is None:
+            return None
+        q = tuple(feedback.msg)  # SDK 缓存会在下一次读取时原地更新
+        now = time.time()
+        for stamp in (ts, *angle_times, *(s.timestamp for s in states)):
+            if not 0 <= now - stamp <= _MAX_AGE:
+                raise ArmNotReady("CAN 反馈时间戳异常或已过期")
+        msg = status.msg
+        enums = robot.ARM_STATUS
+        if (
+            msg.arm_status != enums.ArmStatus.NORMAL
+            or msg.err_code != 0
+            or msg.ctrl_mode != enums.CtrlMode.CAN_CTRL
+            or msg.teach_status != enums.TeachingState.DISABLED
+            or msg.mode_feedback == enums.ModeFeedback.UNKNOWN
+        ):
+            raise ArmNotReady("控制器异常、处于示教模式或未交给 CAN 控制")
+        if (
+            msg.mode_feedback != enums.ModeFeedback.MOVE_MIT
+            and msg.motion_status != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
+        ):
+            raise ArmNotReady("控制器上一个运动目标尚未到位")
+        if len(q) != 7:
+            raise ArmNotReady("未收到完整七轴角度")
+        limits = robot.get_config()["joint_limits"]
+        for j, (angle, state) in enumerate(zip(q, states, strict=True), 1):
+            # 低速状态的 bit 6 为使能位，其余位均为异常标记。
+            if state.msg.foc_status_code != 0x40:
+                raise ArmNotReady(f"关节 {j} 未使能或驱动器报告故障")
+            lo, hi = limits[f"joint{j}"]
+            if j == 6:
+                hi = min(hi, math.radians(50))  # 与现场 follower_mit 一致
+            if not math.isfinite(angle) or not lo <= angle <= hi:
+                raise ArmNotReady(f"关节 {j} 角度无效或越界")
+        return _Sample(
+            q, ts, angle_times, msg.mode_feedback == enums.ModeFeedback.MOVE_MIT
+        )
+
+    def _stationary_sample(self) -> _Sample:
+        deadline = time.monotonic() + 2.0
+        first = None
+        while time.monotonic() < deadline:
+            current = self._sample()
+            if current is None:
+                if first is not None:
+                    raise ArmNotReady("关节反馈中断")
+            elif first is None:
+                first = current
+                started = time.monotonic()
+            elif _drift(current, first) > math.radians(0.5):
+                raise ArmNotReady("接管前检测到关节移动")
+            elif time.monotonic() - started >= 0.2 and all(
+                new > old for new, old in zip(current.angle_times, first.angle_times)
+            ):
+                return current
+            time.sleep(_PERIOD)
+        raise ArmNotReady("等待完整、持续的七轴反馈超时")
+
+    def check_control(self) -> tuple[float, ...]:
+        """已持锁时仅检查已有的 CAN 控制状态与反馈，不发运动指令。"""
+        return self._stationary_sample().angles
+
+    def hold_current(self, duration_s: float = 1.0) -> tuple[float, ...]:
+        """冻结一次静止姿态，在给定时间内以 50 Hz 重发七轴 MIT 目标。"""
+        if not math.isfinite(duration_s) or duration_s < 0.2:
+            raise ValueError("保持时间至少 0.2 秒，以便验证 MOVE_MIT 反馈")
+        robot = self._connected()
+        version = robot.get_firmware(timeout=1.0, min_interval=0.0)
+        if not version or version.get("software_version") != FIRMWARE[self.firmware]:
+            raise ArmNotReady("实际固件版本未知或与指定的驱动配置不一致")
+        target = self._stationary_sample()
+        start = time.monotonic()
+        end = start + duration_s
+        confirmed = False
+        first_cycle_sent = None
+        while True:
+            sample = self._sample()
+            if sample is None or _drift(sample, target) > math.radians(5):
+                raise ArmNotReady("关节反馈中断或偏离初始姿态超过 5 度")
+            now = time.monotonic()
+            if first_cycle_sent is not None and sample.status_time > first_cycle_sent:
+                if confirmed and not sample.mit:
+                    raise ArmNotReady("控制器已退出 MOVE_MIT")
+                confirmed = sample.mit
+            if (now - start >= 0.15 or now >= end) and not confirmed:
+                raise ArmNotReady("未收到新的 MOVE_MIT 状态反馈")
+            if now >= end:
+                return target.angles
+            for j, angle in enumerate(target.angles, 1):
+                robot.move_mit(
+                    joint_index=j, p_des=angle, v_des=0.0, kp=10.0, kd=0.8, t_ff=0.0
+                )
+            if first_cycle_sent is None:
+                first_cycle_sent = time.time()
+            self._connected()
+            time.sleep(max(0, min(end, now + _PERIOD) - time.monotonic()))

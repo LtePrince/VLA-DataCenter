@@ -1,0 +1,101 @@
+"""Exercise Nero's actual CAN codec with an in-memory controller only."""
+
+import math
+import struct
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pytest
+
+_CHANNEL = "vla_test"
+_DEGREES = (5, -10, 15, 20, -25, 30, -35)
+
+
+def _feedback():
+    # v1.11 / v1.12, CAN control, normal, MIT, idle, no faults.
+    yield 0x2A1, bytes.fromhex("01 00 06 00 00 00 00 00")
+    # Joint feedback uses signed big-endian millidegrees.
+    angles = [angle * 1000 for angle in _DEGREES] + [0]
+    for i, can_id in enumerate((0x2A5, 0x2A6, 0x2A7, 0x2A9)):
+        yield can_id, struct.pack(">ii", angles[2 * i], angles[2 * i + 1])
+    for can_id in range(0x261, 0x268):
+        yield can_id, bytes.fromhex("01 e0 00 19 19 40 00 00")  # enabled
+
+
+def _controller(can, peer, stop, minor):
+    """Refresh all feedback until close, then drain the last cycle of commands."""
+    feedback = [
+        can.Message(arbitration_id=i, data=payload, is_extended_id=False)
+        for i, payload in _feedback()
+    ]
+    version = can.Message(
+        arbitration_id=0x4AF,
+        data=bytes([0, 0, 0, 0, 0, 0, 1, minor]),
+        is_extended_id=False,
+    )
+    commands = []
+    while True:
+        done = stop.is_set()
+        while (msg := peer.recv(timeout=0)) is not None:
+            if msg.arbitration_id == 0x4AF:
+                peer.send(version)
+            commands.append((msg.arbitration_id, bytes(msg.data)))
+        if done:
+            return commands
+        for frame in feedback:
+            peer.send(frame)
+        stop.wait(0.01)
+
+
+@pytest.mark.parametrize("minor", [11, 12])
+def test_hold_current_nero_virtual_can(monkeypatch, tmp_path, minor):
+    can = pytest.importorskip("can")
+    from can.interfaces.virtual import VirtualBus
+
+    def virtual_bus(*, interface, channel, **kwargs):
+        if interface != "virtual" or channel != _CHANNEL:
+            pytest.fail("The integration test permits only the private virtual bus")
+        return VirtualBus(channel=channel, **kwargs)
+
+    monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(can, "Bus", virtual_bus)
+    monkeypatch.setattr(can.interface, "Bus", virtual_bus)
+
+    sdk = pytest.importorskip("pyAgxArm")
+    original_config = sdk.create_agx_arm_config
+
+    def virtual_config(*args, **kwargs):
+        kwargs["interface"] = "virtual"
+        return original_config(*args, **kwargs)
+
+    monkeypatch.setattr(sdk, "create_agx_arm_config", virtual_config)
+
+    from vla_datacenter.drivers.arm.nero import NeroArm
+
+    arm = NeroArm(_CHANNEL, firmware=f"v1{minor}")
+    stop = Event()
+    with VirtualBus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
+        controller = pool.submit(_controller, can, peer, stop, minor)
+        try:
+            arm.open()
+            target = arm.hold_current(duration_s=0.2)
+        finally:
+            stop.set()
+            arm.close()
+        commands = controller.result()
+
+    assert commands[0][0] == 0x4AF  # Firmware request precedes any motion command.
+    expected = tuple(math.radians(angle) for angle in _DEGREES)
+    assert target == pytest.approx(expected)
+    modes = [data for cid, data in commands if cid == 0x151]
+    assert modes
+    assert all(data[0:2] == b"\x01\x06" and data[3] == 0xAD for data in modes)
+    holds = [(cid, data) for cid, data in commands if cid not in (0x151, 0x4AF)]
+    assert len(holds) >= 14
+    assert [cid for cid, _ in holds] == list(range(0x15A, 0x161)) * (len(holds) // 7)
+    for cid, payload in holds:
+        # 16-bit position reference over [-12.5, 12.5] rad, truncated by the SDK.
+        ref = int.from_bytes(payload[:2], "big") * 25 / 65535 - 12.5
+        assert ref == pytest.approx(expected[cid - 0x15A], abs=25 / 65535)
+        # Four 12-bit fields for v_des=0, kp=10, kd=0.8 and t_ff=0.
+        assert payload[2:] == bytes.fromhex("7f f0 51 94 77 ff")

@@ -1,0 +1,46 @@
+# VLA-DataCenter
+
+机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。HTTP 服务只提供健康检查和文档。机械臂控制由本地 CLI 显式发起。
+
+## 启动
+
+在本目录使用 uv 和 Python 3.12。命令行入口 `vla-datacenter` 和 `python -m vla_datacenter` 调用相同的参数解析和运行逻辑。
+
+```sh
+uv sync --locked --inexact
+uv run vla-datacenter --help
+uv run python -m vla_datacenter --version
+uv run vla-datacenter serve --reload
+```
+
+默认监听 `127.0.0.1:8000`。可访问 [健康检查](http://127.0.0.1:8000/health)、[Swagger UI](http://127.0.0.1:8000/docs) 和 [OpenAPI](http://127.0.0.1:8000/openapi.json)。启动服务不会加载机械臂 SDK 或打开设备。
+
+## 机械臂 CLI
+
+使用同级 `umi` 仓库 `amper` 分支所带的 pyAgxArm。此版本含 CAN 丢帧统计，按需安装到当前项目的 `.venv`。它是本地可选依赖，未写入通用锁文件。同步环境时使用 `--inexact` 保留已额外安装的 SDK。
+
+```sh
+uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/pyAgxArm
+uv run vla-datacenter arm check --help
+uv run vla-datacenter arm hold --help
+```
+
+- `arm check` 尝试获取指定 CAN 通道的协作锁，检查控制器状态和七轴反馈，随后释放。不会发送运动指令。
+- `arm hold` 需要完整的 `--execute` 才能发送实际的 MIT 保持指令。它会重新获取锁、核对固件，并固定当前测得的七个关节角作为目标。
+
+真机命令和使用边界见 [机械臂测试说明](test/README.md)。当前只在模拟驱动和虚拟 CAN 上验证。程序不负责上电使能、控制权强制切换、失能或急停。
+
+## 项目文档
+
+- [业务功能与流程](docs/design/features.md) 说明设备、采集和管理业务的现状与边界。
+- [代码架构与接口](docs/implement/architecture.md) 说明 CLI、运行流程、相机工厂、驱动和 HTTP 接口之间的关系。
+
+## 验证
+
+```sh
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q -rs
+```
+
+测试放在 `test/`。所有自动测试都使用模拟驱动或内存 CAN 总线。没有安装 SDK 时，pytest 会跳过虚拟 CAN 集成测试。
