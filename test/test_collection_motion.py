@@ -106,7 +106,7 @@ def test_configured_firmware_snapshot_and_smooth_home(rig):
     pair.open()
     assert not left.sent and not right.sent
     assert [call.args for call in nero._create_robot.call_args_list] == [
-        (CHANNELS["left"], "v112"),
+        (CHANNELS["left"], "v121"),
         (CHANNELS["right"], "v111"),
     ]
     right.angles[0] = 0.01
@@ -174,7 +174,7 @@ def test_fault_or_drop_stops_without_more_frames(rig):
 
     def fail(**cmd):
         send(**cmd)
-        left.tx_drops = 1
+        left.send_bus.failed = True
 
     left.move_mit = fail
     with pytest.raises(ArmNotReady, match="丢帧"):
@@ -507,7 +507,7 @@ def test_home_profile_limits(degrees):
         ({}, "缺少 software_version"),
         ({"software_version": "unknown"}, "固件版本格式错误"),
         ({"software_version": "1.10"}, "不支持固件 1.10"),
-        ({"software_version": "1.11"}, "实测固件 1.11 需要 v111，当前配置为 v112"),
+        ({"software_version": "1.11"}, "实测固件 1.11 需要 v111，当前配置为 v121"),
     ],
 )
 def test_bad_left_version_aborts_before_right_connection(rig, reply, message):
@@ -515,7 +515,7 @@ def test_bad_left_version_aborts_before_right_connection(rig, reply, message):
     left.get_firmware = Mock(return_value=reply)
     with pytest.raises(ArmNotReady, match=message):
         pair.open()
-    nero._create_robot.assert_called_once_with(CHANNELS["left"], "v112")
+    nero._create_robot.assert_called_once_with(CHANNELS["left"], "v121")
     assert not left.connected and not right.connected
     assert not left.sent and not right.sent
     for channel in CHANNELS.values():

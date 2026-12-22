@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vla_datacenter.drivers.gripper import AgxGripper
 
 FIRMWARE = get_args(SDKProfile)
-# UMI pyAgxArm 的 NERO 角度限位。J6 正向上限采用现场 follower_mit 的 50°。
+# NERO 现场角度限位。J6 正向上限为 50°。
 LIMITS_DEG = (
     (-155, 155),
     (-100, 100),
@@ -35,17 +35,43 @@ def _create_robot(channel: str, firmware: str):
     try:
         import pyAgxArm as sdk
     except ImportError as exc:
-        raise RuntimeError("缺少 UMI 的 pyAgxArm 或其依赖，请参阅 README") from exc
+        raise RuntimeError("缺少 pyAgxArm，请安装 requirements-arm.txt") from exc
 
+    profile = getattr(sdk.NeroFW, firmware.upper(), None)
+    if profile is None:
+        raise ArmNotReady(f"pyAgxArm 缺少 {firmware}，请按 requirements-arm.txt 安装")
     config = sdk.create_agx_arm_config(
         robot=sdk.ArmModel.NERO,
-        firmeware_version=getattr(sdk.NeroFW, firmware.upper()),
+        firmeware_version=profile,
         interface="socketcan",
         channel=channel,
     )
     robot = sdk.AgxArmFactory.create_arm(config)
     robot.set_joint_limits_enabled(True)
     return robot
+
+
+class _GuardedSender:
+    """按连接记住首个发送失败，防止 SDK 收到新反馈后清掉 last_error。"""
+
+    def __init__(self, bus):
+        if not callable(getattr(bus, "send", None)):
+            raise ArmNotReady("SDK 缺少 CAN 发送接口，无法监测丢帧")
+        self._bus = bus
+        self.failed = False
+
+    def send(self, msg, timeout=None):
+        if self.failed:
+            raise ArmNotReady("检测到 CAN 发送丢帧，已停止发送")
+        try:
+            self._bus.send(msg, timeout)
+        except Exception:
+            # 官方 SDK 可能吞掉 ENOBUFS / ENETDOWN，后续帧也必须停止。
+            self.failed = True
+            raise
+
+    def shutdown(self):
+        self._bus.shutdown()
 
 
 def _drift(a: ArmSample, b: ArmSample) -> float:
@@ -55,7 +81,7 @@ def _drift(a: ArmSample, b: ArmSample) -> float:
 class NeroArm:
     def __init__(self, channel: str, *, firmware: str):
         if firmware not in FIRMWARE:
-            raise ValueError("仅支持已核对的 NERO v111 和 v112 配置")
+            raise ValueError(f"不支持的 NERO 驱动配置 {firmware}")
         self.channel = channel
         self.firmware = firmware
         self._robot = None
@@ -74,6 +100,8 @@ class NeroArm:
             robot = _create_robot(self.channel, self.firmware)
             stack.callback(robot.disconnect)
             robot.connect()
+            comm = robot._ctx.get_comm()
+            comm.send_bus = _GuardedSender(getattr(comm, "send_bus", None))
             self._resources = stack.pop_all()
             self._robot = robot
 
@@ -83,14 +111,15 @@ class NeroArm:
 
     def _connected(self):
         robot = self._robot
-        if robot is None or not robot.is_connected() or robot.has_comm_error():
+        if robot is None or not robot.is_connected():
             raise ArmNotReady("机械臂未连接或 CAN 通信异常")
-        # UMI 的 SDK 在 ENOBUFS / ENETDOWN 时可能丢帧而不抛出异常。
-        drops = getattr(robot._ctx.get_comm(), "tx_drops", None)
-        if drops is None:
-            raise ArmNotReady("SDK 缺少丢帧计数，请使用 UMI amper 附带的 pyAgxArm")
-        if drops:
+        sender = getattr(robot._ctx.get_comm(), "send_bus", None)
+        if not isinstance(sender, _GuardedSender):
+            raise ArmNotReady("CAN 发送丢帧监测失效")
+        if sender.failed:
             raise ArmNotReady("检测到 CAN 发送丢帧")
+        if robot.has_comm_error():
+            raise ArmNotReady("CAN 通信异常")
         return robot
 
     def poll(self) -> ArmSample | None:

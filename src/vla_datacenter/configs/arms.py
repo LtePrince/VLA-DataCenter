@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 Side = Literal["left", "right"]
-SDKProfile = Literal["v111", "v112"]
+SDKProfile = Literal["v111", "v112", "v120", "v121"]
 
 
 def validate_channel(channel: str) -> None:
@@ -28,13 +28,19 @@ def sdk_profile_for(version: str) -> SDKProfile:
         r"[1-9][0-9]{0,2}\.([0-9]{2}|[1-9][0-9]{2})", version
     ):
         raise ValueError(f"固件版本格式错误 {version!r}，应为字符串，如 1.23")
-    major, minor = map(int, version.split("."))
-    if max(major, minor) > 255:
+    major, minor = version.split(".")
+    if max(int(major), int(minor)) > 255:
         raise ValueError(f"固件版本超出 SDK 字段范围 {version}")
-    if (major, minor) == (1, 11):
-        return "v111"
-    if (major, minor) >= (1, 12):
+    # 与 SDK resolve_firmware_profile 一致，小数点后前两位为次版本，其余为补丁号。
+    release = int(major), int(minor[:2])
+    if release >= (1, 21):
+        return "v121"
+    if release >= (1, 20):
+        return "v120"
+    if release >= (1, 12):
         return "v112"
+    if release == (1, 11):
+        return "v111"
     raise ValueError(f"不支持固件 {version}，需要 NERO 1.11 或以上版本")
 
 

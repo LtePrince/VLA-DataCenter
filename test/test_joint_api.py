@@ -63,13 +63,13 @@ def _angles(emit):
         emit(identifier, struct.pack(">ii", degrees * 1000, -(degrees + 1) * 1000))
 
 
-@pytest.mark.parametrize(("side", "sdk_profile"), [("left", "v112"), ("right", "v111")])
+@pytest.mark.parametrize(("side", "sdk_profile"), [("left", "v121"), ("right", "v111")])
 def test_read_joints_during_control(reader, side, sdk_profile, monkeypatch):
-    from pyAgxArm.protocols.can_protocol.drivers.nero.versions import v111, v112
+    from pyAgxArm.protocols.can_protocol.drivers.nero.versions import v111, v121
 
-    version = {"v111": v111, "v112": v112}[sdk_profile]
-    parser = Mock(wraps=version.Parser)
-    monkeypatch.setattr(version, "Parser", parser)
+    driver = {"v111": v111.Driver, "v121": v121.Driver}[sdk_profile]
+    parser = Mock(wraps=driver._Parser)
+    monkeypatch.setattr(driver, "_Parser", parser)
     client, factory, emit = reader
     channel = f"can_nero_{side}"
     with control_lock(channel):
@@ -104,6 +104,15 @@ def test_read_joints_during_control(reader, side, sdk_profile, monkeypatch):
     _angles(emit)
     released = client.get(f"/api/arms/{side}/joints").json()
     assert released["lock_held"] is False and released["lock_pid"] is None
+
+
+def test_left_v121_reports_observed_move_j(reader):
+    client, _, emit = reader
+    # 旧程序跟随时实测的左臂状态帧。按反馈值展示，不能将指令模式当作确认。
+    emit(0x2A1, bytes.fromhex("01 00 01 00 00 00 00 00"))
+    _angles(emit)
+    data = client.get("/api/arms/left/joints").json()
+    assert (data["control_mode"], data["mode_feedback"]) == ("CAN_CTRL", "MOVE_J")
 
 
 def test_optional_feedback_not_fabricated(reader, tmp_path):

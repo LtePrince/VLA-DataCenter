@@ -163,7 +163,9 @@ def read_feedback(channel: str, sdk_profile: SDKProfile) -> Feedback:
 
         parser = create_parser(sdk_profile)
     except ImportError as exc:
-        raise FeedbackUnavailable("请安装 UMI 版 pyAgxArm 和 python-can") from exc
+        raise FeedbackUnavailable(
+            f"请按 requirements-arm.txt 安装 pyAgxArm（{sdk_profile}）和 python-can"
+        ) from exc
 
     try:
         with can.Bus(

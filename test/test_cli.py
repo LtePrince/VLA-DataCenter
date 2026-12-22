@@ -45,7 +45,7 @@ def arm_commands(monkeypatch):
     return commands
 
 
-@pytest.mark.parametrize(("side", "profile"), [("left", "v112"), ("right", "v111")])
+@pytest.mark.parametrize(("side", "profile"), [("left", "v121"), ("right", "v111")])
 def test_arm_side_uses_configured_channel_and_profile(
     side, profile, arm_commands, monkeypatch, capsys
 ):
@@ -65,14 +65,14 @@ def test_arm_side_uses_configured_channel_and_profile(
 @pytest.mark.parametrize(
     "args",
     [
-        ["check", "--side", "left", "--channel", "can0", "--firmware", "v112"],
+        ["check", "--side", "left", "--channel", "can0", "--firmware", "v121"],
         ["check", "--side", "right", "--firmware", "v111"],
         ["check", "--side", "both"],
         ["check", "--channel", "can0"],
-        ["check", "--firmware", "v112"],
+        ["check", "--firmware", "v121"],
         ["hold", "--side", "left"],
         ["hold", "--side", "right", "--exec"],
-        ["hold", "--side", "left", "--firmware", "v112", "--execute"],
+        ["hold", "--side", "left", "--firmware", "v121", "--execute"],
     ],
 )
 def test_arm_rejects_ambiguous_or_incomplete_args(args, arm_commands):

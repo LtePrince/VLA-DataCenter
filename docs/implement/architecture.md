@@ -54,7 +54,7 @@ src/vla_datacenter/
 
 [configs/arms.py](../../src/vla_datacenter/configs/arms.py) 用 Python 的 `tomllib` 读取 [left_arm.toml](../../configs/left_arm.toml) 与 [right_arm.toml](../../configs/right_arm.toml)。优先使用 `VLA_CONFIG_DIR`。源码和可编辑安装默认从项目根目录的 `configs/` 加载，wheel 安装后从 Python 安装前缀下的 `share/vla-datacenter/configs/` 加载。配置缺失、通道重复、键名或类型错误会在初始化阶段报错，禁止回退到其他通道。加载配置不会连接硬件。
 
-`get_arms()` 在进程内缓存只读的 `left`、`right` 映射。每个 `ArmConfig` 包含通道、固件版本和计算得到的 SDK 驱动。按照现场 UMI 版 pyAgxArm 1.0.0 的 `NeroFW` 规则，`sdk_profile_for()` 分别比较主次版本整数，1.11 对应 `v111`，1.12 及以上对应 `v112`。本项目尚未接入 1.10 及以下固件的 DEFAULT 驱动。
+`get_arms()` 在进程内缓存只读的 `left`、`right` 映射。每个 `ArmConfig` 包含通道、固件版本和计算得到的 SDK 驱动。为保持配置加载独立于 SDK，`sdk_profile_for()` 按官方 `resolve_firmware_profile` 的 NERO 规则映射。小数点后前两位为次版本，其余为补丁号。1.11 对应 `v111`，1.12 到 1.19 对应 `v112`，1.20 对应 `v120`，1.21 及以上对应 `v121`。本项目尚未接入 1.10 及以下固件的 DEFAULT 驱动。
 
 关节反馈和电机参数使用该侧的通道和解析器。采集台观察锁、保存 HOME 时检查空闲、双臂初始化时获取锁也都使用配置中的通道。CLI 可以指定 `--side`，或手动传入 `--channel` 和 `--firmware`。后者使用 SDK 驱动名。双臂控制和单臂保持均通过 `NeroArm.verify_firmware()` 核对实测版本所属驱动，兼容范围内的小版本变化不会触发重新连接。应答缺失、格式异常、固件过旧或驱动不匹配时终止本次操作。
 
@@ -90,7 +90,7 @@ def read_once(kind, builders):
 
 `GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，2080 配置中分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
 
-[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，通过 [codec.py](../../src/vla_datacenter/drivers/arm/codec.py) 按每侧的 `sdk_profile` 创建 `v111` 或 `v112` 解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
+[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入官方 pyAgxArm，通过 [codec.py](../../src/vla_datacenter/drivers/arm/codec.py) 按每侧的 `sdk_profile` 取出驱动类的 `_Parser`，只调用协议解码。`v120` 与 `v121` 继承 `v112` 的解析器，缺少指定驱动时直接报错。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
 
 同一接收窗口还收集法兰反馈 `0x2A2`（X、Y）、`0x2A3`（Z、Rx）和 `0x2A4`（Ry、Rz）。SDK 将位置从微米换算为米，角度从千分之一度换算为弧度。三帧均有效且未超过 150 ms 后按 SDK 的 `get_flange_pose` 顺序组装，调用 `Validator.is_pose6` 检查角度范围。任一帧缺失、过期或姿态校验失败时，两个位姿字段同时为 `null`，不影响关节角度的可用性。
 
@@ -115,7 +115,7 @@ def read_once(kind, builders):
 
 `POST /api/arms/{side}/parameters` 与关节反馈共用左右臂映射，不接受查询参数、请求体或跨源浏览器调用。[运行层](../../src/vla_datacenter/runtime/parameters.py) 在单个服务进程内按臂限制并发和频率。每臂同一时间最多一轮，两次开始至少间隔 1 秒。重复请求直接返回 429，不排队。这里的互斥仅用于参数读取，不涉及 CAN 控制权文件锁。
 
-[电机参数驱动](../../src/vla_datacenter/drivers/arm/parameters.py) 通过临时 SocketCAN 套接字按顺序发出最多 16 帧。仅允许 UMI 版 NERO SDK 的两种查询。
+[电机参数驱动](../../src/vla_datacenter/drivers/arm/parameters.py) 通过临时 SocketCAN 套接字按顺序发出最多 16 帧。仅允许 NERO SDK 的两种查询。
 
 - `0x472` 逐轴查询角度与速度上限、加速度上限，按关节索引匹配 `0x473` 和 `0x47C`。
 - `0x477` 查询法兰参数及碰撞等级，匹配 `0x478` 和 `0x47B`。设置、周期反馈和负载使能均关闭，载荷与 SDK 默认查询逐字节比对测试。
@@ -132,11 +132,11 @@ def read_once(kind, builders):
 
 ## NERO 控制流程
 
-[运行层](../../src/vla_datacenter/runtime/arm.py) 为每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。驱动参考本地 `umi` 的 `amper` 分支（`ecf27254`），使用其 `software/deployment/adapters/stellar/oversea/third_party/pyAgxArm`。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
+[运行层](../../src/vla_datacenter/runtime/arm.py) 为每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
 
 1. [控制锁](../../src/vla_datacenter/drivers/arm/control.py) 使用与 UMI 的 `oversea/hw_lock.py` 相同的 Linux `flock`、文件名和持有者字段。默认路径为 `/tmp/stellar_locks/<channel>.lock`，可通过 `STELLAR_LOCK_DIR` 配置。锁忙时在创建 SDK 对象前退出。断开后关闭锁文件描述符，保留文件。
-2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。通过 `_ctx` 读取现场 SDK 的 `tx_drops` 计数。更换 SDK 时需复核这两个内部接口。
-3. `arm hold` 由 `--execute` 显式触发。查询固件并确认与选定驱动兼容后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。SDK 随指令选择 MIT 模式。控制目标始终使用同一姿态，不跟随之后的测量漂移。
+2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。每条连接在 `_ctx.get_comm().send_bus` 包装一层 `_GuardedSender`，记录发送失败并拦截后续帧，直到断开。这样即使 SDK 忽略 `ENOBUFS`、`ENETDOWN` 并在接收后清空 `last_error`，发送失败也不会丢失。
+3. `arm hold` 由 `--execute` 显式触发。查询固件并确认与选定驱动兼容后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。SDK 随指令选择 MIT 模式。当前官方 SDK 在 100 ms 内抑制相同的 `0x151` 模式帧，七轴目标帧 `0x15A–0x160` 仍逐周期发送。`v121` 保留各关节目标速度符号，当前指令的目标速度均为零。控制目标始终使用同一姿态，不跟随之后的测量漂移。
 4. 首轮七轴发送完成后要求更新的状态帧确认 `ModeFeedback.MOVE_MIT`。故障、丢帧、反馈中断、超出偏差或退出 MIT 模式都会终止发送。正常和异常退出均断开并释放锁。这里没有自动清错、使能、失能、回 HOME、退出拖动模式或夹爪命令。
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。

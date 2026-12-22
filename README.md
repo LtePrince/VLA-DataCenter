@@ -17,10 +17,10 @@ uv run vla-datacenter serve --reload
 
 ## 机械臂依赖
 
-使用同级 `umi` 仓库 `amper` 分支所带的 pyAgxArm。此版本含 CAN 丢帧统计，按需安装到当前项目的 `.venv`。它是本地可选依赖，未写入通用锁文件。同步环境时使用 `--inexact` 保留已额外安装的 SDK。
+[requirements-arm.txt](requirements-arm.txt) 将官方 pyAgxArm 固定在 [d90e234](https://github.com/agilexrobotics/pyAgxArm/tree/d90e234ba8e408cfa964b38aa9120b3131fc9f85)。它和旧版 SDK 的包版本号均为 1.0.0。首次安装或从旧版迁移时，在本项目的 `.venv` 中执行下列命令。后续同步环境时用 `--inexact` 保留硬件依赖。
 
 ```sh
-uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/pyAgxArm 'python-can>=4.3,<5'
+uv pip install --reinstall-package pyagxarm -r requirements-arm.txt
 ```
 
 ## 左右臂配置
@@ -29,10 +29,10 @@ uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/p
 
 | 机械臂 | 配置文件 | CAN 通道 | 实测固件 | SDK 驱动 |
 | --- | --- | --- | --- | --- |
-| 左臂（从臂） | [left_arm.toml](configs/left_arm.toml) | `can_nero_left` | 1.23 | `v112` |
+| 左臂（从臂） | [left_arm.toml](configs/left_arm.toml) | `can_nero_left` | 1.23 | `v121` |
 | 右臂（主臂） | [right_arm.toml](configs/right_arm.toml) | `can_nero_right` | 1.11 | `v111` |
 
-表中使用现场 UMI 版 pyAgxArm 1.0.0 的驱动名。它把 1.12 及以上固件归入 `v112`。[新版 SDK 固件表](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/firmware_reference.md) 对 1.21 及以上指定 `v121`，现场 SDK 没有这个选项。读取固件和关节成功后，仍需独立验证运动模式切换。
+根据[官方固件表](https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/nero/firmware_reference.md)，1.21 及以上使用 `v121`，1.20 使用 `v120`。两臂共用 SDK，按各自固件创建独立驱动。更换 SDK 不会刷写机械臂固件。运动模式仍以控制器的新反馈为准。
 
 回 HOME、影子模式和原位保持在发送运动指令前还会读取设备固件，核对驱动兼容性。修改文件后重启服务生效。其他机器可通过 `VLA_CONFIG_DIR` 指向另一份包含两个同名 TOML 文件的配置目录。查看当前配置无需打开设备。
 

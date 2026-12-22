@@ -13,7 +13,7 @@ def test_independent_arms_open_lazily(robot, monkeypatch, tmp_path):
     peer = type(robot)()
     create_robot = Mock(side_effect=[robot, peer])
     monkeypatch.setattr(nero, "_create_robot", create_robot)
-    left = create_arm("sim_left", firmware="v112")
+    left = create_arm("sim_left", firmware="v121")
     right = create_arm("sim_right", firmware="v111")
     assert isinstance(left, Arm) and isinstance(right, Arm)
     assert left is not right
@@ -26,7 +26,7 @@ def test_independent_arms_open_lazily(robot, monkeypatch, tmp_path):
         right.open()
         try:
             assert create_robot.call_args_list == [
-                call("sim_left", "v112"),
+                call("sim_left", "v121"),
                 call("sim_right", "v111"),
             ]
             assert isinstance(left.sample(), ArmSample)

@@ -1,5 +1,6 @@
 """Exercise Nero's actual CAN codec with an in-memory controller only."""
 
+import errno
 import math
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -54,10 +55,8 @@ def _controller(can, peer, stop, minor, accept_mit=True):
         stop.wait(0.01)
 
 
-@pytest.mark.parametrize(
-    ("minor", "profile"), [(11, "v111"), (12, "v112"), (23, "v112")]
-)
-def test_hold_current_nero_virtual_can(monkeypatch, tmp_path, minor, profile):
+@pytest.fixture
+def virtual_sdk(monkeypatch, tmp_path):
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
 
@@ -78,15 +77,55 @@ def test_hold_current_nero_virtual_can(monkeypatch, tmp_path, minor, profile):
         return original_config(*args, **kwargs)
 
     monkeypatch.setattr(sdk, "create_agx_arm_config", virtual_config)
+    return sdk, can, VirtualBus
 
+
+@pytest.mark.parametrize("code", [errno.ENOBUFS, errno.ENETDOWN])
+def test_sdk_cannot_hide_send_failure(virtual_sdk, monkeypatch, code):
+    from vla_datacenter.drivers.arm.nero import ArmNotReady, NeroArm
+
+    _, can, virtual_bus = virtual_sdk
+    attempted = []
+
+    def fail_once(self, msg, timeout=None):
+        attempted.append(msg.arbitration_id)
+        if len(attempted) == 1:
+            raise can.CanOperationError("send failed", error_code=code)
+
+    monkeypatch.setattr(virtual_bus, "send", fail_once)
+    arm = NeroArm(_CHANNEL, firmware="v121")
+    try:
+        arm.open()
+        comm = arm._robot._ctx.get_comm()
+        frame = can.Message(arbitration_id=0x151, is_extended_id=False)
+        comm.send(frame)  # SDK 将这两类错误视为可恢复。
+        comm.last_error = None  # 收到下一帧时 SDK 会清空错误。
+        with pytest.raises(ArmNotReady, match="丢帧"):
+            arm.poll()
+        with pytest.raises(ArmNotReady, match="丢帧"):
+            comm.send(frame)
+        assert attempted == [0x151]
+    finally:
+        arm.close()
+
+
+@pytest.mark.parametrize(
+    ("minor", "profile"), [(11, "v111"), (12, "v112"), (20, "v120"), (23, "v121")]
+)
+def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
     from vla_datacenter.drivers.arm.nero import NeroArm
 
+    sdk, can, VirtualBus = virtual_sdk
     arm = NeroArm(_CHANNEL, firmware=profile)
     stop = Event()
     with VirtualBus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
         controller = pool.submit(_controller, can, peer, stop, minor)
         try:
             arm.open()
+            assert type(arm._robot).__module__.endswith(f".{profile}.driver")
+            assert (
+                sdk.resolve_firmware_profile(sdk.ArmModel.NERO, f"1.{minor}") == profile
+            )
             target = arm.hold_current(duration_s=0.2)
         finally:
             stop.set()

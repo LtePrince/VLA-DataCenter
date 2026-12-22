@@ -143,7 +143,9 @@ def read_parameters(channel: str, sdk_profile: SDKProfile) -> MotorParameters:
 
         parser = create_parser(sdk_profile)
     except ImportError as exc:
-        raise ParameterUnavailable("请安装 UMI 版 pyAgxArm 和 python-can") from exc
+        raise ParameterUnavailable(
+            f"请按 requirements-arm.txt 安装 pyAgxArm（{sdk_profile}）和 python-can"
+        ) from exc
 
     try:
         with can.Bus(

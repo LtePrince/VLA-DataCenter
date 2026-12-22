@@ -19,19 +19,29 @@ def test_2080_defaults_outside_working_directory(tmp_path, monkeypatch):
     arms = get_arms()
     assert arms["left"] == ArmConfig("can_nero_left", "1.23")
     assert arms["right"] == ArmConfig("can_nero_right", "1.11")
-    assert arms["left"].sdk_profile == "v112"
+    assert arms["left"].sdk_profile == "v121"
     assert arms["right"].sdk_profile == "v111"
 
 
 @pytest.mark.parametrize(
     ("version", "profile"),
-    [("1.11", "v111"), ("1.12", "v112"), ("1.23", "v112"), ("1.100", "v112")],
+    [
+        ("1.11", "v111"),
+        ("1.12", "v112"),
+        ("1.19", "v112"),
+        ("1.20", "v120"),
+        ("1.201", "v120"),
+        ("1.21", "v121"),
+        ("1.23", "v121"),
+    ],
 )
 def test_nero_profile_ranges(version, profile):
     assert sdk_profile_for(version) == profile
 
 
-@pytest.mark.parametrize("version", [None, 1.23, "", "1.9", "1.10", "1.11x", "1.256"])
+@pytest.mark.parametrize(
+    "version", [None, 1.23, "", "1.9", "1.10", "1.11x", "1.100", "1.256"]
+)
 def test_unknown_or_invalid_firmware(version):
     with pytest.raises(ValueError):
         sdk_profile_for(version)
@@ -79,7 +89,7 @@ def test_runtime_uses_one_snapshot_for_feedback_queries_and_locks(
 ):
     arms = get_arms()
     assert arms["left"].sdk_profile == "v111"
-    assert arms["right"].sdk_profile == "v112"
+    assert arms["right"].sdk_profile == "v121"
     with pytest.raises(TypeError):
         arms["left"] = arms["right"]
     runtime = CollectionRuntime()

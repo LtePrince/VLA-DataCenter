@@ -45,7 +45,7 @@ def reader(monkeypatch, tmp_path):
     return factory, bus, emit
 
 
-@pytest.mark.parametrize("sdk_profile", ["v111", "v112"])
+@pytest.mark.parametrize("sdk_profile", ["v111", "v112", "v120", "v121"])
 def test_only_sdk_parameter_enquiries_and_decode_all(reader, sdk_profile):
     from pyAgxArm.protocols.can_protocol.drivers.nero.versions import v111, v112
     from pyAgxArm.protocols.can_protocol.msgs.nero.default import (
@@ -55,7 +55,7 @@ def test_only_sdk_parameter_enquiries_and_decode_all(reader, sdk_profile):
     from pyAgxArm.utiles.fps import FPSManager
 
     factory, bus, emit = reader
-    version = {"v111": v111, "v112": v112}[sdk_profile]
+    version = v111 if sdk_profile == "v111" else v112
     parser = version.Parser(FPSManager())
     expected = [
         parser.pack(ArmMsgSearchMotorMaxAngleSpdAccLimit(axis, kind))
@@ -189,4 +189,14 @@ def test_unknown_profile_rejected_before_opening_bus(reader):
     factory, _, _ = reader
     with pytest.raises(ValueError, match="NERO"):
         read_parameters("can_test", "invalid")
+    factory.assert_not_called()
+
+
+def test_missing_v121_driver_does_not_fall_back(reader, monkeypatch):
+    from pyAgxArm import AgxArmFactory
+
+    factory, _, _ = reader
+    monkeypatch.setattr(AgxArmFactory, "load_class", Mock(side_effect=KeyError))
+    with pytest.raises(ParameterUnavailable, match="v121"):
+        read_parameters("can_test", "v121")
     factory.assert_not_called()

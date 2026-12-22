@@ -11,9 +11,9 @@ uv run pytest -q -rs test/test_joint_api.py
 uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 ```
 
-第一组验证左右臂配置选择、命令参数互斥、锁冲突、无运动指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [UMI 自带的 SDK](../README.md)，用 python-can 的 VirtualBus 模拟不同版本的 NERO 控制器，检查固件应答、模式和七轴实际编码。没有连接物理 CAN。
+第一组验证左右臂配置选择、命令参数互斥、锁冲突、无运动指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [项目指定的官方 SDK](../README.md#机械臂依赖)，用 python-can 的 VirtualBus 模拟不同版本的 NERO 控制器，检查各版本的驱动选择、固件应答、模式和七轴实际编码，并模拟发送队列满、网络断开时的停发保护。没有连接物理 CAN。
 
-第三组通过 FastAPI TestClient 验证只读接口，给 UMI 解析器提供合成帧，模拟总线只有接收能力。检查左右通道、关节和法兰位姿的单位及顺序、持锁与释放、缺帧与超时。逐轴验证母线和电机电流的符号与单位、电压、温度、使能与各保护位，并核对高速和低速帧可分别缺失。位姿组异常时验证两个位姿字段同时为空，七轴保持可用。没有安装 SDK 时仍会验证服务可启动且反馈查询返回 503。
+第三组通过 FastAPI TestClient 验证只读接口，给 NERO 解析器提供合成帧，模拟总线只有接收能力。检查左右通道、关节和法兰位姿的单位及顺序、持锁与释放、缺帧与超时。逐轴验证母线和电机电流的符号与单位、电压、温度、使能与各保护位，并核对高速和低速帧可分别缺失。位姿组异常时验证两个位姿字段同时为空，七轴保持可用。没有安装 SDK 时仍会验证服务可启动且反馈查询返回 503。
 
 第四组检查手动读取的路由、按臂限频、控制锁独立性和异常恢复。模拟总线逐字节比对 16 帧与 SDK 打包的查询帧，验证参数单位、时间戳、缺帧、过期帧、超时及套接字关闭。
 
@@ -32,7 +32,7 @@ uv run pytest -q test/test_gripper_shadow.py test/test_arm_gripper_integration.p
 
 | 位置 | 配置 | CAN 通道 | 固件 | SDK 驱动 |
 | --- | --- | --- | --- | --- |
-| 左臂（从臂） | [left_arm.toml](../configs/left_arm.toml) | `can_nero_left` | 1.23 | `v112` |
+| 左臂（从臂） | [left_arm.toml](../configs/left_arm.toml) | `can_nero_left` | 1.23 | `v121` |
 | 右臂（主臂） | [right_arm.toml](../configs/right_arm.toml) | `can_nero_right` | 1.11 | `v111` |
 
 下面的命令会打开所选通道、读取反馈并退出。程序要求控制器已处于 CAN 控制状态、没有故障，且七关节已使能并静止。
@@ -42,7 +42,7 @@ uv run vla-datacenter arm check --side left
 uv run vla-datacenter arm check --side right
 ```
 
-也可手动传入 `--channel` 和 `--firmware`，两个参数必须成对使用，不能与 `--side` 混用。两种选择方式都适用于 `check` 和 `hold`。`CHANNEL` 填实际接口名，`FW` 填 SDK 驱动名，现场 UMI 版 SDK 中 1.11 选 `v111`，1.23 选 `v112`。其他版本参考[项目说明](../README.md#左右臂配置)。
+也可手动传入 `--channel` 和 `--firmware`，两个参数必须成对使用，不能与 `--side` 混用。两种选择方式都适用于 `check` 和 `hold`。`CHANNEL` 填实际接口名，`FW` 填 SDK 驱动名，1.11 选 `v111`，1.23 选 `v121`。其他版本参考[项目说明](../README.md#左右臂配置)。
 
 ```sh
 uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"

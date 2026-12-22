@@ -94,7 +94,7 @@ def test_failure_during_hold_releases_control(robot, monkeypatch):
     def drop(**command):
         send(**command)
         if len(robot.sent) == 7:
-            robot.tx_drops = 1
+            robot.send_bus.failed = True
 
     monkeypatch.setattr(robot, "move_mit", drop)
     with pytest.raises(ArmNotReady, match="丢帧"):

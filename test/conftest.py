@@ -39,7 +39,7 @@ class FakeNero:
         self.clock = Clock()
         self.connected = False
         self.version = "1.11"
-        self.tx_drops = 0
+        self.send_bus = SimpleNamespace(send=lambda *args: None)
         self._ctx = SimpleNamespace(get_comm=lambda: self)
         self.angles = [-0.31, 0.4, 0.7, 0.12, -0.5, 0.22, -0.14]
         self.status = SimpleNamespace(
