@@ -54,16 +54,19 @@ def _create_robot(channel: str, firmware: str):
 class _GuardedSender:
     """按连接记住首个发送失败，防止 SDK 收到新反馈后清掉 last_error。"""
 
-    def __init__(self, bus):
+    def __init__(self, bus, *, manual_mode: bool):
         if not callable(getattr(bus, "send", None)):
             raise ArmNotReady("SDK 缺少 CAN 发送接口，无法监测丢帧")
         self._bus = bus
+        self._manual_mode = manual_mode
         self.failed = False
 
     def send(self, msg, timeout=None):
         if self.failed:
             raise ArmNotReady("检测到 CAN 发送丢帧，已停止发送")
         try:
+            if self._manual_mode and msg.arbitration_id == 0x151:
+                raise ArmNotReady("当前连接禁止发送模式切换指令")
             self._bus.send(msg, timeout)
         except Exception:
             # 官方 SDK 可能吞掉 ENOBUFS / ENETDOWN，后续帧也必须停止。
@@ -87,7 +90,9 @@ class NeroArm:
         self._robot = None
         self._resources = ExitStack()
 
-    def open(self, *, lease: ControlLease | None = None) -> None:
+    def open(
+        self, *, lease: ControlLease | None = None, manual_mode: bool = True
+    ) -> None:
         if self._robot is not None:
             raise RuntimeError("机械臂已连接")
         with ExitStack() as stack:
@@ -101,7 +106,13 @@ class NeroArm:
             stack.callback(robot.disconnect)
             robot.connect()
             comm = robot._ctx.get_comm()
-            comm.send_bus = _GuardedSender(getattr(comm, "send_bus", None))
+            comm.send_bus = _GuardedSender(
+                getattr(comm, "send_bus", None), manual_mode=manual_mode
+            )
+            if manual_mode:
+                robot.set_auto_set_motion_mode_enabled(False)
+                if robot.get_auto_set_motion_mode_enabled() is not False:
+                    raise ArmNotReady(f"{self.channel} SDK 自动模式切换未关闭")
             self._resources = stack.pop_all()
             self._robot = robot
 
@@ -131,7 +142,12 @@ class NeroArm:
         if status is None or any(m is None for m in (*parts, *states)):
             return None
         ts = status.timestamp
-        mode = status.msg.mode_feedback
+        # 解析线程原地刷新 SDK 缓存，先复制同一帧的所有控制字段。
+        msg = status.msg
+        mode, source, motion = msg.mode_feedback, msg.ctrl_mode, msg.motion_status
+        arm_status, teach, error = msg.arm_status, msg.teach_status, msg.err_code
+        if status.timestamp != ts:
+            raise ArmNotReady(f"{self.channel} 状态帧在读取期间变化")
         angle_times = tuple(m.timestamp for m in parts)
         feedback = robot.get_joint_angles()
         if feedback is None:
@@ -142,19 +158,25 @@ class NeroArm:
         for stamp in timestamps:
             if not 0 <= now - stamp <= _MAX_AGE:
                 raise ArmNotReady(f"{self.channel} CAN 反馈时间戳异常或已过期")
-        msg = status.msg
         enums = robot.ARM_STATUS
-        if (
-            msg.arm_status != enums.ArmStatus.NORMAL
-            or msg.err_code != 0
-            or msg.ctrl_mode != enums.CtrlMode.CAN_CTRL
-            or msg.teach_status != enums.TeachingState.DISABLED
-            or mode == enums.ModeFeedback.UNKNOWN
+        if arm_status != enums.ArmStatus.NORMAL or error != 0:
+            raise ArmNotReady(
+                f"{self.channel} 控制器异常（{arm_status}，错误码 {error}）"
+            )
+        if teach != enums.TeachingState.DISABLED:
+            raise ArmNotReady(f"{self.channel} 未退出示教模式")
+        if source != enums.CtrlMode.CAN_CTRL:
+            raise ArmNotReady(f"{self.channel} 未切换至 CAN 控制")
+        if motion not in (
+            enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY,
+            enums.MotionStatus.REACH_TARGET_POS_FAILED,
         ):
-            raise ArmNotReady("控制器异常、处于示教模式或未交给 CAN 控制")
+            raise ArmNotReady(f"{self.channel} 执行状态未知")
+        if mode == enums.ModeFeedback.UNKNOWN:
+            raise ArmNotReady(f"{self.channel} 运动模式未知")
         if (
             mode != enums.ModeFeedback.MOVE_MIT
-            and msg.motion_status != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
+            and motion != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
         ):
             raise ArmNotReady("控制器上一个运动目标尚未到位")
         if len(q) != 7:
@@ -275,6 +297,8 @@ class NeroArm:
         robot = self._connected()
         self.verify_firmware()
         target = self._stationary_sample()
+        if not target.mit or robot.get_auto_set_motion_mode_enabled() is not False:
+            raise ArmNotReady("保持原位需要先人工切换至 CAN 和 MOVE_MIT")
         start = time.monotonic()
         end = start + duration_s
         confirmed = False
@@ -284,10 +308,10 @@ class NeroArm:
             if sample is None or _drift(sample, target) > math.radians(5):
                 raise ArmNotReady("关节反馈中断或偏离初始姿态超过 5 度")
             now = time.monotonic()
+            if not sample.mit:
+                raise ArmNotReady("控制器已退出 MOVE_MIT")
             if first_cycle_sent is not None and sample.status_time > first_cycle_sent:
-                if confirmed and not sample.mit:
-                    raise ArmNotReady("控制器已退出 MOVE_MIT")
-                confirmed = sample.mit
+                confirmed = True
             if (now - start >= 0.15 or now >= end) and not confirmed:
                 raise ArmNotReady("未收到新的 MOVE_MIT 状态反馈")
             if now >= end:

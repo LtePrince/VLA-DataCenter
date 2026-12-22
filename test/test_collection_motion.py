@@ -36,6 +36,7 @@ def rig(robot, monkeypatch, tmp_path):
     left.version = "1.23"
     right.version = "1.11"
     for arm in (left, right):
+        arm.status.mode_feedback = 6
         arm.angles = [0.0] * 7
 
         def move(*, device=arm, send=arm.move_mit, **command):
@@ -69,6 +70,28 @@ def test_busy_second_lock_opens_neither_sdk(rig):
             pair.open()
         nero._create_robot.assert_not_called()
         assert control.observe_control_lock(CHANNELS["left"]) == (False, None)
+    assert not left.sent and not right.sent
+
+
+def test_auto_mode_must_be_disabled_on_both_before_targets(rig):
+    pair, left, right = rig
+    right.set_auto_set_motion_mode_enabled = Mock()
+    with pytest.raises(ArmNotReady, match="SDK 自动模式切换未关闭"):
+        pair.open()
+    assert not left.auto_mit and right.auto_mit
+    assert not left.connected and not right.connected
+    assert not left.sent and not right.sent
+
+
+def test_collection_rejects_unexpected_sdk_mode_frame(rig):
+    pair, left, right = rig
+    send = left.send_bus.send = Mock()
+    pair.open()
+    with pytest.raises(ArmNotReady, match="禁止发送模式切换"):
+        left.send_bus.send(Mock(arbitration_id=0x151))
+    send.assert_not_called()
+    with pytest.raises(ArmNotReady, match="丢帧"):
+        pair.home(GOAL, VIA, Event())
     assert not left.sent and not right.sent
 
 
@@ -197,22 +220,39 @@ def test_loss_of_either_lock_stops_both(rig, fault):
     assert count == (len(left.sent), len(right.sent))
 
 
-@pytest.mark.parametrize(
-    ("left_ok", "right_ok", "details"),
-    [
-        (False, True, "左臂反馈 MOVE_J，右臂已确认"),
-        (True, False, "左臂已确认，右臂反馈 MOVE_J"),
-        (False, False, "左臂反馈 MOVE_J，右臂反馈 MOVE_J"),
-    ],
-)
-def test_new_mit_feedback_required(rig, left_ok, right_ok, details):
+@pytest.mark.parametrize("phase", ["open", "home", "shadow"])
+@pytest.mark.parametrize("label", ["左臂", "右臂"])
+def test_manual_mit_required_before_targets(rig, phase, label):
     pair, left, right = rig
-    left.auto_mit, right.auto_mit = left_ok, right_ok
+    if phase != "open":
+        pair.open()
+    device = left if label == "左臂" else right
+    device.status.mode_feedback = 1
+    with pytest.raises(ArmNotReady, match=f"{label}反馈 MOVE_J"):
+        if phase == "open":
+            pair.open()
+        elif phase == "home":
+            pair.home(GOAL, VIA, Event())
+        else:
+            pair.prepare_shadow()
+    assert not left.sent and not right.sent and not pair.ready
+
+
+def test_mode_loss_during_initial_confirmation_stops_both(rig):
+    pair, left, right = rig
     pair.open()
-    with pytest.raises(ArmNotReady, match="MOVE_MIT 确认超时") as exc:
+    send = right.move_mit
+
+    def drop(**command):
+        send(**command)
+        if command["joint_index"] == 7:
+            left.status.mode_feedback = 1
+
+    right.move_mit = drop
+    with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_J"):
         pair.prepare_shadow()
-    assert details in str(exc.value)
-    assert all(channel in exc.value.__notes__[0] for channel in CHANNELS.values())
+    assert not left.auto_mit and not right.auto_mit
+    assert len(left.sent) == len(right.sent) == 7
     assert not any(c["t_ff"] for c in right.sent)
     assert not pair.ready
 
@@ -422,8 +462,8 @@ def test_gripper_closed_on_failure(rig, failure, gripper):
     device.close.assert_called_once()
 
 
-@pytest.mark.parametrize("left_accepts_mit", [True, False])
-def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_accepts_mit):
+@pytest.mark.parametrize("left_in_mit", [True, False])
+def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_in_mit):
     """真实 SDK 编解码，仅连接两个进程内虚拟总线。"""
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
@@ -461,22 +501,24 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_accepts_mit):
         ]
         pool = stack.enter_context(ThreadPoolExecutor(2))
         jobs = [
-            pool.submit(_controller, can, peer, stop, minor, accepts_mit)
-            for peer, minor, accepts_mit in zip(
-                peers, [23, 11], [left_accepts_mit, True], strict=True
+            pool.submit(_controller, can, peer, stop, minor, initial_mode=mode)
+            for peer, minor, mode in zip(
+                peers, [23, 11], [6 if left_in_mit else 1, 6], strict=True
             )
         ]
         try:
-            pair.open()
-            for arm in pair._arms.values():
-                for bound in zip(*LIMITS_DEG, strict=True):
-                    arm.validate_target(tuple(map(math.radians, bound)), motion._MARGIN)
-            if left_accepts_mit:
+            if left_in_mit:
+                pair.open()
+                for arm in pair._arms.values():
+                    for bound in zip(*LIMITS_DEG, strict=True):
+                        arm.validate_target(
+                            tuple(map(math.radians, bound)), motion._MARGIN
+                        )
                 pair.prepare_shadow()
                 pair.step()
             else:
-                with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_J，右臂已确认"):
-                    pair.prepare_shadow()
+                with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_J"):
+                    pair.open()
                 assert not pair.ready
         finally:
             stop.set()
@@ -485,7 +527,10 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_accepts_mit):
             ids = [cid for cid, _ in job.result()]
             assert ids[0] == 0x4AF
             assert ids.count(0x4AF) == 1
-            assert set(ids) == {0x4AF, 0x151, *range(0x15A, 0x161)}
+            assert 0x151 not in ids
+            assert set(ids) == (
+                {0x4AF, *range(0x15A, 0x161)} if left_in_mit else {0x4AF}
+            )
 
 
 @pytest.mark.parametrize("degrees", [0.11, 1, 5, 9.02, 30, 150, 305])

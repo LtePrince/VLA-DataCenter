@@ -1,16 +1,26 @@
+from dataclasses import dataclass
+
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.parameters import ParameterUnavailable
+from vla_datacenter.runtime.arm_mode import mode_issue
 from vla_datacenter.runtime.joints import JointSnapshot, read_joints
 from vla_datacenter.runtime.parameters import (
     ParameterSnapshot,
     QueryBusy,
     query_parameters,
 )
+from vla_datacenter.runtime.readiness import startup_issue
 
 router = APIRouter(tags=["机械臂状态"])
+
+
+@dataclass(frozen=True)
+class JointStatus(JointSnapshot):
+    startup_issue: str | None
+    mode_issue: str | None
 
 
 @router.get(
@@ -18,17 +28,24 @@ router = APIRouter(tags=["机械臂状态"])
     summary="读取单臂七轴关节反馈和末端位姿",
     responses={503: {"description": "CAN 通道或完整七轴反馈暂不可用"}},
 )
-def joints(side: Side, response: Response) -> JointSnapshot:
+def joints(side: Side, response: Response) -> JointStatus:
     """被动读取关节角度、速度、估算力矩、使能、电机诊断和控制器状态。
 
     每轴分别返回母线电流和有符号电机电流（毫安）、母线电压（伏）、
     驱动与电机温度（摄氏度）及驱动保护标志，缺失的反馈为 null。
     末端法兰在基座坐标系中的位置以米表示，姿态按 Rx、Ry、Rz 返回弧度。
+    startup_issue 是该臂当前未满足的启动条件。为 null 时仍需复核双臂锁与任务条件。
+    mode_issue 是人工切换控制来源与运动模式的单臂限制原因。
     三组位姿反馈不完整或无效时，位置和姿态同时返回 null。
     """
     response.headers["Cache-Control"] = "no-store"
     try:
-        return read_joints(side)
+        snapshot = read_joints(side)
+        return JointStatus(
+            **vars(snapshot),
+            startup_issue=startup_issue(snapshot),
+            mode_issue=mode_issue(snapshot),
+        )
     except FeedbackUnavailable as exc:
         raise HTTPException(
             status_code=503, detail=str(exc), headers={"Cache-Control": "no-store"}

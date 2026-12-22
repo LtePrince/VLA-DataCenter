@@ -4,6 +4,7 @@ import json
 import math
 import time
 from contextlib import ExitStack
+from dataclasses import replace
 from threading import Event
 
 import pytest
@@ -12,14 +13,38 @@ from fastapi.testclient import TestClient
 from vla_datacenter.api.app import create_app
 from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm.control import control_lock
+from vla_datacenter.drivers.arm.feedback import (
+    DriverFlags,
+    Feedback,
+    FeedbackUnavailable,
+    Joint,
+)
 from vla_datacenter.drivers.arm.gravity import Gravity
 from vla_datacenter.drivers.arm.home import CAMDOWN
-from vla_datacenter.runtime import collection
+from vla_datacenter.runtime import collection, joints
 from vla_datacenter.runtime.collection import CollectionRuntime
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
 URL = "/api/collection/"
 CHANNELS = {side: arm.channel for side, arm in get_arms().items()}
+
+
+def _feedback(channel, profile):
+    flags = DriverFlags(*([False] * 7))
+    return Feedback(
+        timestamp=time.time(),
+        joints=tuple(
+            Joint(i, 0.0, 0.0, 0.0, True, 24, 30, 30, 0, 0, flags) for i in range(1, 8)
+        ),
+        position_m=None,
+        orientation_rad=None,
+        control_mode="CAN_CTRL",
+        mode_feedback="MOVE_MIT",
+        arm_status="NORMAL",
+        motion_status="REACH_TARGET_POS_FAILED",
+        teach_status="DISABLED",
+        error_code=0,
+    )
 
 
 class Preview:
@@ -97,6 +122,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path / "locks"))
     monkeypatch.setenv("VLA_HOME_FILE", str(tmp_path / "home.json"))
     monkeypatch.setattr(collection, "check_old_controllers", lambda: None)
+    monkeypatch.setattr(joints, "read_feedback", _feedback)
     pair, preview = Pair(), Preview()
     app = create_app()
     app.state.collection = CollectionRuntime(preview, lambda: pair)
@@ -162,6 +188,138 @@ def test_conflict_before_hardware(rig, channel):
         assert action(client, "shadow_on") == 409
         assert action(client, "return_home", revision=revision) == 409
         assert not pair.steps
+
+
+def test_start_never_queues_behind_another_command(rig):
+    client, pair, _, _ = rig
+    with client.app.state.collection._command_slot():
+        assert action(client, "shadow_on") == 409
+    assert not pair.steps
+
+
+def test_lock_taken_during_feedback_prevents_start(rig, monkeypatch):
+    client, pair, _, _ = rig
+    with ExitStack() as stack:
+
+        def feedback(channel, profile):
+            if channel == CHANNELS["right"]:
+                stack.enter_context(control_lock(CHANNELS["left"]))
+            return _feedback(channel, profile)
+
+        monkeypatch.setattr(joints, "read_feedback", feedback)
+        assert action(client, "shadow_on") == 409
+    assert not pair.steps
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("offline", "反馈不可用"),
+        ("stale", "过期"),
+        ("missing", "缺少控制器反馈"),
+        ("source", "CAN"),
+        ("mode", "MOVE_MIT"),
+        ("teach", "示教"),
+        ("status", "控制器异常"),
+        ("error", "错误码 4"),
+        ("disabled", "未使能"),
+        ("missing_driver", "驱动反馈"),
+        ("driver_error", "驱动器异常"),
+        ("limit", "超出工作限位"),
+    ],
+)
+def test_startup_conditions_reject_before_launch(rig, monkeypatch, fault, reason):
+    client, pair, _, _ = rig
+
+    def faulty(channel, profile):
+        sample = _feedback(channel, profile)
+        if channel != CHANNELS["right"]:
+            return sample
+        if fault == "offline":
+            raise FeedbackUnavailable("offline")
+        joint = sample.joints[0]
+        faults = {
+            "stale": dict(timestamp=sample.timestamp - 0.2),
+            "missing": dict(arm_status=None),
+            "source": dict(control_mode="ETHERNET_CONTROL_MODE"),
+            "mode": dict(mode_feedback="MOVE_J"),
+            "teach": dict(teach_status="ENABLED"),
+            "status": dict(arm_status="ESTOP"),
+            "error": dict(error_code=4),
+        }
+        if fault in faults:
+            return replace(sample, **faults[fault])
+        driver = {
+            "disabled": dict(enabled=False),
+            "missing_driver": dict(flags=None),
+            "driver_error": dict(flags=replace(joint.flags, stall=True)),
+            "limit": dict(position_rad=math.nan),
+        }
+        return replace(
+            sample, joints=(replace(joint, **driver[fault]), *sample.joints[1:])
+        )
+
+    monkeypatch.setattr(joints, "read_feedback", faulty)
+    revision = client.get(URL + "home").json()["revision"]
+    for name in ("shadow_on", "return_home"):
+        body = dict(session=None, confirmed=True)
+        if name == "return_home":
+            body["revision"] = revision
+        response = client.post(URL + "actions/" + name, json=body)
+        assert response.status_code == 409
+        message = response.json()["detail"]
+        assert "右臂" in message and reason in message
+    assert not pair.steps
+    assert client.get(URL + "state").json()["state"] == "idle"
+    assert action(client, "preview_on") == 202
+    assert action(client, "preview_off") == 202
+
+
+def test_alignment_required_only_for_shadow(rig, monkeypatch):
+    client, pair, _, _ = rig
+
+    def offset(channel, profile):
+        sample = _feedback(channel, profile)
+        if channel == CHANNELS["left"]:
+            last = replace(sample.joints[-1], position_rad=math.radians(3.1))
+            return replace(sample, joints=(*sample.joints[:-1], last))
+        return sample
+
+    monkeypatch.setattr(joints, "read_feedback", offset)
+    assert action(client, "shadow_on") == 409
+    assert not pair.steps
+    revision = client.get(URL + "home").json()["revision"]
+    assert action(client, "return_home", revision=revision) == 202
+    until(client, lambda s: s["state"] == "idle")
+    assert pair.steps[0] == "open"
+
+
+def test_recheck_running_shadow_before_home_or_recording_but_never_on_stop(
+    rig, monkeypatch
+):
+    client, pair, _, folder = rig
+    shadow(client)
+    assert action(client, "preview_on") == 202
+
+    def web(channel, profile):
+        return replace(
+            _feedback(channel, profile), control_mode="ETHERNET_CONTROL_MODE"
+        )
+
+    monkeypatch.setattr(joints, "read_feedback", web)
+    revision = client.get(URL + "home").json()["revision"]
+    assert action(client, "return_home", revision=revision) == 409
+    assert action(client, "start") == 409
+    assert not folder.exists()
+    monkeypatch.setattr(joints, "read_feedback", _feedback)
+    assert action(client, "start") == 202
+    sid = until(client, lambda s: s["ep"] >= 1)["session"]
+    monkeypatch.setattr(joints, "read_feedback", web)
+    assert action(client, "stop", session=sid) == 202
+    until(client, lambda s: s["session"] is None)
+    assert action(client, "shadow_off") == 202
+    until(client, lambda s: s["shadow"]["state"] == "off")
+    assert pair.steps == ["open", "prepare", "finish", "close"]
 
 
 def test_home_and_shadow_do_not_reopen(rig):
@@ -262,3 +420,160 @@ def test_static_gravity_at_camdown():
     )
     with pytest.raises(ValueError):
         model.torque((float("nan"),) * 7)
+
+
+# 人工模式请求使用同一套模拟设备和 HTTP 服务。普通采集动作不允许代替人工切换。
+_MODE_URL = "/api/arms/left/mode"
+_SWITCH = {
+    "expected_control_mode": "CAN_CTRL",
+    "expected_mode_feedback": "MOVE_MIT",
+    "control_mode": "ETHERNET_CONTROL_MODE",
+    "mode_feedback": "MOVE_J",
+    "speed_percent": 30,
+    "confirmed": True,
+}
+
+
+@pytest.fixture
+def mode_rig(rig, monkeypatch):
+    from vla_datacenter.runtime import arm_mode
+
+    sent = []
+
+    def send(config, *, verify, **params):
+        verify()
+        sent.append((config.channel, params))
+
+    monkeypatch.setattr(arm_mode, "check_old_controllers", lambda: None)
+    monkeypatch.setattr(arm_mode, "send_mode", send)
+    return rig[0], rig[1], sent
+
+
+def test_manual_mode_confirmation_lock_and_release(mode_rig):
+    client, pair, sent = mode_rig
+    assert client.get(_MODE_URL).status_code == 405
+    assert client.post(_MODE_URL + "?x=1", json=_SWITCH).status_code == 400
+    assert (
+        client.post(
+            _MODE_URL, json=_SWITCH, headers={"Origin": "https://other.example"}
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/arms/can0/mode", json=_SWITCH).status_code == 422
+    for invalid in (
+        {"confirmed": False},
+        {"confirmed": 1},
+        {"speed_percent": 0},
+        {"speed_percent": 101},
+        {"speed_percent": False},
+        {"speed_percent": 1.1},
+        {"extra": "test"},
+        {"control_mode": "WEB_MODE"},
+        {"mode_feedback": "MOVE_P"},
+    ):
+        assert client.post(_MODE_URL, json={**_SWITCH, **invalid}).status_code == 422
+    with control_lock(CHANNELS["left"]):
+        assert client.post(_MODE_URL, json=_SWITCH).status_code == 409
+    for change in (
+        {"expected_control_mode": "ETHERNET_CONTROL_MODE"},
+        {"expected_mode_feedback": "MOVE_J"},
+        {"control_mode": "CAN_CTRL", "mode_feedback": "MOVE_MIT"},
+    ):
+        assert client.post(_MODE_URL, json={**_SWITCH, **change}).status_code == 409
+    assert sent == []
+    response = client.post(_MODE_URL, json=_SWITCH)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "control_mode": "ETHERNET_CONTROL_MODE",
+        "mode_feedback": "MOVE_J",
+    }
+    assert sent == [(CHANNELS["left"], {**response.json(), "speed_percent": 30})]
+    assert pair.steps == []
+    assert client.get(URL + "state").json()["control"]["left"]["held"] is False
+
+
+def test_mode_forbidden_during_shadow_and_recording(mode_rig):
+    client, _, sent = mode_rig
+    assert action(client, "preview_on") == 202
+    shadow(client)
+    assert client.post(_MODE_URL, json=_SWITCH).status_code == 409
+    assert action(client, "start") == 202
+    assert client.post(_MODE_URL, json=_SWITCH).status_code == 409
+    assert sent == []
+
+
+def test_mode_rechecks_before_send_and_rejects_concurrent_start(mode_rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vla_datacenter.runtime import arm_mode
+
+    client, pair, sent = mode_rig
+    checking, release = Event(), Event()
+    send = arm_mode.send_mode
+
+    def wait_and_send(config, **kwargs):
+        checking.set()
+        assert release.wait(2)
+        send(config, **kwargs)
+
+    monkeypatch.setattr(arm_mode, "send_mode", wait_and_send)
+    with ThreadPoolExecutor(1) as worker:
+        outcome = worker.submit(client.post, _MODE_URL, json=_SWITCH)
+        try:
+            assert checking.wait(2)
+            locks = client.get(URL + "state").json()["control"]
+            assert locks["left"]["held"] is True and locks["right"]["held"] is False
+            assert action(client, "shadow_on") == 409
+            assert client.post("/api/arms/right/mode", json=_SWITCH).status_code == 409
+            monkeypatch.setattr(
+                joints,
+                "read_feedback",
+                lambda *args: replace(
+                    _feedback(*args), control_mode="ETHERNET_CONTROL_MODE"
+                ),
+            )
+        finally:
+            release.set()
+        assert outcome.result().status_code == 409
+    assert pair.steps == sent == []
+    assert client.get(URL + "state").json()["control"]["left"]["held"] is False
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["fault", "teach", "old", "moving", "drift", "missing_speed", "stalled", "offline"],
+)
+def test_mode_requires_fresh_stationary_feedback(mode_rig, monkeypatch, condition):
+    client, _, sent = mode_rig
+    count = 0
+
+    def feedback(*args):
+        nonlocal count
+        count += 1
+        data = _feedback(*args)
+        if condition == "offline":
+            raise FeedbackUnavailable("offline")
+        if condition == "fault":
+            return replace(data, error_code=2)
+        if condition == "teach":
+            return replace(data, teach_status="ACTIVE")
+        if condition == "old":
+            return replace(data, timestamp=time.time() - 0.3)
+        if condition == "stalled":
+            return replace(data, mode_feedback="MOVE_J")
+        joint = replace(
+            data.joints[0],
+            velocity_rad_s={"moving": 0.04, "missing_speed": None}.get(condition, 0),
+            position_rad=0.02 if count > 1 else 0,
+        )
+        return replace(data, joints=(joint, *data.joints[1:]))
+
+    monkeypatch.setattr(joints, "read_feedback", feedback)
+    cmd = dict(_SWITCH)
+    if condition == "stalled":
+        cmd["expected_mode_feedback"] = "MOVE_J"
+    assert client.post(_MODE_URL, json=cmd).status_code == (
+        503 if condition == "offline" else 409
+    )
+    assert sent == []

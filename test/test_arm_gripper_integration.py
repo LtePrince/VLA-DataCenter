@@ -30,6 +30,7 @@ def rig(robot, monkeypatch, tmp_path):
     for side, arm in (("left", left), ("right", right)):
         config = get_arms()[side]
         arm.version = config.firmware_version
+        arm.status.mode_feedback = 6
         devices[config.channel] = arm
     monkeypatch.setattr(
         nero, "_create_robot", lambda channel, firmware: devices[channel]

@@ -11,6 +11,7 @@ CHANNEL = "can_test"
 
 
 def test_fixed_seven_axis_mit_target_despite_mutable_feedback(robot, monkeypatch):
+    robot.status.mode_feedback = 6
     initial = tuple(robot.angles)
     send = robot.move_mit
 
@@ -42,12 +43,14 @@ def test_fixed_seven_axis_mit_target_despite_mutable_feedback(robot, monkeypatch
         "teaching",
         "wrong_firmware",
         "not_can",
+        "unknown_motion",
         "unfinished_trajectory",
         "moving",
         "missing_feedback",
     ],
 )
 def test_refuse_hold_before_first_command(robot, fault, monkeypatch):
+    robot.status.mode_feedback = 6
     match fault:
         case "disabled":
             robot.foc[6] = 0
@@ -69,7 +72,11 @@ def test_refuse_hold_before_first_command(robot, fault, monkeypatch):
             robot.version = "1.12"
         case "not_can":
             robot.status.ctrl_mode = 0
+        case "unknown_motion":
+            robot.status.mode_feedback = 6
+            robot.status.motion_status = 255
         case "unfinished_trajectory":
+            robot.status.mode_feedback = 1
             robot.status.motion_status = 1
         case "moving":
             read = robot.get_joint_angles
@@ -89,6 +96,7 @@ def test_refuse_hold_before_first_command(robot, fault, monkeypatch):
 
 
 def test_failure_during_hold_releases_control(robot, monkeypatch):
+    robot.status.mode_feedback = 6
     send = robot.move_mit
 
     def drop(**command):
@@ -104,15 +112,16 @@ def test_failure_during_hold_releases_control(robot, monkeypatch):
         pass
 
 
-def test_no_mode_confirmation_is_an_error(robot):
-    robot.auto_mit = False
+def test_hold_cannot_switch_mode_implicitly(robot):
+    robot.status.mode_feedback = 1
     with pytest.raises(ArmNotReady, match="MOVE_MIT"):
         hold_current(CHANNEL, "v111", 1.0)
     assert not robot.connected
-    assert robot.sent and len(robot.sent) < 50 * 7
+    assert not robot.sent and not robot.auto_mit
 
 
 def test_cli_hold_is_explicit(robot):
+    robot.status.mode_feedback = 6
     args = ["arm", "hold", "--channel", CHANNEL, "--firmware", "v111"]
     for extras in ([], ["--exec"], ["--execute", "--duration", "nan"]):
         with pytest.raises(SystemExit) as exc:
@@ -125,6 +134,7 @@ def test_cli_hold_is_explicit(robot):
 
 @pytest.mark.parametrize("fault", ["drift", "mode", "feedback"])
 def test_hold_aborts_on_lost_feedback_mode_or_excess_drift(robot, monkeypatch, fault):
+    robot.status.mode_feedback = 6
     send = robot.move_mit
 
     def change(**command):

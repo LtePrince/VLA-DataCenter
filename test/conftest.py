@@ -31,7 +31,9 @@ class FakeNero:
         ArmStatus=SimpleNamespace(NORMAL=0),
         CtrlMode=SimpleNamespace(CAN_CTRL=1),
         TeachingState=SimpleNamespace(DISABLED=0),
-        MotionStatus=SimpleNamespace(REACH_TARGET_POS_SUCCESSFULLY=0),
+        MotionStatus=SimpleNamespace(
+            REACH_TARGET_POS_SUCCESSFULLY=0, REACH_TARGET_POS_FAILED=1
+        ),
         ModeFeedback=ModeFeedback,
     )
 
@@ -96,6 +98,12 @@ class FakeNero:
             msg=SimpleNamespace(foc_status_code=self.foc[j - 1]),
             timestamp=self.clock.time(),
         )
+
+    def set_auto_set_motion_mode_enabled(self, enabled):
+        self.auto_mit = enabled
+
+    def get_auto_set_motion_mode_enabled(self):
+        return self.auto_mit
 
     def move_mit(self, **command):
         assert self.connected

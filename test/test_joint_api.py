@@ -106,6 +106,28 @@ def test_read_joints_during_control(reader, side, sdk_profile, monkeypatch):
     assert released["lock_held"] is False and released["lock_pid"] is None
 
 
+@pytest.mark.parametrize(
+    ("source", "mode", "control", "issue"),
+    [
+        (3, 6, "ETHERNET_CONTROL_MODE", "CAN"),
+        (1, 1, "CAN_CTRL", "MOVE_MIT"),
+        (1, 6, "CAN_CTRL", None),
+    ],
+)
+def test_startup_issue_keeps_raw_feedback(reader, source, mode, control, issue):
+    client, _, emit = reader
+    emit(0x2A1, bytes([source, 0, mode, 0, 1, 0, 0, 0]))
+    for i in range(1, 8):
+        emit(0x260 + i, bytes([0, 0, 0, 0, 0, 0x40, 0, 0]))
+    _angles(emit)
+    data = client.get("/api/arms/left/joints").json()
+    assert data["control_mode"] == control
+    if issue is None:
+        assert data["startup_issue"] is None
+    else:
+        assert issue in data["startup_issue"]
+
+
 def test_left_v121_reports_observed_move_j(reader):
     client, _, emit = reader
     # 旧程序跟随时实测的左臂状态帧。按反馈值展示，不能将指令模式当作确认。

@@ -36,6 +36,17 @@ def _distance(a: _Position, b: _Position) -> float:
     return max(abs(x - y) for x, y in zip(a, b, strict=True))
 
 
+def aligned(left: _Position, right: _Position) -> bool:
+    return _distance(left, right) <= _MATCH
+
+
+def _require_mit(samples: dict[Side, ArmSample]) -> None:
+    for side, sample in samples.items():
+        if not sample.mit:
+            label = "左臂" if side == "left" else "右臂"
+            raise ArmNotReady(f"{label}反馈 {sample.mode_feedback}，需要 MOVE_MIT")
+
+
 def _smooth(fraction: float) -> float:
     # 五次插值，两端速度和加速度均为零，导数最大值为 1.875。
     u = max(0.0, min(1.0, fraction))
@@ -162,7 +173,7 @@ class MotionPair:
     def _connect(self, config: ArmConfig, lease: ControlLease) -> Arm:
         self._verify()
         arm = create_arm(config.channel, firmware=config.sdk_profile)
-        arm.open(lease=lease)
+        arm.open(lease=lease, manual_mode=True)
         self._stack.callback(arm.close)
         self._verify()
         arm.verify_firmware()
@@ -197,9 +208,10 @@ class MotionPair:
             if any(s is None for s in samples.values()):
                 if first:
                     raise ArmNotReady("接管前反馈中断")
-            elif self._confirmed and not all(s.mit for s in samples.values()):
-                raise ArmNotReady("控制器已退出 MOVE_MIT")
-            elif first is None:
+                time.sleep(_PERIOD)
+                continue
+            _require_mit(samples)
+            if first is None:
                 first = samples
                 start = time.monotonic()
             else:
@@ -233,10 +245,8 @@ class MotionPair:
             mode = sample.mode_feedback
             if delay <= 0:
                 details.append(f"{label}无新状态（上次 {mode}）")
-            elif sample.mit:
-                details.append(f"{label}已确认")
             else:
-                details.append(f"{label}反馈 {mode}")
+                details.append(f"{label}已确认")
             notes.append(f"{arm.channel} {mode} {delay * 1000:+.1f} ms")
         error = ArmNotReady(
             f"MOVE_MIT 确认超时（{_TIMEOUT * 1000:.0f} ms），" + "，".join(details)
@@ -251,17 +261,15 @@ class MotionPair:
     def _measure(self) -> _Poses:
         self._verify()
         samples = {k: arm.sample() for k, arm in self._arms.items()}
-        if self._first is not None:
-            if self._confirmed and not all(s.mit for s in samples.values()):
-                raise ArmNotReady("控制器已退出 MOVE_MIT")
-            if not self._confirmed:
-                if all(s.status_time > self._first and s.mit for s in samples.values()):
-                    self._confirmed = True
-                    self._pending.clear()
-                else:
-                    self._pending = samples
-                    if time.time() - self._first >= _TIMEOUT:
-                        raise self._confirmation_timeout()
+        _require_mit(samples)
+        if self._first is not None and not self._confirmed:
+            if all(s.status_time > self._first for s in samples.values()):
+                self._confirmed = True
+                self._pending.clear()
+            else:
+                self._pending = samples
+                if time.time() - self._first >= _TIMEOUT:
+                    raise self._confirmation_timeout()
         actual = {k: s.angles for k, s in samples.items()}
         self._measurement = (min(s.oldest_time for s in samples.values()), actual)
         return actual
@@ -409,7 +417,7 @@ class MotionPair:
                 self._grippers_active = True
                 self._grippers.open()
             current = self._stationary()
-            if _distance(current["left"], current["right"]) > _MATCH:
+            if not aligned(current["left"], current["right"]):
                 raise ArmNotReady("双臂关节差超过 3°，请先完成对位")
             self._gravity_load(current["right"])
             self._establish(current)

@@ -75,6 +75,6 @@ uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
 uv run vla-datacenter arm hold --side "${SIDE:?}" --duration 1 --execute
 ```
 
-`--duration` 指持续发指令的秒数。程序重新拿锁并核对实际固件，静止检查通过后冻结当前角度。成功时返回 `hold_finished` 和目标角度。模式反馈只能表明控制器报告了 MOVE_MIT，不能证明每条命令均已执行或机械臂绝对静止。
+`--duration` 指持续发指令的秒数。机械臂须先由操作员切换到 CAN 和 MOVE_MIT。程序重新拿锁并核对实际固件，静止检查通过后冻结当前角度。成功时返回 `hold_finished` 和目标角度。模式反馈只能表明控制器报告了 MOVE_MIT，不能证明每条命令均已执行或机械臂绝对静止。
 
 结束、异常或 Ctrl+C 时，程序停止继续发包、断开 CAN 并释放协作锁。该动作不等于失能、制动或急停。控制器可能继续执行最后的目标，退出后的姿态须由现场确认。

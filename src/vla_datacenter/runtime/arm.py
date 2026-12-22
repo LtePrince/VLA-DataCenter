@@ -33,7 +33,7 @@ def probe_left_mit() -> ModeReport:
             lease.verify()
 
         try:
-            arm.open(lease=lease)
+            arm.open(lease=lease, manual_mode=False)
             return arm.run(config.firmware_version, verify)
         finally:
             arm.close()

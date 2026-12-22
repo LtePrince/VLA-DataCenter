@@ -3,17 +3,22 @@
 import logging
 import os
 import time
-from threading import Event, RLock, Thread
+from contextlib import contextmanager
+from threading import Event, Lock, RLock, Thread
 
-from vla_datacenter.configs import get_arms
+from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.drivers.arm.control import (
     check_old_controllers,
     observe_control_lock,
 )
+from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.home import HomeConflict, HomeSnapshot
+from vla_datacenter.runtime.arm_mode import ModeChange, change_mode
 from vla_datacenter.runtime.cameras import CameraHub
 from vla_datacenter.runtime.home import apply_home, get_home
-from vla_datacenter.runtime.motion import MotionPair
+from vla_datacenter.runtime.joints import read_joints
+from vla_datacenter.runtime.motion import MotionPair, aligned
+from vla_datacenter.runtime.readiness import startup_issue
 from vla_datacenter.runtime.recording import Recording, validate_frames
 
 _log = logging.getLogger(__name__)
@@ -35,7 +40,7 @@ class CollectionRuntime:
         self._arms = get_arms()
         self.cameras = cameras or CameraHub()
         self._pair_factory = pair_factory
-        self._commands = RLock()
+        self._commands = Lock()
         self._lock = RLock()
         self._closed = False
         self._motion: Thread | None = None
@@ -57,6 +62,20 @@ class CollectionRuntime:
                 "owned": (self._connected and held is True and pid == os.getpid()),
             }
         return arms
+
+    def switch_mode(self, side: Side, command: ModeChange) -> None:
+        with self._command_slot():
+            with self._lock:
+                if (
+                    self._closed
+                    or self._record
+                    or self._motion
+                    or self._home
+                    or self._shadow != "off"
+                ):
+                    raise Conflict("请先停止采集、影子模式和回 HOME")
+            # 整个切换过程排斥启动命令，同时允许状态轮询。
+            change_mode(side, command)
 
     def state(self):
         with self._lock:
@@ -95,8 +114,18 @@ class CollectionRuntime:
                 raise HomeConflict("请先停止采集、回 HOME 和影子模式")
             return apply_home(angles, revision)
 
+    @contextmanager
+    def _command_slot(self):
+        # 操作员确认的状态只对当前请求有效，不排队到其他动作完成后执行。
+        if not self._commands.acquire(blocking=False):
+            raise Conflict("采集台忙，请等待当前操作完成")
+        try:
+            yield
+        finally:
+            self._commands.release()
+
     def action(self, name, session, confirmed, revision=None):
-        with self._commands:
+        with self._command_slot():
             with self._lock:
                 if self._closed:
                     raise Conflict("采集服务正在关闭")
@@ -141,10 +170,40 @@ class CollectionRuntime:
         if not all(arm["owned"] for arm in self._controls().values()):
             raise Conflict("无法确认本服务持有双臂控制锁")
 
+    def _check_locks(self):
+        if self._motion:
+            self._owned()
+        elif any(arm["held"] is not False for arm in self._controls().values()):
+            raise Conflict("双臂控制锁被占用或无法核实")
+
+    def _require_ready(self, *, align: bool = False):
+        # 请求时重新被动采样，不能依赖浏览器上次展示的状态。
+        snapshots = {}
+        labels = {"left": "左臂", "right": "右臂"}
+        for side, config in self._arms.items():
+            try:
+                sample = read_joints(side)
+            except FeedbackUnavailable as exc:
+                raise Conflict(f"{labels[side]}反馈不可用，{exc}") from exc
+            if sample.side != side or sample.channel != config.channel:
+                raise Conflict(f"{labels[side]}反馈通道不匹配")
+            snapshots[side] = sample
+        self._check_locks()
+        # 等两臂都返回后再判定时效，以免等待另一臂期间首个快照已过期。
+        for side, sample in snapshots.items():
+            if issue := startup_issue(sample):
+                raise Conflict(f"{labels[side]}{issue}")
+        if align and not aligned(
+            tuple(j.position_rad for j in snapshots["left"].joints),
+            tuple(j.position_rad for j in snapshots["right"].joints),
+        ):
+            raise Conflict("双臂关节差超过 3°，请先完成对位")
+
     def _start_recording(self):
-        if self._shadow != "on":
+        if self._shadow != "on" or not self._motion or not self._motion.is_alive():
             raise Conflict("请先开启影子模式")
-        self._owned()
+        check_old_controllers()
+        self._require_ready()
         validate_frames(self.cameras.frames(), time.time_ns())
         record = Recording(get_home().model_dump(mode="json"), self._finished)
         record.start()
@@ -160,19 +219,18 @@ class CollectionRuntime:
             self._record = None
 
     def _request_motion(self, name, revision):
-        if self._motion:
-            if name != "return_home" or self._shadow != "on":
-                raise Conflict("已经在执行运动任务")
-            self._owned()
-        elif any(arm["held"] is not False for arm in self._controls().values()):
-            raise Conflict("双臂控制锁被占用或无法核实")
+        if self._motion and (name != "return_home" or self._shadow != "on"):
+            raise Conflict("已经在执行运动任务")
+        self._check_locks()
         check_old_controllers()
         if name == "return_home":
             snapshot = get_home()
             if snapshot.revision != revision:
                 raise Conflict("HOME 已更改，请重新确认")
+            self._require_ready()
             self._home = snapshot
         else:
+            self._require_ready(align=True)
             self._shadow = "starting"
         self._error = None
         if not self._motion:

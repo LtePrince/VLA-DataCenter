@@ -36,8 +36,10 @@ class Arm(DeviceDriver, Protocol):
     channel: str
     firmware: str
 
-    def open(self, *, lease: ControlLease | None = None) -> None:
-        """打开连接。借用外部控制锁时由调用方负责释放。"""
+    def open(
+        self, *, lease: ControlLease | None = None, manual_mode: bool = True
+    ) -> None:
+        """借用的锁由调用方释放。manual_mode 禁止驱动自动切换运动模式。"""
         ...
 
     def verify_firmware(self) -> str: ...

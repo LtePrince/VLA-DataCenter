@@ -130,13 +130,30 @@ def read_once(kind, builders):
 | `flange.linear_velocity_m_s`、`linear_acceleration_m_s2` | 末端线速度（m/s）与线加速度（m/s²）上限 |
 | `flange.angular_velocity_rad_s`、`angular_acceleration_rad_s2` | 末端角速度（rad/s）与角加速度（rad/s²）上限 |
 
+## 人工模式切换与启动检查
+
+关节 GET 保留 `control_mode` 和 `mode_feedback` 的 SDK 枚举。新增 `startup_issue` 和 `mode_issue`，各自为当前单臂阻塞原因或 null。二者基于同一个被动快照，不包含任务互斥、控制锁、固件查询或双臂对位。采集动作在提交时重新读取两臂并检查锁。条件冲突返回 409，无需启动运动线程。持锁连接建立后、发送目标和跟随期间继续检查两臂是否保持 CAN 与 MOVE_MIT。开始影子时再次核对七轴差。
+
+[人工切换接口](../../src/vla_datacenter/api/arm_mode.py) 使用同源 JSON `POST /api/arms/{side}/mode`。仅允许以下六个字段，路径侧别限 left、right。
+
+| 字段 | 取值 |
+| --- | --- |
+| `expected_control_mode`、`control_mode` | 确认前和目标来源。CAN_CTRL 或 ETHERNET_CONTROL_MODE |
+| `expected_mode_feedback`、`mode_feedback` | 确认前和目标运动模式。MOVE_J 或 MOVE_MIT |
+| `speed_percent` | 1 到 100 的整数，随组合模式帧写入 |
+| `confirmed` | 必须为布尔值 true |
+
+[运行流程](../../src/vla_datacenter/runtime/arm_mode.py) 与采集动作互斥，忙时直接拒绝。只取得所选臂的锁。检查原模式、示教、使能、驱动、反馈时效和限位。固件查询后再次核对锁及静止状态，连续观察至少 200 ms，七轴速度绝对值不超过 0.02 rad/s，偏移不超过 0.5°。MOVE_J 须已到位。
+
+[单次驱动请求](../../src/vla_datacenter/drivers/arm/mode.py) 仅支持配置与实测一致的 1.11、1.23。使用 SDK 编码，严格核对一次固件查询及一次组合模式请求。发出后 150 ms 内至少三帧新状态匹配，持续至少 40 ms，连续反馈间隔及末帧年龄不得超过 50 ms。回退或异常均拒绝确认。200 仅返回已确认的 `control_mode`、`mode_feedback`，速度比例无法从该帧读回。失败后不能推定原模式未变，不重发、不回切。
+
 ## NERO 控制流程
 
 [运行层](../../src/vla_datacenter/runtime/arm.py) 为每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
 
 1. [控制锁](../../src/vla_datacenter/drivers/arm/control.py) 使用与 UMI 的 `oversea/hw_lock.py` 相同的 Linux `flock`、文件名和持有者字段。默认路径为 `/tmp/stellar_locks/<channel>.lock`，可通过 `STELLAR_LOCK_DIR` 配置。锁忙时在创建 SDK 对象前退出。断开后关闭锁文件描述符，保留文件。
 2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。每条连接在 `_ctx.get_comm().send_bus` 包装一层 `_GuardedSender`，记录发送失败并拦截后续帧，直到断开。这样即使 SDK 忽略 `ENOBUFS`、`ENETDOWN` 并在接收后清空 `last_error`，发送失败也不会丢失。
-3. `arm hold` 由 `--execute` 显式触发。查询固件并确认与选定驱动兼容后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。SDK 随指令选择 MIT 模式。当前官方 SDK 在 100 ms 内抑制相同的 `0x151` 模式帧，七轴目标帧 `0x15A–0x160` 仍逐周期发送。`v121` 保留各关节目标速度符号，当前指令的目标速度均为零。控制目标始终使用同一姿态，不跟随之后的测量漂移。
+3. `arm hold` 由 `--execute` 显式触发。查询固件并确认与选定驱动兼容后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。该臂必须已处于 CAN 与 MIT。常规连接关闭并回读 SDK 自动选择模式开关，发送保护拒绝 `0x151`，七轴目标帧 `0x15A–0x160` 逐周期发送。`v121` 保留各关节目标速度符号，当前指令的目标速度均为零。控制目标始终使用同一姿态，不跟随之后的测量漂移。
 4. 首轮七轴发送完成后要求更新的状态帧确认 `ModeFeedback.MOVE_MIT`。故障、丢帧、反馈中断、超出偏差或退出 MIT 模式都会终止发送。正常和异常退出均断开并释放锁。这里没有自动清错、使能、失能、回 HOME、退出拖动模式或夹爪命令。
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
@@ -155,6 +172,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | ------------------- | ----------------------------------- |
 | `GET /health`       | HTTP 200，JSON 为 `{"status":"ok"}` |
 | `GET /api/arms/{side}/joints` | HTTP 200，单臂七轴关节及末端法兰位姿快照 |
+| `POST /api/arms/{side}/mode` | HTTP 200，已确认的控制来源与运动模式 |
 | `POST /api/arms/{side}/parameters` | HTTP 200，单臂关节限制、碰撞等级与法兰参数 |
 | `GET /docs`         | Swagger UI 交互文档                 |
 | `GET /openapi.json` | FastAPI 生成的 OpenAPI 描述         |

@@ -23,12 +23,13 @@ def _feedback():
         yield can_id, bytes.fromhex("01 e0 00 19 19 40 00 00")  # enabled
 
 
-def _controller(can, peer, stop, minor, accept_mit=True):
+def _controller(can, peer, stop, minor, accept_mit=True, *, initial_mode=1):
     """Refresh all feedback until close, then drain the last cycle of commands."""
     feedback = [
         can.Message(arbitration_id=i, data=payload, is_extended_id=False)
         for i, payload in _feedback()
     ]
+    feedback[0].data[2] = initial_mode
     version = can.Message(
         arbitration_id=0x4AF,
         data=bytes([0, 0, 0, 0, 0, 0, 1, minor]),
@@ -97,14 +98,14 @@ def test_sdk_cannot_hide_send_failure(virtual_sdk, monkeypatch, code):
     try:
         arm.open()
         comm = arm._robot._ctx.get_comm()
-        frame = can.Message(arbitration_id=0x151, is_extended_id=False)
+        frame = can.Message(arbitration_id=0x4AF, is_extended_id=False)
         comm.send(frame)  # SDK 将这两类错误视为可恢复。
         comm.last_error = None  # 收到下一帧时 SDK 会清空错误。
         with pytest.raises(ArmNotReady, match="丢帧"):
             arm.poll()
         with pytest.raises(ArmNotReady, match="丢帧"):
             comm.send(frame)
-        assert attempted == [0x151]
+        assert attempted == [0x4AF]
     finally:
         arm.close()
 
@@ -119,7 +120,7 @@ def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
     arm = NeroArm(_CHANNEL, firmware=profile)
     stop = Event()
     with VirtualBus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
-        controller = pool.submit(_controller, can, peer, stop, minor)
+        controller = pool.submit(_controller, can, peer, stop, minor, initial_mode=6)
         try:
             arm.open()
             assert type(arm._robot).__module__.endswith(f".{profile}.driver")
@@ -136,8 +137,7 @@ def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
     expected = tuple(math.radians(angle) for angle in _DEGREES)
     assert target == pytest.approx(expected)
     modes = [data for cid, data in commands if cid == 0x151]
-    assert modes
-    assert all(data[0:2] == b"\x01\x06" and data[3] == 0xAD for data in modes)
+    assert modes == []
     holds = [(cid, data) for cid, data in commands if cid not in (0x151, 0x4AF)]
     assert len(holds) >= 14
     assert [cid for cid, _ in holds] == list(range(0x15A, 0x161)) * (len(holds) // 7)
