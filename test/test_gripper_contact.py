@@ -99,7 +99,7 @@ def test_opening_obstruction_is_not_a_grip(grasp):
         ("lost", "失锁"),
         ("stale", "反馈过期"),
         ("fault", "舵机故障"),
-        ("hot", "反馈异常"),
+        ("hot", "温度 55°C"),
         ("goal", "改写"),
         ("lag", "跟踪偏差过大"),
     ],
@@ -156,6 +156,10 @@ def _deep_grip(grasp):
     assert link.commands[-1] == 2638
     written = len(link.commands)
     assert tick(19.5, 2670, 85)["command_count"] is None
+    for limit in (250, 300, 350, 400):
+        sample = tick(19.5, 2670, 85)
+        assert sample["command_count"] is None
+        assert sample["follower_torque_limit"] == limit
     # 连续深捏、方向正确、仍低于限矩时才低速加紧。
     for _ in range(45):
         tick(19.5, 2670, 85)
@@ -172,20 +176,26 @@ def test_deep_grip_stops_at_35_mm_then_releases(grasp):
     assert tick(56.438, 2670, 200)["command_count"] is None
     assert tick(56.438, 2670, 200)["command_count"] == 2699
     assert station.link.profiles[-1] == (100, 0, 3000)
-    assert all(packet[1] == 41 for packet in station.link.writes)
+    assert all(packet[1] in (41, 48) for packet in station.link.writes)
+    assert station.link.reg[48:50] == bytes((200, 0))
 
 
-def test_relaxing_to_normal_range_reduces_extra_pressure_on_thick_object(grasp):
+@pytest.mark.parametrize("angle", [19.51, 20, 25])
+def test_relaxing_reduces_extra_pressure_on_thick_object(grasp, angle):
     station, tick = grasp
     _deep_grip(grasp)
-    assert tick(25, 2670, 200)["command_count"] == 2670 - 32
+    sample = tick(angle, 2670, 200)
+    assert sample["command_count"] == 2670 - 32
+    assert sample["follower_torque_limit"] == 200
     assert station.link.reg[40]
 
 
 def test_deep_grip_still_respects_limit_and_actual_issued_distance(grasp):
     station, tick = grasp
-    for _ in range(20):
-        tick(19, 2670, 200)
+    for load in (200, 200, 250, 300, 350):
+        tick(19, 2699, load)
+    for _ in range(15):
+        assert tick(19, 2699, 400)["follower_phase"] == "holding"
     assert station.link.commands == [2699, 2667]
     with pytest.raises(RuntimeError, match="跟踪偏差过大"):
         tick(19, 2628, 100)
@@ -216,6 +226,9 @@ def test_deep_grip_no_further_closure_on_load_loss(grasp):
         ("full_grip_deg", 25),
         ("max_contact_lead_mm", 35.01),
         ("max_contact_lead_mm", 0),
+        ("torque_pct", 41),
+        ("torque_pct", 20),
+        ("torque_pct", True),
     ],
 )
 def test_reject_invalid_squeeze_before_any_io(opening_station, key, value):

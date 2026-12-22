@@ -1,4 +1,4 @@
-"""ST3215 独立串口链路。只写 RAM 中的位置与使能，不改变限矩和校准。"""
+"""ST3215 独立串口链路。只写 RAM 中的位置、使能和托管运行限矩。"""
 
 import os
 import re
@@ -13,6 +13,9 @@ from .base import ServoState
 # ST3215 RAM 41、44、46 的原始值，依次为加速度、时间、速度。
 _HOLD_PROFILE = (5, 0, 100)
 _TRACKING_PROFILE = (100, 0, 3000)
+_BASE_LIMIT = 200
+_RESTORE_LIMIT = struct.pack("<BH", 48, _BASE_LIMIT)
+_READ_LIMIT = bytes((48, 2))
 
 
 def _unused_device(name: str, proc: Path = Path("/proc")) -> Path:
@@ -74,6 +77,7 @@ class ST3215Gripper:
         follow: bool,
         managed: bool = False,
         position_enables_torque: bool = False,
+        boost_limit: int | None = None,
     ):
         self._port = port
         self._id = servo_id
@@ -81,6 +85,8 @@ class ST3215Gripper:
         self._follow = follow
         self._managed = managed
         self._position_enables_torque = position_enables_torque
+        self._boost_limit = boost_limit
+        self._restore_limit = False
         self._must_release = False
         self._motion_profile: tuple[int, int, int] | None = None
         self._link = None
@@ -100,6 +106,7 @@ class ST3215Gripper:
         finally:
             link, self._link = self._link, None
             self._must_release = False
+            self._restore_limit = False
             self._motion_profile = None
             link.close()
 
@@ -107,8 +114,15 @@ class ST3215Gripper:
         if self._link is None or not self._must_release:
             raise RuntimeError("未接管左夹爪，不能卸力")
         self._motion_profile = None
-        # 本次连接发过可能使能的指令才允许卸力。CAN 故障时仍持有排他串口，
-        # 只允许关力矩和回读，任何位置指令都不得重发。
+        try:
+            self._disable()
+            if self._restore_limit:
+                self._restore_after_disable()
+        finally:
+            self._must_release = False
+
+    def _disable(self) -> None:
+        # CAN 故障时仍持有排他串口，先卸力，禁止重发任何位置或加力指令。
         for _ in range(3):
             try:
                 if self._link.in_waiting:
@@ -118,12 +132,69 @@ class ST3215Gripper:
                 if all(
                     self._request(2, bytes((40, 1)), 1) == bytes((0,)) for _ in range(2)
                 ):
-                    self._must_release = False
                     return
             except (RuntimeError, OSError):
                 continue
-        self._must_release = False  # 三次均未确认，关闭连接时不再重复这组指令。
         raise RuntimeError("无法确认左夹爪已卸力，请立即核对现场")
+
+    def _restore_after_disable(self) -> None:
+        # 加力写入丢应答时也要检查实值。卸力后只允许降到 200，绝不抬高限矩。
+        try:
+            current = self._read_limit(cleanup=True)
+            if current > _BASE_LIMIT:
+                self._request(3, _RESTORE_LIMIT, 0, cleanup=True)
+                current = self._read_limit(cleanup=True)
+            if current != _BASE_LIMIT:
+                raise RuntimeError(f"限矩回读 {current}")
+            self._restore_limit = False
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError("左夹爪已卸力，未确认限矩恢复至 20%，请检查") from exc
+        finally:
+            try:
+                if self._request(2, bytes((40, 1)), 1) != b"\x00":
+                    raise RuntimeError("恢复限矩后使能位异常")
+            except (RuntimeError, OSError):
+                self._disable()
+
+    def _read_limit(self, *, cleanup: bool = False) -> int:
+        data = self._request(2, _READ_LIMIT, 2, cleanup=cleanup)
+        return int.from_bytes(data, "little")
+
+    def set_torque_limit(
+        self, state: ServoState, limit: int, ready: Callable[[], None]
+    ) -> None:
+        if not (
+            self._managed
+            and self._follow
+            and self._must_release
+            and state.enabled
+            and self._boost_limit is not None
+            and callable(ready)
+        ):
+            raise RuntimeError("左夹爪未接管或未配置加力，禁止写限矩")
+        if not (
+            type(limit) is int
+            and _BASE_LIMIT <= limit <= self._boost_limit <= min(400, state.max_torque)
+            and _BASE_LIMIT <= state.torque <= self._boost_limit
+            and (limit == _BASE_LIMIT or 0 < limit - state.torque <= 50)
+        ):
+            raise RuntimeError("左夹爪运行限矩或加力步长异常")
+        if limit > _BASE_LIMIT and (
+            not 0 < state.load <= state.torque
+            or state.load_reverse
+            or state.speed
+            or state.moving
+            or state.goal >= state.position
+        ):
+            raise RuntimeError("左夹爪未确认静止闭合受力，禁止加力")
+        # 发包前标记，丢应答也必须走卸力及恢复路径。加力写入不重试。
+        self._restore_limit = True
+        self._request(3, struct.pack("<BH", 48, limit), 0, ready)
+        actual = self._read_limit()
+        if actual != limit:
+            raise RuntimeError(f"左夹爪限矩写入未确认（应为 {limit}，回读 {actual}）")
+        self._restore_limit = limit != _BASE_LIMIT
+        ready()
 
     def _request(
         self,
@@ -131,6 +202,8 @@ class ST3215Gripper:
         payload: bytes,
         size: int,
         ready: Callable[[], None] | None = None,
+        *,
+        cleanup: bool = False,
     ) -> bytes:
         if self._link is None:
             raise RuntimeError("从夹爪未连接")
@@ -139,6 +212,14 @@ class ST3215Gripper:
         releasing = self._must_release and (
             (opcode == 3 and payload == bytes((40, 0)))
             or (opcode == 2 and payload == bytes((40, 1)))
+            or (
+                cleanup
+                and self._restore_limit
+                and (
+                    (opcode == 3 and payload == _RESTORE_LIMIT)
+                    or (opcode == 2 and payload == _READ_LIMIT)
+                )
+            )
         )
         if not releasing:
             self._check()
@@ -205,6 +286,7 @@ class ST3215Gripper:
             goal=word(42),
             enabled=bool(data[40 - 3]),
             torque=word(48),
+            max_torque=word(16),
             offset=word(31),
             low=word(9),
             high=word(11),

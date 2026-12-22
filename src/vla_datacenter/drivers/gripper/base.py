@@ -32,6 +32,7 @@ class ServoState:
     current: int = 0
     feedback_goal: int = 0
     load_reverse: bool = False
+    max_torque: int = 0
 
     def check_hold(self, before: "ServoState", *, require_enabled: bool) -> None:
         """核对接管时的原位回读。目标必须精确匹配，测量量按使能状态检查。"""
@@ -48,6 +49,7 @@ class ServoState:
             reject("未确认使能")
         for name, old, new in (
             ("限矩", before.torque, self.torque),
+            ("最大限矩", before.max_torque, self.max_torque),
             ("零点偏移", before.offset, self.offset),
             ("下限", before.low, self.low),
             ("上限", before.high, self.high),
@@ -100,6 +102,12 @@ class MasterGripper(Gripper[MasterSample], Protocol):
 
 @runtime_checkable
 class FollowerGripper(Gripper[ServoState], Protocol):
+    def set_torque_limit(
+        self, state: ServoState, limit: int, ready: Callable[[], None]
+    ) -> None:
+        """仅在接管后调整运行限矩，回读确认后才返回。"""
+        ...
+
     def engage(self, state: ServoState, ready: Callable[[], None]) -> None:
         """仅在请求管理使能时使用，退出时由驱动核对卸力。"""
         ...

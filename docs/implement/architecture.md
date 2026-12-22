@@ -62,7 +62,7 @@ src/vla_datacenter/
 
 [create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
 
-`MotionPair` 仅在启动影子模式且有配置时通过 [create_gripper_pair](../../src/vla_datacenter/runtime/grippers.py) 组合两个夹爪对象。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调夹爪采样、对位、跟随和记录，详见[夹爪驱动](gripper.md)。
+`MotionPair` 仅在启动影子模式且有配置时通过 [create_gripper_pair](../../src/vla_datacenter/runtime/grippers.py) 组合两个夹爪对象。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调夹爪采样、接管、跟随和记录。
 
 ## 设备与相机
 
@@ -205,13 +205,17 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 `shadow.gripper_open_on_start` 指示是否自动张开左爪。启动期间也允许确认 `shadow_off`，录制和回位期间仍拒绝。运动线程复用录制快照发布 `shadow.follower_grip`，字段为 `width_mm`、`load`、`torque_limit` 和 `phase`。阶段值为 `opening`、`following`、`tightening` 或 `holding`。回位、停止、无有效采样或采样超过 100 ms 时返回 null。状态查询不触发硬件读取。
 
+[2080 配置](../../configs/gripper_2080.json) 的 `squeeze.torque_pct` 为 40。启动和正常跟随沿用 20%（原值 200）。仅在右爪角度 ≤ 19.5° 且左爪持续闭合接触时分级升至 40%（原值 400）。退出深捏或接触消失时恢复 20%，停止时卸力并尝试恢复。调整限矩只写 ST3215 的 RAM 48 并回读核对，不修改 EEPROM。该流程尚未进行真机运动验证。
+
+左爪限矩、电压、温度、零点偏移、舵机限位和实测位置分别校验。异常正文列出失败项及读数，日志附加当次故障帧。控制锁、反馈时效、行程及过载保护保持有效。
+
 跟随中提交 `return_home` 须额外传 `resume_shadow: true`，独立回位省略该字段。请求与当前影子状态不匹配、正在录制或保存、影子启停中或已有回位任务均返回 409。跟随中回位还须确认当前线程存活、双锁归本服务、两侧七轴速度反馈均在 ±0.02 rad/s 以内。受理后 `state=homing`、`shadow.state=on`、`shadow.busy=true`。同一运动线程重新核对持锁和 HOME 版本，暂停跟随并确认托管左爪卸力。保留上轮关节目标及右侧重力补偿，用 1 秒逐步恢复持位刚度。回位前后在持续发送持位目标的同时检查静止反馈，回位后确认相对 HOME 的各轴偏差及双臂各轴差均在 3° 以内。随后进入 `starting`，重新确认 MIT、夹爪对位和接管，准备完成才回到 `on`。中途异常按故障退出，禁止自动重试。
 
 [MotionPair.reserve()](../../src/vla_datacenter/runtime/motion.py) 在受理独立回 HOME 或影子启动请求前取得双臂控制锁，按上述流程排查一次旧控制程序。运动线程沿用同一组锁，每侧仅连接一次。核对固件、反馈、驱动状态与静止条件后才能接管。逐轴发送前复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。跟随中回位与录制沿用影子模式的控制会话，启动录制仍核对任务归属、设备反馈和画面时效，不重新加锁或扫描进程。
 
 `_establish()` 在首轮发送前开始计时，确认窗口为 150 ms。首轮双臂目标都发完后记录时间，每次检查要求两侧最新状态帧同时晚于该时间且模式为 `MOVE_MIT`。超时提示取自最近一次检查，不补发指令或补读状态。服务日志附加首轮耗时和左右状态帧相对首轮结束的时间差。若时间差小于或等于零，即使模式为 `MOVE_MIT` 也不能确认。
 
-回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。夹爪见[独立驱动](gripper.md)。没有碰撞检测或工作区地图。
+回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。没有碰撞检测或工作区地图。
 
 [CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
 

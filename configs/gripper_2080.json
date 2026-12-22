@@ -9,6 +9,7 @@
   "grip_on_contact": true,
   "squeeze": {
     "full_grip_deg": 19.5,
+    "torque_pct": 40,
     "min_count": 1931,
     "max_contact_lead_mm": 35.0
   },

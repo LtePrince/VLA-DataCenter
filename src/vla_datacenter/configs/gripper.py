@@ -101,12 +101,13 @@ class MasterSpring(BaseModel):
 
 
 class Squeeze(BaseModel):
-    """右手深捏时的额外闭合行程，不修改舵机限矩。"""
+    """右手深捏时的额外闭合行程，可独立启用带载加力。"""
 
     model_config = ConfigDict(
         frozen=True, strict=True, extra="forbid", allow_inf_nan=False
     )
     full_grip_deg: float = Field(gt=0, le=100)
+    torque_pct: int | None = Field(default=None, gt=20, le=40)
     min_count: int = Field(gt=0, lt=4095)
     max_contact_lead_mm: float = Field(gt=0, le=35)
 
@@ -143,6 +144,8 @@ class GripperConfig(BaseModel):
             cal = self.calibration
             if not (self.grip_on_contact and self.open_on_start):
                 raise ValueError("深捏夹持需要启用接触夹持和启动张开")
+            if self.squeeze.torque_pct is not None and cal.max_torque_pct != 20:
+                raise ValueError("启用深捏加力需要 20% 的基础限矩")
             if (
                 not cal.closed_count + 10
                 <= self.squeeze.min_count
@@ -170,6 +173,12 @@ class GripperConfig(BaseModel):
             ):
                 raise ValueError("休止位与闭合区之间的示教行程不足")
         return self
+
+    @property
+    def boost_limit(self) -> int | None:
+        if self.squeeze and self.squeeze.torque_pct is not None:
+            return self.squeeze.torque_pct * 10
+        return None
 
     @property
     def command_limits(self) -> tuple[int, int]:

@@ -37,7 +37,7 @@ class ManagedLink(Link):
         return [packet for packet in self.packets if packet[0] == 3]
 
     def write(self, request):
-        if request[5] != 40:
+        if request[5] not in (40, 48):
             size = super().write(request)
             if request[4] == 3:
                 if self.auto_enable:
@@ -53,6 +53,12 @@ class ManagedLink(Link):
         packet = request[4:-1]
         if packet == _READ_ENABLE:
             data = self.reg[40:41]
+        elif packet == bytes((2, 48, 2)):
+            data = self.reg[48:50]
+        elif packet[:2] == bytes((3, 48)):
+            assert len(packet) == 4
+            self.reg[48:50] = packet[2:]
+            data = b""
         else:
             assert packet in (_ENABLE, _DISABLE)
             if (packet, self.failure) not in (
@@ -63,7 +69,9 @@ class ManagedLink(Link):
             data = b""
         body = bytes((1, len(data) + 2, 0)) + data
         self.pending = b"\xff\xff" + body + bytes((~sum(body) & 255,))
-        if packet == _ENABLE and self.failure == "no_ack":
+        if (packet == _ENABLE and self.failure == "no_ack") or (
+            packet[0:2] == bytes((3, 48)) and self.failure == "torque_no_ack"
+        ):
             self.pending = b""
         return len(request)
 
@@ -105,8 +113,14 @@ def _settle(station):
 
 def _check_release(link):
     assert link.closed and link.reg[40] == 0
-    assert link.packets[-3:] == [_DISABLE, _READ_ENABLE, _READ_ENABLE]
     assert link.writes.count(_DISABLE) == 1
+    start = link.packets.index(_DISABLE)
+    assert link.packets[start : start + 3] == [_DISABLE, _READ_ENABLE, _READ_ENABLE]
+    tail = link.packets[start + 3 :]
+    if tail:
+        read_limit = bytes((2, 48, 2))
+        assert tail == [read_limit, bytes((3, 48, 200, 0)), read_limit, _READ_ENABLE]
+        assert link.reg[48:50] == bytes((200, 0))
 
 
 def test_home_keeps_connections_and_restarts_full_alignment(station, monkeypatch):

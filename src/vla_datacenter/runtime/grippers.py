@@ -51,6 +51,7 @@ def create_gripper_pair(
         follow=config.mode == "follow",
         managed=config.manage_follower,
         position_enables_torque=config.position_enables_torque,
+        boost_limit=config.boost_limit,
     )
     return GripperPair(master, follower, config)
 
@@ -88,6 +89,7 @@ class GripperPair:
         self._issued_lead = _MAX_LEAD
         self._phase: str | None = None
         self._torque: int | None = None
+        self._deep_contact = False
 
     @property
     def ready(self) -> bool:
@@ -194,7 +196,7 @@ class GripperPair:
                 if now - self._last_control < _CONTROL_PERIOD:
                     if not (self._engaged and self._config.fast_follow):
                         return dict(self._snapshot)
-                    # 接管后每轮都要检查两端。只读轮次不占用下次控制机会。
+                    # 每轮检查两端。中间轮次只允许撤销加力，不推进目标。
                     control = False
             aligned = now - self._started < _SETTLE
             self._sample(aligned=aligned, control=control)
@@ -287,11 +289,22 @@ class GripperPair:
                     command = self._open_follower(
                         state, target, fresh, ready, control=control
                     )
-                elif not control:
-                    self._check_progress(state, contact=self._in_contact(state))
                 elif fast:
-                    confirmed = fresh and self._confirmed_angle(angle)
-                    command = self._track_follower(state, target, confirmed, ready)
+                    new_control = control and fresh
+                    confirmed = new_control and self._confirmed_angle(angle)
+                    changed = self._adjust_limit(
+                        state,
+                        feedback,
+                        ready,
+                        new_control=new_control,
+                        confirmed=confirmed,
+                    )
+                    if not control:
+                        self._check_progress(state, contact=self._in_contact(state))
+                    else:
+                        command = self._track_follower(
+                            state, target, confirmed, ready, limit_changed=changed
+                        )
                 elif fresh:
                     command = self._follow(target, state, aligned, ready)
             if (
@@ -322,7 +335,9 @@ class GripperPair:
                 else None
             ),
             "follower_enabled": state.enabled,
-            "follower_torque_limit": state.torque,
+            "follower_torque_limit": self._torque
+            if self._torque is not None
+            else state.torque,
             "follower_load": state.load,
             "follower_load_reverse": state.load_reverse,
             "follower_current_raw": state.current,
@@ -375,17 +390,40 @@ class GripperPair:
     def _validate_follower(
         self, cal: Calibration, state: ServoState, initial_target: int | None = None
     ) -> None:
-        if (
-            not 0 < state.torque <= cal.max_torque_pct * 10
-            or not cal.min_voltage_v <= state.voltage <= cal.max_voltage_v
-            or not 0 < state.temperature < 55
-            or state.offset != cal.offset_raw
-            or not state.low <= cal.closed_count < cal.open_count <= state.high
-            or not cal.closed_count <= state.position <= cal.open_count
-        ):
-            raise RuntimeError("从夹爪标定、力矩、供电或反馈异常")
-        if self._torque is not None and state.torque != self._torque:
-            raise RuntimeError("左夹爪限矩发生变化，已停止控制")
+        issues = []
+        base = cal.max_torque_pct * 10
+        boost = self._config.boost_limit
+        if boost and not boost <= state.max_torque <= 1000:
+            issues.append(f"舵机最大限矩原值 {state.max_torque}（需要 {boost}～1000）")
+        if boost and self._torque is None and state.torque != base:
+            issues.append(f"启动限矩原值 {state.torque}（应为 {base}）")
+        elif self._torque is not None and state.torque != self._torque:
+            issues.append(f"限矩发生变化（应为 {self._torque}，实测 {state.torque}）")
+        elif not 0 < state.torque <= (boost or base):
+            issues.append(f"限矩原值 {state.torque}（允许 1～{base}）")
+        if not cal.min_voltage_v <= state.voltage <= cal.max_voltage_v:
+            issues.append(
+                f"电压 {state.voltage:.1f} V"
+                f"（允许 {cal.min_voltage_v}～{cal.max_voltage_v} V）"
+            )
+        if not 0 < state.temperature < 55:
+            issues.append(f"温度 {state.temperature}°C（须高于 0°C 且低于 55°C）")
+        if state.offset != cal.offset_raw:
+            issues.append(f"零点偏移 {state.offset}（标定值 {cal.offset_raw}）")
+        if not state.low <= cal.closed_count < cal.open_count <= state.high:
+            issues.append(
+                f"舵机限位 {state.low}～{state.high} 格"
+                f"（须覆盖标定范围 {cal.closed_count}～{cal.open_count} 格）"
+            )
+        if not cal.closed_count <= state.position <= cal.open_count:
+            issues.append(
+                f"实测位置 {state.position} 格"
+                f"（标定范围 {cal.closed_count}～{cal.open_count} 格）"
+            )
+        if issues:
+            error = RuntimeError("左夹爪" + "，".join(issues))
+            error.add_note(f"左夹爪故障帧 {state}")
+            raise error
         self._torque = state.torque
         # 手动跟随时，负载可以抵达现有限矩。自动张开、接管时不允许饱和。
         manual = self._config.grip_on_contact and self.ready and self._engaged
@@ -481,11 +519,60 @@ class GripperPair:
             and abs(state.position - self._control_snapshot["follower_count"]) <= 1
         )
 
+    def _adjust_limit(
+        self,
+        state: ServoState,
+        feedback: MasterSample,
+        ready: Callable[[], None],
+        *,
+        new_control: bool,
+        confirmed: bool,
+    ) -> bool:
+        """升限要求两次新控制帧确认，撤销加力不等角度跳变确认。"""
+        maximum = self._config.boost_limit
+        if maximum is None:
+            return False
+        base = self._config.calibration.max_torque_pct * 10
+        contact = self._in_contact(state)
+        if not (
+            self.ready
+            and contact
+            and not state.moving
+            and state.goal < state.position
+            and abs(state.position - self._snapshot["follower_count"]) <= 1
+            and feedback.angle_deg <= self._config.squeeze.full_grip_deg
+            and 0 <= time.time() - feedback.timestamp < _SAMPLE_BUDGET
+        ):
+            self._deep_contact = False
+            if state.torque == base:
+                return False
+            limit = base
+        else:
+            if not new_control:
+                return False
+            eligible = self._deep_contact and confirmed
+            self._deep_contact = True
+            if not eligible or state.torque >= maximum:
+                return False
+            self._check_progress(state, contact=True)
+            limit = min(state.torque + 50, maximum)
+        self.follower.set_torque_limit(state, limit, ready)
+        self._torque = limit
+        self._phase = "tightening" if limit > base else "following"
+        return True
+
     def _track_follower(
-        self, state: ServoState, target: int, confirmed: bool, ready: Callable[[], None]
+        self,
+        state: ServoState,
+        target: int,
+        confirmed: bool,
+        ready: Callable[[], None],
+        *,
+        limit_changed: bool,
     ) -> int | None:
         """右手决定目标。负载只能辅助判断接触，不能证明已经抓稳。"""
-        self._phase = "following"
+        if not limit_changed:
+            self._phase = "following"
         gripping = self._config.grip_on_contact and self._closing
         normal_min, normal_max = self._config.calibration.follow_limits
         # 较厚的物体上，右手退出深捏区时，映射开度可能仍比舵机目标小。
@@ -494,7 +581,8 @@ class GripperPair:
             confirmed
             and gripping
             and self._issued_lead > _MAX_LEAD
-            and target >= normal_min
+            and self._config.squeeze is not None
+            and target > self._config.squeeze.min_count
             and state.position - state.goal > _MAX_LEAD
         ):
             target = max(target, state.position - _MAX_LEAD)
@@ -511,6 +599,9 @@ class GripperPair:
         contact = self._in_contact(state)
         # 仅人工闭合且有同向负载时可维持夹持。反向指令不因上一帧受阻而丢失。
         self._check_progress(state, contact=contact or releasing)
+        # 升限帧不叠加闭合位移。降限后仍优先响应松手，保留所有跟踪检查。
+        if limit_changed and not releasing:
+            return None
         if contact and not releasing:
             self._phase = "holding"
             if not confirmed or state.load == state.torque:

@@ -30,6 +30,7 @@ def test_read_st3215_snapshot():
         goal=2279,
         enabled=False,
         torque=200,
+        max_torque=1000,
         offset=0,
         low=0,
         high=4095,
