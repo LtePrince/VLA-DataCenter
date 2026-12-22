@@ -17,6 +17,13 @@ uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 
 第四组检查手动读取的路由、按臂限频、控制锁独立性和异常恢复。模拟总线逐字节比对 16 帧与 SDK 打包的查询帧，验证参数单位、时间戳、缺帧、过期帧、超时及套接字关闭。
 
+运行以下测试可验证双臂独立实例、双锁、夹爪对象和影子模式初始化。虚拟 CAN 从 `MOVE_J` 开始，收到正确模式指令后才切换。另模拟左臂持续回复 `MOVE_J`、右臂确认和状态帧未更新。模拟串口验证只读模式、重新打开与故障清理。
+
+```sh
+uv run pytest -q -rs test/test_arm_factory.py test/test_collection_motion.py
+uv run pytest -q test/test_gripper_shadow.py test/test_arm_gripper_integration.py
+```
+
 ## 现场检查
 
 以下命令用于接入真机，当前尚未做现场验证。先由现场操作员确认正确的机械臂、CAN 接口、固件和工作区状态。确认其他控制者已退出，特别是未使用共享锁的 `zerog.py`。配合旧系统时，同一设备的各个进程需要看到同一目录下的锁文件。
@@ -35,7 +42,7 @@ uv run vla-datacenter arm check --side left
 uv run vla-datacenter arm check --side right
 ```
 
-也可手动传入 `--channel` 和 `--firmware`，两个参数必须成对使用，不能与 `--side` 混用。两种选择方式都适用于 `check` 和 `hold`。`CHANNEL` 填实际接口名，`FW` 填 SDK 驱动名，例如 1.11 选 `v111`，1.23 选 `v112`。
+也可手动传入 `--channel` 和 `--firmware`，两个参数必须成对使用，不能与 `--side` 混用。两种选择方式都适用于 `check` 和 `hold`。`CHANNEL` 填实际接口名，`FW` 填 SDK 驱动名，现场 UMI 版 SDK 中 1.11 选 `v111`，1.23 选 `v112`。其他版本参考[项目说明](../README.md#左右臂配置)。
 
 ```sh
 uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"

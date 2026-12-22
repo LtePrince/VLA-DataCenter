@@ -2,7 +2,9 @@
 
 ## 生命周期
 
-`drivers.gripper.create_gripper(right_sdk_robot, check)` 使用当前右臂的 pyAgxArm 连接。没有 `VLA_GRIPPER_CONFIG` 时返回 `None`，不导入 pyserial、不访问设备。指定路径必须指向本项目独立维护的 JSON 文件。驱动不调用旧脚本、UDP 中继、配置文件或控制服务。
+[create_gripper_pair(right_arm, check)](../../src/vla_datacenter/runtime/grippers.py) 从 [configs/gripper.py](../../src/vla_datacenter/configs/gripper.py) 加载配置。没有 `VLA_GRIPPER_CONFIG` 时返回 `None`，不导入 pyserial、不访问设备。指定路径必须指向本项目独立维护的 JSON 文件。驱动不调用旧脚本、UDP 中继、配置文件或控制服务。
+
+[Gripper](../../src/vla_datacenter/drivers/gripper/base.py) 统一 `open()`、`read()` 和 `close()`。`AgxGripper` 从右臂 SDK 读取不可变的 `MasterSample`，只提供反馈。`ST3215Gripper` 管理串口并返回 `ServoState`，仅跟随模式允许写入。两者由 `GripperPair` 配对，先开主端再开从端，关闭顺序相反。串口打开失败也会停用主端。
 
 - `open()` 在双臂持锁后创建串口链路。每个右臂 SDK 实例只注册一次 `agx_gripper`。串口打开后在 220 ms 的等待窗口内寻找两帧不同的新反馈，验证两侧状态，期间不下发位置。重复开启影子模式会复用同一个夹爪对象，若配置已更改需要先断开并重新连接双臂。
 - `step()` 由双臂运动线程同步调用。每隔至少 35 ms 采样一次，在 50 Hz 的调用下通常为 25 Hz。中间周期返回上次样本的副本。记录端可通过时间戳识别重复样本。
@@ -36,10 +38,10 @@
 
 ## 数据与写入约束
 
-`shadow.py` 从 SDK 读取 0x2A8 角度反馈，拒绝宽度模式、故障码和跨帧变化。反馈时间与控制间隔不得超过 100 ms。跟随还要求主端状态字为 0xC0，夹持力绝对值不超过 1 N，角度在标定范围且相邻差不超过 10°。不会把 100° 附近回绕到 0° 的数据解释为闭合。跟随时从端必须已使能，温度在 0 至 55°C 开区间，负载原值低于限矩，并满足电压、偏移、角度限位与位置条件。
+`agx.py` 从 SDK 读取 0x2A8 角度反馈，拒绝宽度模式、故障码和跨帧变化。反馈时间与控制间隔不得超过 100 ms。跟随还要求主端状态字为 0xC0，夹持力绝对值不超过 1 N，角度在标定范围且相邻差不超过 10°。不会把 100° 附近回绕到 0° 的数据解释为闭合。跟随时从端必须已使能，温度在 0 至 55°C 开区间，负载原值低于限矩，并满足电压、偏移、角度限位与位置条件。
 
 `st3215.py` 每轮以一次 READ 读取寄存器 3 至 70。请求和响应使用小端编码，核对响应 ID、长度、错误字节与校验和，可识别半双工回显。读超时 6 ms，写超时 4 ms。首次对位要求静止、实测与映射目标差不超过 10 个计数、当前目标与实测差不超过 3 个计数。过渡结束后主端必须主动越过初始对位误差区才允许首次移动。随后按标定线性插值，两端各留至少 5 mm，目标变化小于 3 个计数时不写。单次最多调整 3 个计数，实际与新旧目标相差均不得超过 6 个计数。只允许写 RAM 41 至 47 号寄存器，加速度值 5、时间 0、速度值 100。确认包丢失即退出，下次读取还会核对舵机实际目标。
 
 样本包含 `mode`、`master_timestamp`、`master_deg`、`master_force_n`、`follower_timestamp`、`follower_count`、`follower_offset_raw`、`follower_mm`、`follower_enabled`、`follower_torque_limit`、`follower_voltage_v`、`follower_temperature_c`、`command_count`。时间为 Unix 秒，主端取 CAN 帧时间，从端取串口读取完成时刻。宽度无法换算时为 `null`，本次采样未写入时 `command_count` 为 `null`。
 
-`test/test_gripper_shadow.py` 用内存应答包、模拟 SDK 与虚拟时钟测试。仍需另行验证现场串口连续读取的支持情况、时延、反馈频率、校准与机械表现。
+`test/test_gripper_shadow.py` 和 `test/test_arm_gripper_integration.py` 用内存应答包、模拟 SDK 与虚拟时钟测试。仍需另行验证现场串口连续读取的支持情况、时延、反馈频率、校准与机械表现。

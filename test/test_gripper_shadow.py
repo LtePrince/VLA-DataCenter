@@ -6,7 +6,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from vla_datacenter.drivers.gripper import create_gripper, shadow, st3215
+from vla_datacenter.configs.gripper import Calibration
+from vla_datacenter.drivers.gripper import (
+    AgxGripper,
+    FollowerGripper,
+    Gripper,
+    MasterGripper,
+    ST3215Gripper,
+    agx,
+    st3215,
+)
+from vla_datacenter.runtime import grippers
+from vla_datacenter.runtime.grippers import create_gripper_pair
 
 
 class Clock:
@@ -38,6 +49,9 @@ class Robot:
 
     def has_comm_error(self):
         return False
+
+    def create_master_gripper(self, check):
+        return AgxGripper(self, check)
 
     def init_effector(self, name):
         assert name == "agx_gripper"
@@ -135,13 +149,14 @@ def rig(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setenv("VLA_GRIPPER_CONFIG", str(path))
-    monkeypatch.setattr(shadow, "time", clock)
+    monkeypatch.setattr(agx, "time", clock)
+    monkeypatch.setattr(grippers, "time", clock)
     monkeypatch.setattr(st3215, "_serial", lambda name: link)
 
     def make():
         path.write_text(json.dumps(config))
         path.chmod(0o600)
-        return create_gripper(robot, robot.check)
+        return create_gripper_pair(robot, robot.check)
 
     def settled():
         grip = make()
@@ -165,7 +180,7 @@ def rig(monkeypatch, tmp_path):
 
 def test_no_config_or_invalid_config_cannot_touch_hardware(monkeypatch, rig):
     monkeypatch.delenv("VLA_GRIPPER_CONFIG")
-    assert create_gripper(None, None) is None
+    assert create_gripper_pair(None, None) is None
     monkeypatch.setenv("VLA_GRIPPER_CONFIG", str(rig.path))
     for key, value in [
         ("master_open_deg", 11),
@@ -331,7 +346,7 @@ def test_no_retransmission_on_lost_ack(rig):
 
 
 def test_endpoints_keep_distance(rig):
-    cal = shadow.Calibration(**rig.config["calibration"])
+    cal = Calibration(**rig.config["calibration"])
     assert cal.width(cal.target(cal.master_closed_deg)) == 5
     assert cal.width(cal.target(cal.master_open_deg)) == 155
     with pytest.raises(RuntimeError):
@@ -378,7 +393,7 @@ def test_file_permissions_and_port(rig):
     rig.make()
     rig.path.chmod(0o666)
     with pytest.raises(RuntimeError, match="权限异常"):
-        create_gripper(rig.robot, rig.robot.check)
+        create_gripper_pair(rig.robot, rig.robot.check)
     rig.config["port"] = "/dev/ttyACM0"
     with pytest.raises(ValueError):
         rig.make()
@@ -395,3 +410,43 @@ def test_no_spontaneous_motion_after_settling_with_alignment_tolerance(rig):
     rig.robot.msg.value = 49
     grip.step()
     assert rig.link.commands == [2197]
+
+
+def test_independent_grippers_are_lazy_and_observe_cannot_write(rig):
+    rig.config.update(mode="observe", calibration=None)
+    pair = rig.make()
+    master, follower = pair.master, pair.follower
+    assert isinstance(master, AgxGripper)
+    assert isinstance(follower, ST3215Gripper)
+    assert isinstance(master, Gripper) and isinstance(master, MasterGripper)
+    assert isinstance(follower, Gripper) and isinstance(follower, FollowerGripper)
+    assert not hasattr(master, "move")
+    for device in (master, follower):
+        with pytest.raises(RuntimeError, match="未连接"):
+            device.read()
+    assert not rig.robot.registrations and not rig.link.requests
+    pair.open()
+    assert master.read().angle_deg == 50
+    assert follower.read().position == 2200
+    with pytest.raises(RuntimeError, match="观察模式"):
+        follower.move(2201, lambda: None)
+    assert not rig.link.commands
+    pair.close()
+    for device in (master, follower):
+        with pytest.raises(RuntimeError, match="未连接"):
+            device.read()
+
+
+def test_open_serial_failure_also_closes_master(rig, monkeypatch):
+    def fail(port):
+        raise OSError("串口打开失败")
+
+    monkeypatch.setattr(st3215, "_serial", fail)
+    pair = rig.make()
+    with pytest.raises(OSError, match="串口打开失败"):
+        pair.open()
+    with pytest.raises(RuntimeError, match="未连接"):
+        pair.master.read()
+    assert rig.robot.registrations == 1
+    assert not rig.link.requests
+    pair.close()

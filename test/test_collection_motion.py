@@ -3,11 +3,9 @@
 import fcntl
 import math
 import os
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -25,8 +23,8 @@ VIA = [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 @pytest.fixture(autouse=True)
 def gripper(monkeypatch):
-    stub = SimpleNamespace(create_gripper=Mock(return_value=None))
-    monkeypatch.setitem(sys.modules, "vla_datacenter.drivers.gripper", stub)
+    stub = Mock(return_value=None)
+    monkeypatch.setattr(motion, "create_gripper_pair", stub)
     return stub
 
 
@@ -199,13 +197,46 @@ def test_loss_of_either_lock_stops_both(rig, fault):
     assert count == (len(left.sent), len(right.sent))
 
 
-def test_new_mit_feedback_required(rig):
+@pytest.mark.parametrize(
+    ("left_ok", "right_ok", "details"),
+    [
+        (False, True, "左臂反馈 MOVE_J，右臂已确认"),
+        (True, False, "左臂已确认，右臂反馈 MOVE_J"),
+        (False, False, "左臂反馈 MOVE_J，右臂反馈 MOVE_J"),
+    ],
+)
+def test_new_mit_feedback_required(rig, left_ok, right_ok, details):
     pair, left, right = rig
-    right.auto_mit = False
-    right.status.mode_feedback = 1
+    left.auto_mit, right.auto_mit = left_ok, right_ok
     pair.open()
-    with pytest.raises(ArmNotReady, match="MOVE_MIT"):
+    with pytest.raises(ArmNotReady, match="MOVE_MIT 确认超时") as exc:
         pair.prepare_shadow()
+    assert details in str(exc.value)
+    assert all(channel in exc.value.__notes__[0] for channel in CHANNELS.values())
+    assert not any(c["t_ff"] for c in right.sent)
+    assert not pair.ready
+
+
+def test_old_mit_sample_does_not_count_as_confirmation(rig, monkeypatch):
+    pair, left, right = rig
+    right.status.mode_feedback = 6
+    read = right.get_arm_status
+    frozen = None
+
+    def old_status():
+        nonlocal frozen
+        if not right.sent:
+            return read()
+        if frozen is None:
+            frozen = read()
+            frozen.timestamp -= 0.02
+        return frozen
+
+    monkeypatch.setattr(right, "get_arm_status", old_status)
+    pair.open()
+    with pytest.raises(ArmNotReady, match="左臂已确认，右臂无新状态（上次 MOVE_MIT）"):
+        pair.prepare_shadow()
+    assert not pair.ready
     assert not any(c["t_ff"] for c in right.sent)
 
 
@@ -343,7 +374,7 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     pair, left, right = rig
     device = Mock()
     device.step.return_value = {"width": 0.4}
-    gripper.create_gripper.return_value = device
+    gripper.return_value = device
     pair.open()
     pair.prepare_shadow()
     assert pair.gripper_snapshot is None
@@ -354,8 +385,8 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     device.close.assert_called_once()
     pair.prepare_shadow()
     assert device.open.call_count == 2
-    gripper.create_gripper.assert_called_once_with(right, pair._verify)
-    _, check = gripper.create_gripper.call_args.args
+    gripper.assert_called_once_with(pair._arms["right"], pair._verify)
+    _, check = gripper.call_args.args
     check()
     pair.close()
     assert device.close.call_count == 2
@@ -367,7 +398,7 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
 def test_gripper_closed_on_failure(rig, failure, gripper):
     pair, left, right = rig
     device = Mock()
-    gripper.create_gripper.return_value = device
+    gripper.return_value = device
     pair.open()
     if failure == "open":
         device.open.side_effect = RuntimeError("open")
@@ -391,7 +422,8 @@ def test_gripper_closed_on_failure(rig, failure, gripper):
     device.close.assert_called_once()
 
 
-def test_dual_firmware_virtual_can(monkeypatch, tmp_path):
+@pytest.mark.parametrize("left_accepts_mit", [True, False])
+def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_accepts_mit):
     """真实 SDK 编解码，仅连接两个进程内虚拟总线。"""
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
@@ -429,16 +461,23 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path):
         ]
         pool = stack.enter_context(ThreadPoolExecutor(2))
         jobs = [
-            pool.submit(_controller, can, peer, stop, minor)
-            for peer, minor in zip(peers, [23, 11], strict=True)
+            pool.submit(_controller, can, peer, stop, minor, accepts_mit)
+            for peer, minor, accepts_mit in zip(
+                peers, [23, 11], [left_accepts_mit, True], strict=True
+            )
         ]
         try:
             pair.open()
             for arm in pair._arms.values():
                 for bound in zip(*LIMITS_DEG, strict=True):
                     arm.validate_target(tuple(map(math.radians, bound)), motion._MARGIN)
-            pair.prepare_shadow()
-            pair.step()
+            if left_accepts_mit:
+                pair.prepare_shadow()
+                pair.step()
+            else:
+                with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_J，右臂已确认"):
+                    pair.prepare_shadow()
+                assert not pair.ready
         finally:
             stop.set()
             pair.close()

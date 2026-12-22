@@ -5,8 +5,9 @@ import re
 import stat
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
+
+from .base import ServoState
 
 
 def _unused_device(name: str, proc: Path = Path("/proc")) -> Path:
@@ -58,30 +59,26 @@ def _serial(name: str):
         raise
 
 
-@dataclass(frozen=True)
-class ServoState:
-    position: int
-    goal: int
-    enabled: bool
-    torque: int
-    offset: int
-    low: int
-    high: int
-    load: int
-    voltage: float
-    temperature: int
-    moving: bool
-
-
-class ST3215:
-    def __init__(self, port: str, servo_id: int, check: Callable[[], None]):
+class ST3215Gripper:
+    def __init__(
+        self, port: str, servo_id: int, check: Callable[[], None], *, follow: bool
+    ):
+        self._port = port
         self._id = servo_id
         self._check = check
-        self._check()
-        self._link = _serial(port)
+        self._follow = follow
+        self._link = None
 
-    def close(self):
-        self._link.close()
+    def open(self) -> None:
+        if self._link is not None:
+            raise RuntimeError("从夹爪已经打开")
+        self._check()
+        self._link = _serial(self._port)
+
+    def close(self) -> None:
+        link, self._link = self._link, None
+        if link is not None:
+            link.close()
 
     def _request(
         self,
@@ -90,6 +87,8 @@ class ST3215:
         size: int,
         ready: Callable[[], None] | None = None,
     ) -> bytes:
+        if self._link is None:
+            raise RuntimeError("从夹爪未连接")
         body = bytes((self._id, len(payload) + 2, opcode)) + payload
         packet = b"\xff\xff" + body + bytes((255 - sum(body) % 256,))
         self._check()
@@ -147,6 +146,10 @@ class ST3215:
 
     def move(self, position: int, ready: Callable[[], None]):
         # RAM 41..47 为加速度、目标位置、时间和速度。没有通用写寄存器接口。
+        if not self._follow:
+            raise RuntimeError("观察模式禁止写入从夹爪")
+        if not callable(ready):
+            raise RuntimeError("缺少从夹爪写入前检查")
         if not 0 < position < 4095:
             raise RuntimeError("从夹爪目标越界")
         self._request(3, struct.pack("<BBHHH", 41, 5, position, 0, 100), 0, ready)

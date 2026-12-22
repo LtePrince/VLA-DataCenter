@@ -1,16 +1,22 @@
-"""右侧 NERO 夹爪被动读数，左侧 ST3215 可选的低速位置跟随。"""
+"""主从夹爪的同步采样、对位和限速跟随，在双臂运动线程中运行。"""
 
-import math
-import os
-import stat
 import time
 from collections.abc import Callable
-from pathlib import Path
-from typing import Literal, Self
+from contextlib import ExitStack
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-from .st3215 import ST3215, ServoState
+from vla_datacenter.configs.gripper import (
+    Calibration,
+    GripperConfig,
+    load_gripper_config,
+)
+from vla_datacenter.drivers.arm import Arm
+from vla_datacenter.drivers.gripper import (
+    FollowerGripper,
+    MasterGripper,
+    ServoState,
+    ST3215Gripper,
+)
+from vla_datacenter.runtime.devices import open_devices
 
 _PERIOD = 0.035  # 在 50 Hz 运动线程中每两轮采样一次
 _STALE = 0.1
@@ -18,125 +24,44 @@ _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 每个目标最多移动三个编码器计数
 
 
-class Calibration(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-    master_closed_deg: float = Field(ge=5)
-    master_open_deg: float = Field(le=100)
-    closed_count: int = Field(ge=0)
-    open_count: int = Field(le=4095)
-    open_mm: float = Field(ge=100, le=200)
-    offset_raw: int = Field(ge=0, le=4095)
-    max_torque_pct: int = Field(ge=1, le=20)
-    min_voltage_v: float = Field(ge=5)
-    max_voltage_v: float = Field(le=13)
-
-    @model_validator(mode="after")
-    def validate_span(self) -> Self:
-        if (
-            self.master_open_deg - self.master_closed_deg < 20
-            or not 600 <= self.open_count - self.closed_count <= 1300
-            or self.min_voltage_v >= self.max_voltage_v
-        ):
-            raise ValueError("夹爪标定范围不符")
-        return self
-
-    def width(self, count: int) -> float:
-        return (
-            self.open_mm
-            * (count - self.closed_count)
-            / (self.open_count - self.closed_count)
-        )
-
-    def target(self, angle: float) -> int:
-        if not self.master_closed_deg <= angle <= self.master_open_deg:
-            raise RuntimeError("主夹爪角度超出标定范围，可能发生回绕")
-        span = self.open_count - self.closed_count
-        fraction = (angle - self.master_closed_deg) / (
-            self.master_open_deg - self.master_closed_deg
-        )
-        margin = math.ceil(5 * span / self.open_mm)
-        return self.closed_count + min(
-            span - margin, max(margin, round(span * fraction))
-        )
-
-
-class Config(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    mode: Literal["observe", "follow"]
-    port: str = Field(pattern=r"^/dev/serial/by-id/usb-[A-Za-z0-9_.:+-]+$")
-    servo_id: int = Field(ge=1, le=253)
-    calibration: Calibration | None = None
-
-    @model_validator(mode="after")
-    def require_calibration(self) -> Self:
-        if self.mode == "follow" and self.calibration is None:
-            raise ValueError("夹爪跟随需要独立标定")
-        return self
-
-
-def _configuration() -> Config | None:
-    name = os.getenv("VLA_GRIPPER_CONFIG")
-    if not name:
-        return None
-    path = Path(name).expanduser()
-    info = path.lstat()
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid not in (0, os.geteuid())
-        or info.st_mode & 0o022
-        or info.st_size > 16384
-    ):
-        raise RuntimeError("夹爪配置文件或权限异常")
-    return Config.model_validate_json(path.read_bytes())
-
-
-def create_gripper(right_sdk_robot, check: Callable[[], None]):
-    config = _configuration()
+def create_gripper_pair(
+    right_arm: Arm, check: Callable[[], None]
+) -> "GripperPair | None":
+    config = load_gripper_config()
     if config is None:
         return None
-    return Gripper(right_sdk_robot, check, config)
+    master = right_arm.create_master_gripper(check)
+    follower = ST3215Gripper(
+        config.port, config.servo_id, master.check, follow=config.mode == "follow"
+    )
+    return GripperPair(master, follower, config)
 
 
-class Gripper:
-    def __init__(self, robot, check: Callable[[], None], config: Config):
+class GripperPair:
+    def __init__(
+        self, master: MasterGripper, follower: FollowerGripper, config: GripperConfig
+    ):
+        self.master = master
+        self.follower = follower
         self._config = config
-        self._robot = robot
-        self._verify = check
-        self._master = None
-        self._servo = None
+        self._devices: ExitStack | None = None
         self._snapshot: dict = {}
         self._started = None
         self._last = 0.0
         self._goal = self._aligned_target = None
 
-    def _check(self):
-        if self._verify() is False:
-            raise RuntimeError("双臂控制权丢失")
-        if not self._robot.is_connected() or self._robot.has_comm_error():
-            raise RuntimeError("主夹爪 CAN 连接异常")
-
     def open(self) -> None:
-        if self._servo is not None:
+        if self._devices is not None:
             raise RuntimeError("夹爪已经打开")
-        self._check()
-        if self._config != _configuration():
+        if self._config != load_gripper_config():
             raise RuntimeError("夹爪配置已变更，请重新连接双臂")
-        if self._master is None:
-            # 同一 SDK 连接仅允许注册一次末端解析器，后续复用。
-            self._master = self._robot.init_effector("agx_gripper")
         try:
-            self._servo = ST3215(self._config.port, self._config.servo_id, self._check)
+            self._devices = ExitStack()
+            self._devices.enter_context(open_devices(self.master, self.follower))
             deadline = time.monotonic() + 0.22
             previous = time.time()
             for _ in range(2):
-                while True:
-                    self._check()
-                    frame = self._master.get_gripper_status()
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("主夹爪反馈超时")
-                    if frame is not None and frame.timestamp > previous:
-                        break
-                    time.sleep(0.005)
+                self.master.wait_for_update(previous, deadline)
                 self._sample(aligned=True)
                 previous = self._snapshot["master_timestamp"]
                 time.sleep(0.01)
@@ -145,17 +70,17 @@ class Gripper:
             raise
 
     def close(self) -> None:
-        servo, self._servo = self._servo, None
+        devices, self._devices = self._devices, None
         self._snapshot = {}
         self._started = self._goal = self._aligned_target = None
-        if servo is not None:
-            servo.close()
+        if devices is not None:
+            devices.close()
 
     def step(self) -> dict:
-        if self._servo is None:
+        if self._devices is None:
             raise RuntimeError("夹爪未连接")
         try:
-            self._check()
+            self.master.check()
             now = time.monotonic()
             if self._started is None:
                 self._started = now
@@ -172,26 +97,13 @@ class Gripper:
 
     def _sample(self, *, aligned: bool):
         start = time.monotonic()
-        state = self._servo.read()
+        state = self.follower.read()
         sampled_at = time.time()
-        frame = self._master.get_gripper_status()
-        if frame is None:
-            raise RuntimeError("主夹爪反馈缺失")
-        msg = frame.msg
-        # SDK 重用反馈对象，解析完成后才更新时间戳。拷贝读数时拒绝跨帧变化。
-        stamp = frame.timestamp
-        angle, force = float(msg.value), float(msg.force)
-        status, mode = msg.status_code, msg.mode
-        if (
-            stamp != frame.timestamp
-            or not 0 <= time.time() - stamp <= _STALE
-            or not 0 <= time.monotonic() - start < _PERIOD
-            or mode != "angle"
-            or not 0 <= angle <= 101
-            or not math.isfinite(force)
-            or status & 0x3F
-        ):
-            raise RuntimeError("主夹爪反馈过期、模式不符或状态异常")
+        feedback = self.master.read()
+        if not 0 <= time.monotonic() - start < _PERIOD:
+            raise RuntimeError("主从夹爪采样超时")
+        stamp, angle = feedback.timestamp, feedback.angle_deg
+        force, status = feedback.force_n, feedback.status
         cal = self._config.calibration
         command = None
         if self._config.mode == "follow":
@@ -281,7 +193,7 @@ class Gripper:
             ):
                 raise RuntimeError("夹爪读数过期")
 
-        self._servo.move(goal, ready)
+        self.follower.move(goal, ready)
         self._aligned_target = None
         self._goal = goal
         return goal

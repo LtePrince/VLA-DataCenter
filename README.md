@@ -32,13 +32,17 @@ uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/p
 | 左臂（从臂） | [left_arm.toml](configs/left_arm.toml) | `can_nero_left` | 1.23 | `v112` |
 | 右臂（主臂） | [right_arm.toml](configs/right_arm.toml) | `can_nero_right` | 1.11 | `v111` |
 
-固件 1.11 选用 `v111`，1.12 及以上选用 `v112`。回 HOME、影子模式和原位保持在发送运动指令前还会读取设备固件，核对驱动兼容性。修改文件后重启服务生效。其他机器可通过 `VLA_CONFIG_DIR` 指向另一份包含两个同名 TOML 文件的配置目录。查看当前配置无需打开设备。
+表中使用现场 UMI 版 pyAgxArm 1.0.0 的驱动名。它把 1.12 及以上固件归入 `v112`。[新版 SDK 固件表](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/firmware_reference.md) 对 1.21 及以上指定 `v121`，现场 SDK 没有这个选项。读取固件和关节成功后，仍需独立验证运动模式切换。
+
+回 HOME、影子模式和原位保持在发送运动指令前还会读取设备固件，核对驱动兼容性。修改文件后重启服务生效。其他机器可通过 `VLA_CONFIG_DIR` 指向另一份包含两个同名 TOML 文件的配置目录。查看当前配置无需打开设备。
 
 ```sh
 .venv/bin/python -c 'from vla_datacenter.configs import get_arms; print(get_arms())'
 ```
 
 ## 独立采集服务
+
+左右臂各有一个 [Arm](src/vla_datacenter/drivers/arm/base.py) 对象，由 `MotionPair` 同步控制。配置夹爪后，右侧 AGX 和左侧 ST3215 各自实现 [Gripper](src/vla_datacenter/drivers/gripper/base.py) 接口，由 `GripperPair` 负责主从对位和跟随。
 
 现场使用一个服务进程，绑定回环地址，禁用热重载。VLA-DataPanel 通过同源路由连接此服务。没有登录鉴权，只在可信主机和 SSH 隧道内使用。设备动作必须由操作员显式发起。所有工作线程均在服务端运行，关闭浏览器或断开隧道不会停止运动和录制。
 

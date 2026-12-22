@@ -13,6 +13,7 @@ configs/
 src/vla_datacenter/
 ├── __main__.py              python -m vla_datacenter
 ├── configs/arms.py          读取左右臂配置、校验通道及选择 SDK 驱动
+├── configs/gripper.py       可选的夹爪配置与标定
 ├── cli/main.py              serve、arm check、arm hold
 ├── api/
 │   ├── app.py               create_app() 创建 FastAPI 实例
@@ -25,6 +26,7 @@ src/vla_datacenter/
 │   ├── parameters.py        按臂限制手动查询频率
 │   ├── collection.py        采集台状态与命令串行化
 │   ├── home.py、motion.py   配置与双臂运动
+│   ├── grippers.py          夹爪配对、对位、跟随与记录快照
 │   ├── cameras.py、recording.py  预览和采集归档
 │   └── arm.py               机械臂检查与保持流程
 ├── types/frames.py          单路数据与帧组
@@ -34,12 +36,16 @@ src/vla_datacenter/
 │   └── factory.py           CameraFactory
 └── drivers/
     ├── base.py              DeviceDriver 协议
+    ├── arm/base.py、factory.py  Arm 接口、ArmSample 与单臂工厂
     ├── arm/control.py       按 CAN 通道加锁及只读观察锁表
     ├── arm/codec.py         按单臂驱动版本创建 SDK 解码器
     ├── arm/feedback.py      被动接收 SocketCAN 并用 NERO 协议解析
     ├── arm/parameters.py    固定的 NERO 参数查询和应答解析
     ├── arm/nero.py          pyAgxArm 接入、反馈检查与 MIT 保持
-    └── gripper/             主端夹爪读数与独立 ST3215 驱动
+    └── gripper/
+        ├── base.py          Gripper 读数接口与主从能力
+        ├── agx.py           右主夹爪的 CAN 反馈
+        └── st3215.py        左从夹爪的串口读写
 ```
 
 [pyproject.toml](../../pyproject.toml) 将 `vla-datacenter` 注册到 [cli.main:main](../../src/vla_datacenter/cli/main.py)。`python -m vla_datacenter` 调用相同入口。`serve` 才加载 Uvicorn 并调用 [create_app](../../src/vla_datacenter/api/app.py)。[src/main.py](../../src/main.py) 保留旧启动命令 `uv run uvicorn src.main:app`。CLI 的机械臂命令在独立进程内运行，不经 HTTP。
@@ -48,9 +54,15 @@ src/vla_datacenter/
 
 [configs/arms.py](../../src/vla_datacenter/configs/arms.py) 用 Python 的 `tomllib` 读取 [left_arm.toml](../../configs/left_arm.toml) 与 [right_arm.toml](../../configs/right_arm.toml)。优先使用 `VLA_CONFIG_DIR`。源码和可编辑安装默认从项目根目录的 `configs/` 加载，wheel 安装后从 Python 安装前缀下的 `share/vla-datacenter/configs/` 加载。配置缺失、通道重复、键名或类型错误会在初始化阶段报错，禁止回退到其他通道。加载配置不会连接硬件。
 
-`get_arms()` 在进程内缓存只读的 `left`、`right` 映射。每个 `ArmConfig` 包含通道、固件版本和计算得到的 SDK 驱动。按照 pyAgxArm 的 `NeroFW` 规则，`sdk_profile_for()` 分别比较主次版本整数，1.11 对应 `v111`，1.12 及以上对应 `v112`。本项目尚未接入 1.10 及以下固件的 DEFAULT 驱动。
+`get_arms()` 在进程内缓存只读的 `left`、`right` 映射。每个 `ArmConfig` 包含通道、固件版本和计算得到的 SDK 驱动。按照现场 UMI 版 pyAgxArm 1.0.0 的 `NeroFW` 规则，`sdk_profile_for()` 分别比较主次版本整数，1.11 对应 `v111`，1.12 及以上对应 `v112`。本项目尚未接入 1.10 及以下固件的 DEFAULT 驱动。
 
 关节反馈和电机参数使用该侧的通道和解析器。采集台观察锁、保存 HOME 时检查空闲、双臂初始化时获取锁也都使用配置中的通道。CLI 可以指定 `--side`，或手动传入 `--channel` 和 `--firmware`。后者使用 SDK 驱动名。双臂控制和单臂保持均通过 `NeroArm.verify_firmware()` 核对实测版本所属驱动，兼容范围内的小版本变化不会触发重新连接。应答缺失、格式异常、固件过旧或驱动不匹配时终止本次操作。
+
+## 双臂与夹爪对象
+
+[create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
+
+`MotionPair` 仅在启动影子模式且有配置时通过 [create_gripper_pair](../../src/vla_datacenter/runtime/grippers.py) 组合两个夹爪对象。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调夹爪采样、对位、跟随和记录，详见[夹爪驱动](gripper.md)。
 
 ## 设备与相机
 
@@ -158,6 +170,8 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
 
 [MotionPair](../../src/vla_datacenter/runtime/motion.py) 在连接前按通道名顺序取得两把非阻塞锁，然后按每一侧配置直接创建对应驱动并查询固件，每侧仅连接一次。检查路径与描述符指向同一文件，并读取内核 fdinfo 确认 PID 和写锁。任一失败都释放已取得的资源。连接前后及运行期间每 0.5 秒额外检查已知旧控制程序。锁外的任意 CAN 写入无法用此机制排除。核对固件、反馈、驱动状态与静止条件后才能接管，运动下发逐轴复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。
+
+`_establish()` 在首轮发送前开始计时，确认窗口为 150 ms。首轮双臂目标都发完后记录时间，每次检查要求两侧最新状态帧同时晚于该时间且模式为 `MOVE_MIT`。超时提示取自最近一次检查，不补发指令或补读状态。服务日志附加首轮耗时和左右状态帧相对首轮结束的时间差。若时间差小于或等于零，即使模式为 `MOVE_MIT` 也不能确认。
 
 回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。夹爪见[独立驱动](gripper.md)。没有碰撞检测或工作区地图。
 

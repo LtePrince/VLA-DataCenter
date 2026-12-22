@@ -12,8 +12,8 @@ _DEGREES = (5, -10, 15, 20, -25, 30, -35)
 
 
 def _feedback():
-    # v1.11 / v1.12, CAN control, normal, MIT, idle, no faults.
-    yield 0x2A1, bytes.fromhex("01 00 06 00 00 00 00 00")
+    # Start in MOVE_J. Only switch to MIT after a matching mode command.
+    yield 0x2A1, bytes.fromhex("01 00 01 00 00 00 00 00")
     # Joint feedback uses signed big-endian millidegrees.
     angles = [angle * 1000 for angle in _DEGREES] + [0]
     for i, can_id in enumerate((0x2A5, 0x2A6, 0x2A7, 0x2A9)):
@@ -22,7 +22,7 @@ def _feedback():
         yield can_id, bytes.fromhex("01 e0 00 19 19 40 00 00")  # enabled
 
 
-def _controller(can, peer, stop, minor):
+def _controller(can, peer, stop, minor, accept_mit=True):
     """Refresh all feedback until close, then drain the last cycle of commands."""
     feedback = [
         can.Message(arbitration_id=i, data=payload, is_extended_id=False)
@@ -39,6 +39,13 @@ def _controller(can, peer, stop, minor):
         while (msg := peer.recv(timeout=0)) is not None:
             if msg.arbitration_id == 0x4AF:
                 peer.send(version)
+            elif (
+                accept_mit
+                and msg.arbitration_id == 0x151
+                and msg.data[:2] == b"\x01\x06"
+                and msg.data[3] == 0xAD
+            ):
+                feedback[0].data[2] = 0x06
             commands.append((msg.arbitration_id, bytes(msg.data)))
         if done:
             return commands

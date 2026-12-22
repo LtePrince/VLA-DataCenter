@@ -4,12 +4,15 @@ import math
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
-from typing import get_args
+from typing import TYPE_CHECKING, get_args
 
 from vla_datacenter.configs import SDKProfile, sdk_profile_for
 
+from .base import ArmNotReady, ArmSample
 from .control import ControlLease, control_lock
+
+if TYPE_CHECKING:
+    from vla_datacenter.drivers.gripper import AgxGripper
 
 FIRMWARE = get_args(SDKProfile)
 # UMI pyAgxArm 的 NERO 角度限位。J6 正向上限采用现场 follower_mit 的 50°。
@@ -26,19 +29,6 @@ MARGIN_DEG = 2
 _PERIOD = 1 / 50
 _MAX_AGE = 0.15
 _GROUPS = ("joint_12", "joint_34", "joint_56", "joint_7")
-
-
-class ArmNotReady(RuntimeError):
-    """控制器或反馈不满足原位保持条件。"""
-
-
-@dataclass(frozen=True)
-class _Sample:
-    angles: tuple[float, ...]
-    status_time: float
-    angle_times: tuple[float, ...]
-    oldest_time: float
-    mit: bool
 
 
 def _create_robot(channel: str, firmware: str):
@@ -58,7 +48,7 @@ def _create_robot(channel: str, firmware: str):
     return robot
 
 
-def _drift(a: _Sample, b: _Sample) -> float:
+def _drift(a: ArmSample, b: ArmSample) -> float:
     return max(abs(x - y) for x, y in zip(a.angles, b.angles, strict=True))
 
 
@@ -103,7 +93,7 @@ class NeroArm:
             raise ArmNotReady("检测到 CAN 发送丢帧")
         return robot
 
-    def poll(self) -> _Sample | None:
+    def poll(self) -> ArmSample | None:
         robot = self._connected()
         status = robot.get_arm_status()
         # 此 SDK 的聚合读数会用 0 填充还未收到的组，时间戳也只取最后一组。
@@ -112,6 +102,7 @@ class NeroArm:
         if status is None or any(m is None for m in (*parts, *states)):
             return None
         ts = status.timestamp
+        mode = status.msg.mode_feedback
         angle_times = tuple(m.timestamp for m in parts)
         feedback = robot.get_joint_angles()
         if feedback is None:
@@ -121,7 +112,7 @@ class NeroArm:
         timestamps = (ts, *angle_times, *(s.timestamp for s in states))
         for stamp in timestamps:
             if not 0 <= now - stamp <= _MAX_AGE:
-                raise ArmNotReady("CAN 反馈时间戳异常或已过期")
+                raise ArmNotReady(f"{self.channel} CAN 反馈时间戳异常或已过期")
         msg = status.msg
         enums = robot.ARM_STATUS
         if (
@@ -129,11 +120,11 @@ class NeroArm:
             or msg.err_code != 0
             or msg.ctrl_mode != enums.CtrlMode.CAN_CTRL
             or msg.teach_status != enums.TeachingState.DISABLED
-            or msg.mode_feedback == enums.ModeFeedback.UNKNOWN
+            or mode == enums.ModeFeedback.UNKNOWN
         ):
             raise ArmNotReady("控制器异常、处于示教模式或未交给 CAN 控制")
         if (
-            msg.mode_feedback != enums.ModeFeedback.MOVE_MIT
+            mode != enums.ModeFeedback.MOVE_MIT
             and msg.motion_status != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
         ):
             raise ArmNotReady("控制器上一个运动目标尚未到位")
@@ -149,15 +140,15 @@ class NeroArm:
             hi = min(hi, math.radians(LIMITS_DEG[j - 1][1]))
             if not math.isfinite(angle) or not lo <= angle <= hi:
                 raise ArmNotReady(f"关节 {j} 角度无效或越界")
-        return _Sample(
+        return ArmSample(
             q,
             ts,
             angle_times,
             min(timestamps),
-            msg.mode_feedback == enums.ModeFeedback.MOVE_MIT,
+            enums.ModeFeedback(mode).name,
         )
 
-    def _stationary_sample(self) -> _Sample:
+    def _stationary_sample(self) -> ArmSample:
         deadline = time.monotonic() + 2.0
         first = None
         while time.monotonic() < deadline:
@@ -196,14 +187,14 @@ class NeroArm:
             )
         return version
 
-    def create_gripper(self, check: Callable[[], None]):
-        """复用当前 SDK 连接，末端执行器的生命周期由双臂控制线程管理。"""
-        from vla_datacenter.drivers.gripper import create_gripper
+    def create_master_gripper(self, check: Callable[[], None]) -> "AgxGripper":
+        """主夹爪借用当前手臂的 SDK 连接。"""
+        from vla_datacenter.drivers.gripper import AgxGripper
 
         check()
-        return create_gripper(self._connected(), check)
+        return AgxGripper(self._connected(), check)
 
-    def sample(self) -> _Sample:
+    def sample(self) -> ArmSample:
         sample = self.poll()
         if sample is None:
             raise ArmNotReady(f"{self.channel} 七轴反馈中断")

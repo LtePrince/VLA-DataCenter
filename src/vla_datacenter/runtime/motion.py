@@ -6,13 +6,20 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from threading import Event, RLock
 
-from vla_datacenter.configs import ArmConfig, get_arms
+from vla_datacenter.configs import ArmConfig, Side, get_arms
+from vla_datacenter.drivers.arm import (
+    MARGIN_DEG,
+    Arm,
+    ArmNotReady,
+    ArmSample,
+    create_arm,
+)
 from vla_datacenter.drivers.arm.control import (
     ControlLease,
     check_old_controllers,
     control_lock,
 )
-from vla_datacenter.drivers.arm.nero import MARGIN_DEG, ArmNotReady, NeroArm
+from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
@@ -71,19 +78,21 @@ class MotionPair:
     def __init__(self):
         self._lock = RLock()
         self._stack = ExitStack()
-        self._arms: dict[str, NeroArm] = {}
+        self._arms: dict[Side, Arm] = {}
         self._leases: list[ControlLease] = []
         self._fault = False
         self._shadow = False
         self._first: float | None = None
+        self._first_duration = 0.0
+        self._pending: dict[Side, ArmSample] = {}
         self._confirmed = False
         self._last: _Poses = {}
         self._model = None
         self._gain = 0.0
         self._next_scan = 0.0
         self._measurement: tuple[float, _Poses] | None = None
-        self._gripper = None
-        self._gripper_active = False
+        self._grippers: GripperPair | None = None
+        self._grippers_active = False
         self._gripper_sample: dict | None = None
 
     @property
@@ -91,11 +100,11 @@ class MotionPair:
         snapshot = self._gripper_sample
         return None if snapshot is None else dict(snapshot)
 
-    def _close_gripper(self):
+    def _close_grippers(self):
         self._gripper_sample = None
-        if self._gripper_active:
-            self._gripper_active = False
-            self._gripper.close()
+        if self._grippers_active:
+            self._grippers_active = False
+            self._grippers.close()
 
     @property
     def ready(self) -> bool:
@@ -125,7 +134,7 @@ class MotionPair:
             except BaseException as exc:
                 self._fault = True
                 try:
-                    self._close_gripper()
+                    self._close_grippers()
                 except Exception as cleanup:
                     exc.add_note(f"夹爪关闭异常 {cleanup}")
                 raise
@@ -150,9 +159,9 @@ class MotionPair:
                 self.close()
                 raise
 
-    def _connect(self, config: ArmConfig, lease: ControlLease) -> NeroArm:
+    def _connect(self, config: ArmConfig, lease: ControlLease) -> Arm:
         self._verify()
-        arm = NeroArm(config.channel, firmware=config.sdk_profile)
+        arm = create_arm(config.channel, firmware=config.sdk_profile)
         arm.open(lease=lease)
         self._stack.callback(arm.close)
         self._verify()
@@ -164,16 +173,17 @@ class MotionPair:
         with self._lock:
             try:
                 try:
-                    self._close_gripper()
+                    self._close_grippers()
                 finally:
                     self._stack.close()
             finally:
-                self._gripper = None
+                self._grippers = None
                 self._leases.clear()
                 self._arms.clear()
                 self._last.clear()
                 self._measurement = None
                 self._first = None
+                self._pending.clear()
                 self._shadow = self._confirmed = False
                 self._gain = 0.0
                 self._model = None
@@ -209,16 +219,49 @@ class MotionPair:
             time.sleep(_PERIOD)
         raise ArmNotReady("等待双臂持续、完整的反馈超时")
 
+    def _confirmation_timeout(self) -> ArmNotReady:
+        # 仅解释控制周期内已经读到的反馈，超时后不再发送或补读。
+        details = []
+        notes = []
+        for side, arm in self._arms.items():
+            label = "左臂" if side == "left" else "右臂"
+            sample = self._pending.get(side)
+            if self._first is None or sample is None:
+                details.append(f"{label}未采到状态")
+                continue
+            delay = sample.status_time - self._first
+            mode = sample.mode_feedback
+            if delay <= 0:
+                details.append(f"{label}无新状态（上次 {mode}）")
+            elif sample.mit:
+                details.append(f"{label}已确认")
+            else:
+                details.append(f"{label}反馈 {mode}")
+            notes.append(f"{arm.channel} {mode} {delay * 1000:+.1f} ms")
+        error = ArmNotReady(
+            f"MOVE_MIT 确认超时（{_TIMEOUT * 1000:.0f} ms），" + "，".join(details)
+        )
+        if notes:
+            error.add_note(
+                f"首轮耗时 {self._first_duration * 1000:.1f} ms，"
+                "最近采到的状态帧相对首轮发完时间为 " + "，".join(notes)
+            )
+        return error
+
     def _measure(self) -> _Poses:
         self._verify()
         samples = {k: arm.sample() for k, arm in self._arms.items()}
         if self._first is not None:
             if self._confirmed and not all(s.mit for s in samples.values()):
                 raise ArmNotReady("控制器已退出 MOVE_MIT")
-            if all(s.status_time > self._first and s.mit for s in samples.values()):
-                self._confirmed = True
-            if not self._confirmed and time.time() - self._first >= _TIMEOUT:
-                raise ArmNotReady("未收到双臂新的 MOVE_MIT 确认")
+            if not self._confirmed:
+                if all(s.status_time > self._first and s.mit for s in samples.values()):
+                    self._confirmed = True
+                    self._pending.clear()
+                else:
+                    self._pending = samples
+                    if time.time() - self._first >= _TIMEOUT:
+                        raise self._confirmation_timeout()
         actual = {k: s.angles for k, s in samples.items()}
         self._measurement = (min(s.oldest_time for s in samples.values()), actual)
         return actual
@@ -282,6 +325,7 @@ class MotionPair:
         )
         if self._first is None:
             self._first = time.time()
+            self._first_duration = time.monotonic() - started
         self._last = targets
         return measured
 
@@ -294,12 +338,13 @@ class MotionPair:
 
     def _establish(self, q: _Poses, stop: Event | None = None):
         self._first = None
+        self._pending.clear()
         self._confirmed = False
         deadline = time.monotonic() + _TIMEOUT
         while not self._confirmed:
             start = time.monotonic()
             if start >= deadline:
-                raise ArmNotReady("未收到双臂新的 MOVE_MIT 确认")
+                raise self._confirmation_timeout()
             self._drive(q, stop=stop)
             self._pause(start)
 
@@ -358,11 +403,11 @@ class MotionPair:
                 raise ArmNotReady("影子模式已启动")
             if self._model is None:
                 self._model = _gravity()
-            if self._gripper is None:
-                self._gripper = self._arms["right"].create_gripper(self._verify)
-            if self._gripper is not None:
-                self._gripper_active = True
-                self._gripper.open()
+            if self._grippers is None:
+                self._grippers = create_gripper_pair(self._arms["right"], self._verify)
+            if self._grippers is not None:
+                self._grippers_active = True
+                self._grippers.open()
             current = self._stationary()
             if _distance(current["left"], current["right"]) > _MATCH:
                 raise ArmNotReady("双臂关节差超过 3°，请先完成对位")
@@ -405,8 +450,8 @@ class MotionPair:
                 kp=10 - 8.5 * self._soft,
                 kd=0.8 - 0.5 * self._soft,
             )
-            if self._gripper_active:
-                self._gripper_sample = dict(self._gripper.step())
+            if self._grippers_active:
+                self._gripper_sample = dict(self._grippers.step())
             if time.monotonic() - now > _TIMEOUT:
                 raise ArmNotReady("影子模式控制周期超时")
             self._tick, self._previous = now, master
@@ -416,7 +461,7 @@ class MotionPair:
             if not self._shadow:
                 return
             self._shadow = False
-            self._close_gripper()
+            self._close_grippers()
             q = self._measure()
             for i in range(1, 51):
                 now = time.monotonic()

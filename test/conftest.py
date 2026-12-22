@@ -1,5 +1,6 @@
 """不依赖物理设备或 SDK 的 NERO 测试替身。"""
 
+from enum import IntEnum
 from types import SimpleNamespace
 
 import pytest
@@ -19,13 +20,19 @@ class Clock:
         self.now += seconds
 
 
+class ModeFeedback(IntEnum):
+    MOVE_J = 1
+    MOVE_MIT = 6
+    UNKNOWN = 255
+
+
 class FakeNero:
     ARM_STATUS = SimpleNamespace(
         ArmStatus=SimpleNamespace(NORMAL=0),
         CtrlMode=SimpleNamespace(CAN_CTRL=1),
         TeachingState=SimpleNamespace(DISABLED=0),
         MotionStatus=SimpleNamespace(REACH_TARGET_POS_SUCCESSFULLY=0),
-        ModeFeedback=SimpleNamespace(MOVE_MIT=6, UNKNOWN=255),
+        ModeFeedback=ModeFeedback,
     )
 
     def __init__(self):
