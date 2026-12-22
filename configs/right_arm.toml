@@ -1,0 +1,3 @@
+# 2080 右臂（主臂）。固件 1.11 对应 SDK v111。
+channel = "can_nero_right"
+firmware_version = "1.11"

@@ -2,13 +2,10 @@
 
 import time
 from dataclasses import dataclass
-from typing import Literal
 
+from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.feedback import Feedback, read_feedback
-
-Side = Literal["left", "right"]
-CHANNELS = {"left": "can_nero_left", "right": "can_nero_right"}
 
 
 @dataclass(frozen=True)
@@ -21,9 +18,10 @@ class JointSnapshot(Feedback):
 
 
 def read_joints(side: Side) -> JointSnapshot:
-    channel = CHANNELS[side]
+    config = get_arms()[side]
+    channel = config.channel
     lock_held, lock_pid = observe_control_lock(channel)
-    feedback = read_feedback(channel)
+    feedback = read_feedback(channel, config.sdk_profile)
     return JointSnapshot(
         **vars(feedback),
         side=side,

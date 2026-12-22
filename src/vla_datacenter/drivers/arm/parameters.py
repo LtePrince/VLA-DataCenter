@@ -1,8 +1,12 @@
-"""手动查询 NERO v1.11 / v1.12 的关节限制、碰撞等级及法兰参数。"""
+"""手动查询 NERO 的关节限制、碰撞等级及法兰参数。"""
 
 import math
 import time
 from dataclasses import dataclass
+
+from vla_datacenter.configs import SDKProfile
+
+from .codec import create_parser
 
 _AXES = range(1, 8)
 # (应答 ID, 轴号) -> (查询 ID, 固定载荷)。0x477 同时支持写入，严格限定为
@@ -132,18 +136,15 @@ def _decode(parser, replies) -> MotorParameters:
     )
 
 
-def read_parameters(channel: str) -> MotorParameters:
+def read_parameters(channel: str, sdk_profile: SDKProfile) -> MotorParameters:
     """仅发送固定参数查询，不创建控制实例或申请机械臂控制锁。"""
     try:
         import can
-        from pyAgxArm.protocols.can_protocol.drivers.nero.versions.v111.parser import (
-            Parser,
-        )
-        from pyAgxArm.utiles.fps import FPSManager
+
+        parser = create_parser(sdk_profile)
     except ImportError as exc:
         raise ParameterUnavailable("请安装 UMI 版 pyAgxArm 和 python-can") from exc
 
-    parser = Parser(FPSManager())
     try:
         with can.Bus(
             interface="socketcan",

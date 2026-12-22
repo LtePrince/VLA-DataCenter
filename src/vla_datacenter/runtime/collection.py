@@ -5,6 +5,7 @@ import os
 import time
 from threading import Event, RLock, Thread
 
+from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm.control import (
     check_old_controllers,
     observe_control_lock,
@@ -12,7 +13,6 @@ from vla_datacenter.drivers.arm.control import (
 from vla_datacenter.drivers.arm.home import HomeConflict, HomeSnapshot
 from vla_datacenter.runtime.cameras import CameraHub
 from vla_datacenter.runtime.home import apply_home, get_home
-from vla_datacenter.runtime.joints import CHANNELS
 from vla_datacenter.runtime.motion import MotionPair
 from vla_datacenter.runtime.recording import Recording, validate_frames
 
@@ -32,6 +32,7 @@ class Conflict(RuntimeError):
 
 class CollectionRuntime:
     def __init__(self, cameras=None, pair_factory=MotionPair):
+        self._arms = get_arms()
         self.cameras = cameras or CameraHub()
         self._pair_factory = pair_factory
         self._commands = RLock()
@@ -48,8 +49,8 @@ class CollectionRuntime:
 
     def _controls(self):
         arms = {}
-        for side, channel in CHANNELS.items():
-            held, pid = observe_control_lock(channel)
+        for side, config in self._arms.items():
+            held, pid = observe_control_lock(config.channel)
             arms[side] = {
                 "held": held,
                 "pid": pid,

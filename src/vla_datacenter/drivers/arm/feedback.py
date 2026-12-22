@@ -1,7 +1,11 @@
-"""只接收 NERO v1.11 / v1.12 主动上报的 CAN 帧，复用 UMI 的协议解析器。"""
+"""只接收 NERO 主动上报的 CAN 帧，按单臂配置使用 SDK 解析器。"""
 
 import time
 from dataclasses import dataclass
+
+from vla_datacenter.configs import SDKProfile
+
+from .codec import create_parser
 
 _ANGLES = {0x2A5: "joint_12", 0x2A6: "joint_34", 0x2A7: "joint_56", 0x2A9: "joint_7"}
 _FLANGE_POSE = {0x2A2, 0x2A3, 0x2A4}
@@ -152,18 +156,15 @@ def _decode(parser, frames) -> Feedback:
     )
 
 
-def read_feedback(channel: str) -> Feedback:
+def read_feedback(channel: str, sdk_profile: SDKProfile) -> Feedback:
     """按需打开接收套接字，不创建机械臂控制实例，不获取控制锁。"""
     try:
         import can
-        from pyAgxArm.protocols.can_protocol.drivers.nero.versions.v111.parser import (
-            Parser,
-        )
-        from pyAgxArm.utiles.fps import FPSManager
+
+        parser = create_parser(sdk_profile)
     except ImportError as exc:
         raise FeedbackUnavailable("请安装 UMI 版 pyAgxArm 和 python-can") from exc
 
-    parser = Parser(FPSManager())
     try:
         with can.Bus(
             interface="socketcan",

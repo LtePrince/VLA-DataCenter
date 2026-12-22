@@ -44,3 +44,6 @@ select = ["E", "F", "I", "UP"]
 
 [tool.setuptools.package-data]
 "vla_datacenter.inputs.cameras" = ["x3_capture.cpp"]
+
+[tool.setuptools.data-files]
+"share/vla-datacenter/configs" = ["configs/left_arm.toml", "configs/right_arm.toml"]

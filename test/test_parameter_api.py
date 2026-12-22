@@ -53,7 +53,7 @@ def test_manual_read_is_per_arm_and_independent_of_control_lock(api):
     client, read, clock = api
     with control_lock("can_nero_left"):
         response = client.post(_PATH)
-    read.assert_called_once_with("can_nero_left")
+    read.assert_called_once_with("can_nero_left", "v112")
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     data = response.json()
@@ -67,7 +67,7 @@ def test_manual_read_is_per_arm_and_independent_of_control_lock(api):
     assert retry.status_code == 429 and retry.headers["retry-after"] == "1"
     assert read.call_count == 1
     assert client.post("/api/arms/right/parameters").status_code == 200
-    read.assert_called_with("can_nero_right")
+    read.assert_called_with("can_nero_right", "v111")
     clock.return_value += 1.0
     assert client.post(_PATH).status_code == 200
     assert read.call_count == 3

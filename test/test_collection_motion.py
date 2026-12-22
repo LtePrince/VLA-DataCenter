@@ -13,11 +13,12 @@ from unittest.mock import Mock
 import pytest
 from test_nero_virtual import _controller
 
+from vla_datacenter.configs import ArmConfig, get_arms
 from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control, nero
 from vla_datacenter.drivers.arm.home import LIMITS_DEG
 from vla_datacenter.runtime import motion
-from vla_datacenter.runtime.joints import CHANNELS
 
+CHANNELS = {side: arm.channel for side, arm in get_arms().items()}
 GOAL = [7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 VIA = [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
@@ -34,7 +35,8 @@ def rig(robot, monkeypatch, tmp_path):
     monkeypatch.setattr(control, "_PROC", tmp_path)
     left, right = robot, type(robot)()
     right.clock = left.clock
-    right.version = "1.12"
+    left.version = "1.23"
+    right.version = "1.11"
     for arm in (left, right):
         arm.angles = [0.0] * 7
 
@@ -101,14 +103,13 @@ def test_both_checked_before_any_motion(rig, fault):
     assert not left.sent and not right.sent
 
 
-def test_auto_firmware_snapshot_and_smooth_home(rig):
+def test_configured_firmware_snapshot_and_smooth_home(rig):
     pair, left, right = rig
     pair.open()
     assert not left.sent and not right.sent
-    assert [call.args[1] for call in nero._create_robot.call_args_list] == [
-        "v111",
-        "v111",
-        "v112",
+    assert [call.args for call in nero._create_robot.call_args_list] == [
+        (CHANNELS["left"], "v112"),
+        (CHANNELS["right"], "v111"),
     ]
     right.angles[0] = 0.01
     assert pair.snapshot()["right"][0] == 0.01
@@ -395,8 +396,12 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path):
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
 
-    channels = {"left": "sim_111", "right": "sim_112"}
-    monkeypatch.setattr(motion, "CHANNELS", channels)
+    configs = {
+        "left": ArmConfig("sim_123", "1.23"),
+        "right": ArmConfig("sim_111", "1.11"),
+    }
+    channels = {side: config.channel for side, config in configs.items()}
+    monkeypatch.setattr(motion, "get_arms", lambda: configs)
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(motion, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7))
@@ -425,7 +430,7 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path):
         pool = stack.enter_context(ThreadPoolExecutor(2))
         jobs = [
             pool.submit(_controller, can, peer, stop, minor)
-            for peer, minor in zip(peers, [11, 12], strict=True)
+            for peer, minor in zip(peers, [23, 11], strict=True)
         ]
         try:
             pair.open()
@@ -440,6 +445,7 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path):
         for job in jobs:
             ids = [cid for cid, _ in job.result()]
             assert ids[0] == 0x4AF
+            assert ids.count(0x4AF) == 1
             assert set(ids) == {0x4AF, 0x151, *range(0x15A, 0x161)}
 
 
@@ -453,3 +459,25 @@ def test_home_profile_limits(degrees):
     assert max(50 * abs(y - x) for x, y in zip(speeds, speeds[1:])) <= 1
     if degrees == 30:
         assert len(poses) - 1 <= 120  # 单段 2.4 s，尚未加到位复核
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (None, "未收到固件版本应答"),
+        ({}, "缺少 software_version"),
+        ({"software_version": "unknown"}, "固件版本格式错误"),
+        ({"software_version": "1.10"}, "不支持固件 1.10"),
+        ({"software_version": "1.11"}, "实测固件 1.11 需要 v111，当前配置为 v112"),
+    ],
+)
+def test_bad_left_version_aborts_before_right_connection(rig, reply, message):
+    pair, left, right = rig
+    left.get_firmware = Mock(return_value=reply)
+    with pytest.raises(ArmNotReady, match=message):
+        pair.open()
+    nero._create_robot.assert_called_once_with(CHANNELS["left"], "v112")
+    assert not left.connected and not right.connected
+    assert not left.sent and not right.sent
+    for channel in CHANNELS.values():
+        assert control.observe_control_lock(channel) == (False, None)

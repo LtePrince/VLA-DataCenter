@@ -63,8 +63,13 @@ def _angles(emit):
         emit(identifier, struct.pack(">ii", degrees * 1000, -(degrees + 1) * 1000))
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-def test_read_joints_during_control(reader, side):
+@pytest.mark.parametrize(("side", "sdk_profile"), [("left", "v112"), ("right", "v111")])
+def test_read_joints_during_control(reader, side, sdk_profile, monkeypatch):
+    from pyAgxArm.protocols.can_protocol.drivers.nero.versions import v111, v112
+
+    version = {"v111": v111, "v112": v112}[sdk_profile]
+    parser = Mock(wraps=version.Parser)
+    monkeypatch.setattr(version, "Parser", parser)
     client, factory, emit = reader
     channel = f"can_nero_{side}"
     with control_lock(channel):
@@ -76,6 +81,7 @@ def test_read_joints_during_control(reader, side):
         response = client.get(f"/api/arms/{side}/joints")
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
+    parser.assert_called_once()
     factory.assert_called_once()
     assert factory.call_args.kwargs["channel"] == channel
     factory.return_value.__exit__.assert_called_once()

@@ -6,13 +6,13 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from threading import Event, RLock
 
+from vla_datacenter.configs import ArmConfig, get_arms
 from vla_datacenter.drivers.arm.control import (
     ControlLease,
     check_old_controllers,
     control_lock,
 )
 from vla_datacenter.drivers.arm.nero import MARGIN_DEG, ArmNotReady, NeroArm
-from vla_datacenter.runtime.joints import CHANNELS
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
@@ -138,29 +138,27 @@ class MotionPair:
             try:
                 check_old_controllers()
                 self._next_scan = 0.0
-                for channel in sorted(CHANNELS.values()):
+                configs = get_arms()
+                for channel in sorted(arm.channel for arm in configs.values()):
                     lease = self._stack.enter_context(control_lock(channel))
                     self._leases.append(lease)
-                for side, channel in CHANNELS.items():
-                    lease = next(x for x in self._leases if x.channel == channel)
-                    self._arms[side] = self._connect(lease)
+                for side, config in configs.items():
+                    lease = next(x for x in self._leases if x.channel == config.channel)
+                    self._arms[side] = self._connect(config, lease)
                 self._stationary()
             except BaseException:
                 self.close()
                 raise
 
-    def _connect(self, lease: ControlLease) -> NeroArm:
-        # 两版 SDK 的固件查询相同，确认实际版本后才允许控制。
-        for firmware in ("v111", "v112"):
-            self._verify()
-            arm = NeroArm(lease.channel, firmware=firmware)
-            arm.open(lease=lease)
-            self._stack.callback(arm.close)
-            self._verify()
-            if arm.firmware_version() == firmware:
-                return arm
-            arm.close()
-        raise ArmNotReady(f"{lease.channel} 固件版本不一致")
+    def _connect(self, config: ArmConfig, lease: ControlLease) -> NeroArm:
+        self._verify()
+        arm = NeroArm(config.channel, firmware=config.sdk_profile)
+        arm.open(lease=lease)
+        self._stack.callback(arm.close)
+        self._verify()
+        arm.verify_firmware()
+        self._verify()
+        return arm
 
     def close(self) -> None:
         with self._lock:

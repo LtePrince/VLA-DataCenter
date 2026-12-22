@@ -1,8 +1,9 @@
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.parameters import ParameterUnavailable
-from vla_datacenter.runtime.joints import JointSnapshot, Side, read_joints
+from vla_datacenter.runtime.joints import JointSnapshot, read_joints
 from vla_datacenter.runtime.parameters import (
     ParameterSnapshot,
     QueryBusy,

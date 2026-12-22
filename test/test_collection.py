@@ -10,15 +10,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
+from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.drivers.arm.gravity import Gravity
 from vla_datacenter.drivers.arm.home import CAMDOWN
 from vla_datacenter.runtime import collection
 from vla_datacenter.runtime.collection import CollectionRuntime
-from vla_datacenter.runtime.joints import CHANNELS
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
 URL = "/api/collection/"
+CHANNELS = {side: arm.channel for side, arm in get_arms().items()}
 
 
 class Preview:

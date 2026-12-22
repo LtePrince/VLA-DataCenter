@@ -47,8 +47,10 @@ def _controller(can, peer, stop, minor):
         stop.wait(0.01)
 
 
-@pytest.mark.parametrize("minor", [11, 12])
-def test_hold_current_nero_virtual_can(monkeypatch, tmp_path, minor):
+@pytest.mark.parametrize(
+    ("minor", "profile"), [(11, "v111"), (12, "v112"), (23, "v112")]
+)
+def test_hold_current_nero_virtual_can(monkeypatch, tmp_path, minor, profile):
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
 
@@ -72,7 +74,7 @@ def test_hold_current_nero_virtual_can(monkeypatch, tmp_path, minor):
 
     from vla_datacenter.drivers.arm.nero import NeroArm
 
-    arm = NeroArm(_CHANNEL, firmware=f"v1{minor}")
+    arm = NeroArm(_CHANNEL, firmware=profile)
     stop = Event()
     with VirtualBus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
         controller = pool.submit(_controller, can, peer, stop, minor)

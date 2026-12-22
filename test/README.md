@@ -5,13 +5,13 @@
 从 VLA-DataCenter 根目录执行。
 
 ```sh
-uv run pytest -q test/test_arm_control.py test/test_arm_hold.py
+uv run pytest -q test/test_cli.py test/test_arm_control.py test/test_arm_hold.py
 uv run pytest -q -rs test/test_nero_virtual.py
 uv run pytest -q -rs test/test_joint_api.py
 uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 ```
 
-第一组验证锁冲突、无指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [UMI 自带的 SDK](../README.md)，用 python-can 的 VirtualBus 模拟 NERO 1.11 和 1.12，检查固件应答、模式和七轴实际编码。没有连接物理 CAN。
+第一组验证左右臂配置选择、命令参数互斥、锁冲突、无运动指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [UMI 自带的 SDK](../README.md)，用 python-can 的 VirtualBus 模拟不同版本的 NERO 控制器，检查固件应答、模式和七轴实际编码。没有连接物理 CAN。
 
 第三组通过 FastAPI TestClient 验证只读接口，给 UMI 解析器提供合成帧，模拟总线只有接收能力。检查左右通道、关节和法兰位姿的单位及顺序、持锁与释放、缺帧与超时。逐轴验证母线和电机电流的符号与单位、电压、温度、使能与各保护位，并核对高速和低速帧可分别缺失。位姿组异常时验证两个位姿字段同时为空，七轴保持可用。没有安装 SDK 时仍会验证服务可启动且反馈查询返回 503。
 
@@ -21,7 +21,21 @@ uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 
 以下命令用于接入真机，当前尚未做现场验证。先由现场操作员确认正确的机械臂、CAN 接口、固件和工作区状态。确认其他控制者已退出，特别是未使用共享锁的 `zerog.py`。配合旧系统时，同一设备的各个进程需要看到同一目录下的锁文件。
 
-`CHANNEL` 填实际接口名，`FW` 对应现场固件，1.11 选 `v111`，1.12 选 `v112`。下面的命令会打开指定通道、读取反馈并退出。程序要求控制器已处于 CAN 控制状态、没有故障，且七关节已使能并静止。
+用 `--side` 指定一侧，程序从对应文件读取 CAN 通道并根据固件版本选择驱动。2080 的默认配置如下。
+
+| 位置 | 配置 | CAN 通道 | 固件 | SDK 驱动 |
+| --- | --- | --- | --- | --- |
+| 左臂（从臂） | [left_arm.toml](../configs/left_arm.toml) | `can_nero_left` | 1.23 | `v112` |
+| 右臂（主臂） | [right_arm.toml](../configs/right_arm.toml) | `can_nero_right` | 1.11 | `v111` |
+
+下面的命令会打开所选通道、读取反馈并退出。程序要求控制器已处于 CAN 控制状态、没有故障，且七关节已使能并静止。
+
+```sh
+uv run vla-datacenter arm check --side left
+uv run vla-datacenter arm check --side right
+```
+
+也可手动传入 `--channel` 和 `--firmware`，两个参数必须成对使用，不能与 `--side` 混用。两种选择方式都适用于 `check` 和 `hold`。`CHANNEL` 填实际接口名，`FW` 填 SDK 驱动名，例如 1.11 选 `v111`，1.23 选 `v112`。
 
 ```sh
 uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
@@ -31,10 +45,10 @@ uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
 
 ## 现场保持
 
-**下一条命令会给真机发送运动控制报文。** MIT 为低层控制模式，参数与负载会影响实际位置，可能出现下沉或振荡。执行前应确认设备有适当支撑、人员远离机械臂运动范围且现场急停可用。参见 [AgileX NERO 的 MIT 说明](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
+**下一条命令会给真机发送运动控制报文。** MIT 为低层控制模式，参数与负载会影响实际位置，可能出现下沉或振荡。执行前应确认设备有适当支撑、人员远离机械臂运动范围且现场急停可用。将 `SIDE` 设为已经核对过的 `left` 或 `right`。参见 [AgileX NERO 的 MIT 说明](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
 
 ```sh
-uv run vla-datacenter arm hold --channel "${CHANNEL:?}" --firmware "${FW:?}" --duration 1 --execute
+uv run vla-datacenter arm hold --side "${SIDE:?}" --duration 1 --execute
 ```
 
 `--duration` 指持续发指令的秒数。程序重新拿锁并核对实际固件，静止检查通过后冻结当前角度。成功时返回 `hold_finished` 和目标角度。模式反馈只能表明控制器报告了 MOVE_MIT，不能证明每条命令均已执行或机械臂绝对静止。

@@ -45,10 +45,9 @@ def reader(monkeypatch, tmp_path):
     return factory, bus, emit
 
 
-def test_only_sdk_parameter_enquiries_and_decode_all(reader):
-    from pyAgxArm.protocols.can_protocol.drivers.nero.versions.v111.parser import (
-        Parser,
-    )
+@pytest.mark.parametrize("sdk_profile", ["v111", "v112"])
+def test_only_sdk_parameter_enquiries_and_decode_all(reader, sdk_profile):
+    from pyAgxArm.protocols.can_protocol.drivers.nero.versions import v111, v112
     from pyAgxArm.protocols.can_protocol.msgs.nero.default import (
         ArmMsgParamEnquiryAndConfig,
         ArmMsgSearchMotorMaxAngleSpdAccLimit,
@@ -56,7 +55,8 @@ def test_only_sdk_parameter_enquiries_and_decode_all(reader):
     from pyAgxArm.utiles.fps import FPSManager
 
     factory, bus, emit = reader
-    parser = Parser(FPSManager())
+    version = {"v111": v111, "v112": v112}[sdk_profile]
+    parser = version.Parser(FPSManager())
     expected = [
         parser.pack(ArmMsgSearchMotorMaxAngleSpdAccLimit(axis, kind))
         for axis in range(1, 8)
@@ -83,7 +83,7 @@ def test_only_sdk_parameter_enquiries_and_decode_all(reader):
 
     bus.send.side_effect = respond
     with control_lock("can_test"):
-        data = read_parameters("can_test")
+        data = read_parameters("can_test", sdk_profile)
     factory.assert_called_once()
     assert factory.call_args.kwargs["channel"] == "can_test"
     assert factory.call_args.kwargs["ignore_config"] is True
@@ -116,14 +116,14 @@ def test_late_partial_responses_cannot_fill_other_fields(reader):
             emit(0x47C, struct.pack(">BH5x", 7, 0))  # 重复应答
 
     bus.send.side_effect = respond
-    data = read_parameters("can_test")
+    data = read_parameters("can_test", "v111")
     assert data.joints[0] == JointLimits(1, 155, -155, 3.14, None, None)
     assert data.joints[1] == JointLimits(2, None, None, None, None, None)
     assert data.joints[6] == JointLimits(7, None, None, None, 4.2, None)
     assert data.flange == FlangeLimits(None, None, None, None)
     bus.send.side_effect = None
     with pytest.raises(ParameterUnavailable, match="未收到"):
-        read_parameters("can_test")
+        read_parameters("can_test", "v111")
 
 
 def test_ignore_unrequested_stale_and_invalid_frames(reader):
@@ -149,7 +149,7 @@ def test_ignore_unrequested_stale_and_invalid_frames(reader):
 
     bus.send.side_effect = respond
     with pytest.raises(ParameterUnavailable, match="未收到"):
-        read_parameters("can_test")
+        read_parameters("can_test", "v111")
     bus.__exit__.assert_called_once()
 
 
@@ -165,7 +165,7 @@ def test_one_deadline_for_all_enquiries(reader, monkeypatch):
 
     bus.recv.side_effect = timeout_only
     with pytest.raises(ParameterUnavailable, match="未收到"):
-        read_parameters("can_test")
+        read_parameters("can_test", "v111")
     assert bus.send.call_count == 16
     assert clock.monotonic() == pytest.approx(1.0)
 
@@ -174,7 +174,7 @@ def test_send_error_closes_bus_without_retry(reader):
     _, bus, _ = reader
     bus.send.side_effect = OSError("CAN down")
     with pytest.raises(ParameterUnavailable, match="can_test"):
-        read_parameters("can_test")
+        read_parameters("can_test", "v111")
     bus.send.assert_called_once()
     bus.__exit__.assert_called_once()
 
@@ -182,4 +182,11 @@ def test_send_error_closes_bus_without_retry(reader):
 def test_sdk_unavailable(monkeypatch):
     monkeypatch.setitem(sys.modules, "can", None)
     with pytest.raises(ParameterUnavailable, match="python-can"):
-        read_parameters("can_test")
+        read_parameters("can_test", "v111")
+
+
+def test_unknown_profile_rejected_before_opening_bus(reader):
+    factory, _, _ = reader
+    with pytest.raises(ValueError, match="NERO"):
+        read_parameters("can_test", "invalid")
+    factory.assert_not_called()

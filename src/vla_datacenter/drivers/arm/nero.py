@@ -5,10 +5,13 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from typing import get_args
+
+from vla_datacenter.configs import SDKProfile, sdk_profile_for
 
 from .control import ControlLease, control_lock
 
-FIRMWARE = {"v111": "1.11", "v112": "1.12"}
+FIRMWARE = get_args(SDKProfile)
 # UMI pyAgxArm 的 NERO 角度限位。J6 正向上限采用现场 follower_mit 的 50°。
 LIMITS_DEG = (
     (-155, 155),
@@ -174,12 +177,24 @@ class NeroArm:
             time.sleep(_PERIOD)
         raise ArmNotReady("等待完整、持续的七轴反馈超时")
 
-    def firmware_version(self) -> str:
+    def verify_firmware(self) -> str:
+        """检查当前连接的固件是否适用所选驱动，返回设备报告的版本号。"""
         info = self._connected().get_firmware(timeout=1.0, min_interval=0.0)
-        for key, version in FIRMWARE.items():
-            if info and info.get("software_version") == version:
-                return key
-        raise ArmNotReady(f"{self.channel} 固件版本未知或不支持")
+        if info is None:
+            raise ArmNotReady(f"{self.channel} 未收到固件版本应答")
+        if not isinstance(info, dict) or "software_version" not in info:
+            raise ArmNotReady(f"{self.channel} 固件应答缺少 software_version")
+        version = info["software_version"]
+        try:
+            profile = sdk_profile_for(version)
+        except ValueError as exc:
+            raise ArmNotReady(f"{self.channel} {exc}") from exc
+        if profile != self.firmware:
+            raise ArmNotReady(
+                f"{self.channel} 实测固件 {version} 需要 {profile}，"
+                f"当前配置为 {self.firmware}，请核对机械臂配置"
+            )
+        return version
 
     def create_gripper(self, check: Callable[[], None]):
         """复用当前 SDK 连接，末端执行器的生命周期由双臂控制线程管理。"""
@@ -238,9 +253,7 @@ class NeroArm:
         if not math.isfinite(duration_s) or duration_s < 0.2:
             raise ValueError("保持时间至少 0.2 秒，以便验证 MOVE_MIT 反馈")
         robot = self._connected()
-        version = robot.get_firmware(timeout=1.0, min_interval=0.0)
-        if not version or version.get("software_version") != FIRMWARE[self.firmware]:
-            raise ArmNotReady("实际固件版本未知或与指定的驱动配置不一致")
+        self.verify_firmware()
         target = self._stationary_sample()
         start = time.monotonic()
         end = start + duration_s

@@ -6,6 +6,7 @@ import math
 import sys
 
 from vla_datacenter import __version__
+from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import FIRMWARE, ArmBusy
 from vla_datacenter.runtime import arm
 
@@ -45,8 +46,14 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     for action in (check, hold):
-        action.add_argument("--channel", required=True, help="Linux SocketCAN 接口名")
-        action.add_argument("--firmware", required=True, choices=tuple(FIRMWARE))
+        target = action.add_mutually_exclusive_group(required=True)
+        target.add_argument(
+            "--side", choices=("left", "right"), help="读取对应臂的通道及驱动配置"
+        )
+        target.add_argument("--channel", help="手动指定 Linux SocketCAN 接口名")
+        action.add_argument(
+            "--firmware", choices=tuple(FIRMWARE), help="仅与 --channel 配对使用"
+        )
     hold.add_argument(
         "--duration", type=_duration, default=1.0, help="发指令的秒数，默认 1"
     )
@@ -57,7 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.command == "serve":
         import uvicorn
 
@@ -70,18 +78,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.side and args.firmware:
+        parser.error("--side 不能与 --firmware 混用")
+    if args.channel is not None and args.firmware is None:
+        parser.error("--channel 需要同时指定 --firmware")
+
+    channel, firmware = args.channel, args.firmware
     try:
+        if args.side:
+            config = get_arms()[args.side]
+            channel, firmware = config.channel, config.sdk_profile
         if args.action == "check":
-            q = arm.check_control(args.channel, args.firmware)
+            q = arm.check_control(channel, firmware)
             result = "control_checked"
         else:
-            q = arm.hold_current(args.channel, args.firmware, args.duration)
+            q = arm.hold_current(channel, firmware, args.duration)
             result = "hold_finished"
     except KeyboardInterrupt:
         return 130
     except (RuntimeError, ValueError, OSError) as exc:
-        print(f"{args.channel} 操作失败，{exc}", file=sys.stderr)
+        print(f"{channel or args.side} 操作失败，{exc}", file=sys.stderr)
         return 3 if isinstance(exc, ArmBusy) else 1
 
-    print(json.dumps({"result": result, "channel": args.channel, "angles_rad": q}))
+    print(json.dumps({"result": result, "channel": channel, "angles_rad": q}))
     return 0

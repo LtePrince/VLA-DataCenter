@@ -7,8 +7,12 @@
 参考 [3D-PDSE](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse) 的可安装 Python 包、入口分离、运行流程与相机输入分层。设备驱动单独放在 `drivers/`，便于隔离厂商 SDK 与操作系统资源。
 
 ```text
+configs/
+├── left_arm.toml            左从臂通道及固件版本
+└── right_arm.toml           右主臂通道及固件版本
 src/vla_datacenter/
 ├── __main__.py              python -m vla_datacenter
+├── configs/arms.py          读取左右臂配置、校验通道及选择 SDK 驱动
 ├── cli/main.py              serve、arm check、arm hold
 ├── api/
 │   ├── app.py               create_app() 创建 FastAPI 实例
@@ -17,7 +21,7 @@ src/vla_datacenter/
 │   └── health.py            进程健康检查
 ├── runtime/
 │   ├── devices.py           显式连接与逆序释放
-│   ├── joints.py            通道映射与关节状态快照
+│   ├── joints.py            按配置读取关节状态快照
 │   ├── parameters.py        按臂限制手动查询频率
 │   ├── collection.py        采集台状态与命令串行化
 │   ├── home.py、motion.py   配置与双臂运动
@@ -31,6 +35,7 @@ src/vla_datacenter/
 └── drivers/
     ├── base.py              DeviceDriver 协议
     ├── arm/control.py       按 CAN 通道加锁及只读观察锁表
+    ├── arm/codec.py         按单臂驱动版本创建 SDK 解码器
     ├── arm/feedback.py      被动接收 SocketCAN 并用 NERO 协议解析
     ├── arm/parameters.py    固定的 NERO 参数查询和应答解析
     ├── arm/nero.py          pyAgxArm 接入、反馈检查与 MIT 保持
@@ -38,6 +43,14 @@ src/vla_datacenter/
 ```
 
 [pyproject.toml](../../pyproject.toml) 将 `vla-datacenter` 注册到 [cli.main:main](../../src/vla_datacenter/cli/main.py)。`python -m vla_datacenter` 调用相同入口。`serve` 才加载 Uvicorn 并调用 [create_app](../../src/vla_datacenter/api/app.py)。[src/main.py](../../src/main.py) 保留旧启动命令 `uv run uvicorn src.main:app`。CLI 的机械臂命令在独立进程内运行，不经 HTTP。
+
+## 机械臂配置
+
+[configs/arms.py](../../src/vla_datacenter/configs/arms.py) 用 Python 的 `tomllib` 读取 [left_arm.toml](../../configs/left_arm.toml) 与 [right_arm.toml](../../configs/right_arm.toml)。优先使用 `VLA_CONFIG_DIR`。源码和可编辑安装默认从项目根目录的 `configs/` 加载，wheel 安装后从 Python 安装前缀下的 `share/vla-datacenter/configs/` 加载。配置缺失、通道重复、键名或类型错误会在初始化阶段报错，禁止回退到其他通道。加载配置不会连接硬件。
+
+`get_arms()` 在进程内缓存只读的 `left`、`right` 映射。每个 `ArmConfig` 包含通道、固件版本和计算得到的 SDK 驱动。按照 pyAgxArm 的 `NeroFW` 规则，`sdk_profile_for()` 分别比较主次版本整数，1.11 对应 `v111`，1.12 及以上对应 `v112`。本项目尚未接入 1.10 及以下固件的 DEFAULT 驱动。
+
+关节反馈和电机参数使用该侧的通道和解析器。采集台观察锁、保存 HOME 时检查空闲、双臂初始化时获取锁也都使用配置中的通道。CLI 可以指定 `--side`，或手动传入 `--channel` 和 `--firmware`。后者使用 SDK 驱动名。双臂控制和单臂保持均通过 `NeroArm.verify_firmware()` 核对实测版本所属驱动，兼容范围内的小版本变化不会触发重新连接。应答缺失、格式异常、固件过旧或驱动不匹配时终止本次操作。
 
 ## 设备与相机
 
@@ -63,9 +76,9 @@ def read_once(kind, builders):
 
 ## 关节状态读取
 
-`GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
+`GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，2080 配置中分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
 
-[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，使用 v1.11 与 v1.12 共用的 v111 反馈解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
+[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入 UMI 的 pyAgxArm，通过 [codec.py](../../src/vla_datacenter/drivers/arm/codec.py) 按每侧的 `sdk_profile` 创建 `v111` 或 `v112` 解析器，只调用协议解码。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
 
 同一接收窗口还收集法兰反馈 `0x2A2`（X、Y）、`0x2A3`（Z、Rx）和 `0x2A4`（Ry、Rz）。SDK 将位置从微米换算为米，角度从千分之一度换算为弧度。三帧均有效且未超过 150 ms 后按 SDK 的 `get_flange_pose` 顺序组装，调用 `Validator.is_pose6` 检查角度范围。任一帧缺失、过期或姿态校验失败时，两个位姿字段同时为 `null`，不影响关节角度的可用性。
 
@@ -111,7 +124,7 @@ def read_once(kind, builders):
 
 1. [控制锁](../../src/vla_datacenter/drivers/arm/control.py) 使用与 UMI 的 `oversea/hw_lock.py` 相同的 Linux `flock`、文件名和持有者字段。默认路径为 `/tmp/stellar_locks/<channel>.lock`，可通过 `STELLAR_LOCK_DIR` 配置。锁忙时在创建 SDK 对象前退出。断开后关闭锁文件描述符，保留文件。
 2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。通过 `_ctx` 读取现场 SDK 的 `tx_drops` 计数。更换 SDK 时需复核这两个内部接口。
-3. `arm hold` 由 `--execute` 显式触发。查询固件并核对 1.11 或 1.12 后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。SDK 随指令选择 MIT 模式。控制目标始终使用同一姿态，不跟随之后的测量漂移。
+3. `arm hold` 由 `--execute` 显式触发。查询固件并确认与选定驱动兼容后重新做静止检查，冻结当时七关节的弧度值。参考 UMI 的 `bringup_hold.py` 和 `nero_position_validation.py`，以 50 Hz 为目标逐关节调用 `move_mit`，索引 1 至 7，`kp=10`、`kd=0.8`、`v_des=0`、`t_ff=0`。SDK 随指令选择 MIT 模式。控制目标始终使用同一姿态，不跟随之后的测量漂移。
 4. 首轮七轴发送完成后要求更新的状态帧确认 `ModeFeedback.MOVE_MIT`。故障、丢帧、反馈中断、超出偏差或退出 MIT 模式都会终止发送。正常和异常退出均断开并释放锁。这里没有自动清错、使能、失能、回 HOME、退出拖动模式或夹爪命令。
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
@@ -144,7 +157,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
 
-[MotionPair](../../src/vla_datacenter/runtime/motion.py) 在连接前按通道名顺序取得两把非阻塞锁。检查路径与描述符指向同一文件，并读取内核 fdinfo 确认 PID 和写锁。任一失败都释放已取得的资源。连接前后及运行期间每 0.5 秒额外检查已知旧控制程序。锁外的任意 CAN 写入无法用此机制排除。核对固件、反馈、驱动状态与静止条件后才能接管，运动下发逐轴复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。
+[MotionPair](../../src/vla_datacenter/runtime/motion.py) 在连接前按通道名顺序取得两把非阻塞锁，然后按每一侧配置直接创建对应驱动并查询固件，每侧仅连接一次。检查路径与描述符指向同一文件，并读取内核 fdinfo 确认 PID 和写锁。任一失败都释放已取得的资源。连接前后及运行期间每 0.5 秒额外检查已知旧控制程序。锁外的任意 CAN 写入无法用此机制排除。核对固件、反馈、驱动状态与静止条件后才能接管，运动下发逐轴复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。
 
 回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。夹爪见[独立驱动](gripper.md)。没有碰撞检测或工作区地图。
 

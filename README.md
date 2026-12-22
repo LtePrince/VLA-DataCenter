@@ -23,6 +23,21 @@ uv run vla-datacenter serve --reload
 uv pip install ../umi/software/deployment/adapters/stellar/oversea/third_party/pyAgxArm 'python-can>=4.3,<5'
 ```
 
+## 左右臂配置
+
+与 `src/` 同级的 [configs/](configs/) 存放现场配置。[配置包](src/vla_datacenter/configs/) 统一读取和校验。每侧只需设置 `channel` 和 `firmware_version`，固件版本要保留引号。
+
+| 机械臂 | 配置文件 | CAN 通道 | 实测固件 | SDK 驱动 |
+| --- | --- | --- | --- | --- |
+| 左臂（从臂） | [left_arm.toml](configs/left_arm.toml) | `can_nero_left` | 1.23 | `v112` |
+| 右臂（主臂） | [right_arm.toml](configs/right_arm.toml) | `can_nero_right` | 1.11 | `v111` |
+
+固件 1.11 选用 `v111`，1.12 及以上选用 `v112`。回 HOME、影子模式和原位保持在发送运动指令前还会读取设备固件，核对驱动兼容性。修改文件后重启服务生效。其他机器可通过 `VLA_CONFIG_DIR` 指向另一份包含两个同名 TOML 文件的配置目录。查看当前配置无需打开设备。
+
+```sh
+.venv/bin/python -c 'from vla_datacenter.configs import get_arms; print(get_arms())'
+```
+
 ## 独立采集服务
 
 现场使用一个服务进程，绑定回环地址，禁用热重载。VLA-DataPanel 通过同源路由连接此服务。没有登录鉴权，只在可信主机和 SSH 隧道内使用。设备动作必须由操作员显式发起。所有工作线程均在服务端运行，关闭浏览器或断开隧道不会停止运动和录制。
@@ -47,7 +62,7 @@ g++ -O2 -std=c++17 -pthread src/vla_datacenter/inputs/cameras/x3_capture.cpp \
 
 ## 只读关节与末端位姿 API
 
-在已有 NERO v1.11 或 v1.12 反馈的 Linux 主机上启动服务。查询下列任一接口都会在对应的 SocketCAN 通道上短暂监听，读取后关闭。无需获取控制权或运行保持命令。
+在有 NERO 关节反馈的 Linux 主机上启动服务。查询下列任一接口都会在对应的 SocketCAN 通道上短暂监听，读取后关闭。无需获取控制权或运行保持命令。
 
 ```sh
 curl -fsS http://127.0.0.1:8000/api/arms/left/joints
@@ -68,6 +83,8 @@ curl -fsS http://127.0.0.1:8000/api/arms/right/joints
 uv run vla-datacenter arm check --help
 uv run vla-datacenter arm hold --help
 ```
+
+单臂命令可通过 `--side left` 或 `--side right` 使用对应配置。仍可成对指定 `--channel` 与 `--firmware` 手动选择通道和驱动。
 
 - `arm check` 尝试获取指定 CAN 通道的协作锁，检查控制器状态和七轴反馈，随后释放。不会发送运动指令。
 - `arm hold` 需要完整的 `--execute` 才能发送实际的 MIT 保持指令。它会重新获取锁、核对固件，并固定当前测得的七个关节角作为目标。

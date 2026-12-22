@@ -1,5 +1,6 @@
 """HOME 配置读写流程，仅校验设备闲置条件，不触发运动。"""
 
+from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.home import (
     HomeAngles,
@@ -9,7 +10,6 @@ from vla_datacenter.drivers.arm.home import (
     read_home,
     save_home,
 )
-from vla_datacenter.runtime.joints import CHANNELS
 
 
 class HomeUnavailable(RuntimeError):
@@ -17,9 +17,9 @@ class HomeUnavailable(RuntimeError):
 
 
 def _require_idle() -> None:
-    for channel in CHANNELS.values():
-        if observe_control_lock(channel)[0] is not False:
-            raise HomeConflict(f"{channel} 控制锁被占用或状态未知")
+    for arm in get_arms().values():
+        if observe_control_lock(arm.channel)[0] is not False:
+            raise HomeConflict(f"{arm.channel} 控制锁被占用或状态未知")
 
 
 def get_home() -> HomeSnapshot:

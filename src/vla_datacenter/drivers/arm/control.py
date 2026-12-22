@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import socket
 import stat
 import time
@@ -11,14 +10,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from vla_datacenter.configs import validate_channel
+
 
 class ArmBusy(RuntimeError):
     """已有协作进程占用当前通道。"""
 
 
 def _lock_path(channel: str) -> Path:
-    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", channel):
-        raise ValueError("无效的 CAN 接口名")
+    validate_channel(channel)
     directory = Path(os.environ.get("STELLAR_LOCK_DIR", "/tmp/stellar_locks"))
     return directory / f"{channel}.lock"
 
