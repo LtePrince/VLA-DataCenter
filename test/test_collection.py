@@ -165,10 +165,96 @@ def shadow(client):
     assert all(v["owned"] for v in state["control"].values())
 
 
+def _live_grip(monkeypatch, phase):
+    sample = dict(
+        follower_mm=76.2,
+        follower_load=36,
+        follower_torque_limit=200,
+        follower_phase=phase,
+    )
+
+    def snapshot(_pair):
+        return {"follower_timestamp": time.time(), **sample}
+
+    monkeypatch.setattr(Pair, "gripper_snapshot", property(snapshot))
+    return sample
+
+
+def test_grip_snapshot_tracks_fresh_feedback_and_clears_on_error(rig, monkeypatch):
+    client, pair, _, _ = rig
+    sample = _live_grip(monkeypatch, "following")
+    shadow(client)
+    for phase in ("following", "tightening", "holding"):
+        sample["follower_phase"] = phase
+        expected = dict(width_mm=76.2, load=36, torque_limit=200, phase=phase)
+        until(client, lambda s: s["shadow"]["follower_grip"] == expected)
+    pair.fail.set()
+    state = until(client, lambda s: s["state"] == "error")
+    assert state["shadow"]["follower_grip"] is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"follower_timestamp": 0},
+        {"follower_timestamp": float("inf")},
+        {"follower_phase": None},
+        {"follower_phase": "unknown"},
+        {"follower_mm": float("nan")},
+        {"follower_load": None},
+        {"follower_torque_limit": None},
+    ],
+)
+def test_missing_or_invalid_grip_hidden(rig, monkeypatch, changes):
+    client, _, _, _ = rig
+    _live_grip(monkeypatch, "following").update(changes)
+    shadow(client)
+    assert client.get(URL + "state").json()["shadow"]["follower_grip"] is None
+
+
+def test_stop_during_opening_wins_over_concurrent_ready(rig, monkeypatch):
+    client, pair, _, _ = rig
+    _live_grip(monkeypatch, "opening")
+    started, ready, finishing, done = Event(), Event(), Event(), Event()
+
+    def get_ready(_pair):
+        started.set()
+        assert ready.wait(3)
+        return True
+
+    def finish():
+        finishing.set()
+        assert done.wait(3)
+
+    monkeypatch.setattr(Pair, "ready", property(get_ready))
+    monkeypatch.setattr(pair, "finish_shadow", finish)
+    try:
+        assert action(client, "shadow_on") == 202
+        assert started.wait(2)
+        status = client.get(URL + "state").json()["shadow"]
+        assert status["state"] == "starting"
+        assert status["follower_grip"]["phase"] == "opening"
+        assert action(client, "shadow_off", confirmed=False) == 409
+        assert action(client, "start") == 409
+        assert action(client, "shadow_off") == 202
+        ready.set()
+        assert finishing.wait(2)
+        status = client.get(URL + "state").json()["shadow"]
+        assert status["state"] == "stopping" and status["follower_grip"] is None
+        assert action(client, "shadow_off") == 409
+    finally:
+        ready.set()
+        done.set()
+    state = until(client, lambda s: s["shadow"]["state"] == "off")
+    assert not state["error"] and state["shadow"]["follower_grip"] is None
+    assert pair.steps == ["open", "prepare", "close"]
+
+
 def test_no_side_effects_and_confirmation(rig):
     client, pair, preview, folder = rig
     state = client.get(URL + "state").json()
     assert state["state"] == "idle"
+    assert state["shadow"]["follower_grip"] is None
     assert state["sdk_auto_motion_mode"] is False
     assert action(client, "shadow_on", sdk_auto_motion_mode=True) == 422
     assert client.get(URL + "cameras/wrist").status_code == 503
@@ -427,7 +513,9 @@ def test_home_within_shadow_reuses_worker_and_locks_until_shadow_stops(
 
 def test_shadow_home_blocks_actions_through_reacquisition(rig, monkeypatch):
     client, pair, _, _ = rig
+    _live_grip(monkeypatch, "following")
     shadow(client)
+    until(client, lambda s: s["shadow"]["follower_grip"])
     args = dict(
         revision=client.get(URL + "home").json()["revision"], resume_shadow=True
     )
@@ -445,6 +533,7 @@ def test_shadow_home_blocks_actions_through_reacquisition(rig, monkeypatch):
         state = client.get(URL + "state").json()
         assert state["state"] == "homing" and state["shadow"]["state"] == "on"
         assert state["shadow"]["busy"] and "暂停跟随" in state["shadow"]["msg"]
+        assert state["shadow"]["follower_grip"] is None
         assert all(v["owned"] for v in state["control"].values())
         assert action(client, "return_home", **args) == 409
         for name in ("shadow_off", "shadow_on", "start", "preview_off"):
@@ -454,6 +543,7 @@ def test_shadow_home_blocks_actions_through_reacquisition(rig, monkeypatch):
         done.set()
     state = until(client, lambda s: s["shadow"]["state"] == "starting")
     assert state["shadow"]["busy"]
+    assert state["shadow"]["follower_grip"] is None
     assert action(client, "return_home", **args) == 409
     assert action(client, "start") == 409
     pair.ready = True

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 
 from vla_datacenter.configs.gripper import (
+    REST_TOLERANCE_DEG,
     Calibration,
     GripperConfig,
     load_gripper_config,
@@ -28,6 +29,8 @@ _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 静止容差、目标死区和普通模式的步长
 _MAX_LAG = 2 * _DELTA
 _MAX_LEAD = 32  # 快速跟随始终基于本轮实测位置，2080 约 7.2 mm
+_OPEN_LEAD = 8  # 自主张开用低速，每轮目标领先实测不超过约 1.8 mm
+_OPEN_TIMEOUT = 12.0
 _JUMP_DEG = 10.0
 _CATCH_UP_S = 0.1  # 暂停推进左爪目标，等待下一轮实测。不能阻塞双臂线程。
 
@@ -75,6 +78,11 @@ class GripperPair:
         self._lag_since: float | None = None
         self._progress: tuple[float, int] | None = None
         self._jump_from: float | None = None
+        self._opening_since: float | None = None
+        self._open_frames = 0
+        self._closing = False
+        self._phase: str | None = None
+        self._torque: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -181,7 +189,7 @@ class GripperPair:
                     return dict(self._snapshot)
             aligned = now - self._started < _SETTLE
             self._sample(aligned=aligned)
-            self._ready = not aligned
+            self._ready = not aligned and self._opening_since is None
             return dict(self._snapshot)
         except BaseException:
             self.close()
@@ -204,7 +212,7 @@ class GripperPair:
                 raise RuntimeError(f"右夹爪使能或归零状态与标定不符（0x{status:02X}）")
             if abs(force) > 1:
                 raise RuntimeError(f"右夹爪受力异常（{force:.3f} N）")
-            fast = self._config.fast_follow and self.ready and not aligned
+            fast = self._config.fast_follow and self._engaged and not aligned
             fresh = self._is_new_frame(feedback, aligned=aligned, fast=fast)
 
             def ready():
@@ -214,16 +222,17 @@ class GripperPair:
                 ):
                     raise RuntimeError("夹爪读数过期")
 
-            target = cal.target(angle)
+            target = self._config.follow_target(angle)
             spring = self._config.master_spring
             if (
                 spring
                 and (aligned or not self.ready)
-                and abs(spring.rest_deg - angle) > 1
+                and abs(spring.rest_deg - angle) > REST_TOLERANCE_DEG
             ):
                 raise RuntimeError("请松开右夹爪，将开度恢复至示教休止位")
             takeover = self._config.manage_follower and not self._engaged
-            self._validate_follower(cal, state, target if takeover else None)
+            match_width = takeover and not self._config.open_on_start
+            self._validate_follower(cal, state, target if match_width else None)
             if takeover:
                 self._check_unloaded(state, target)
                 if not aligned:
@@ -237,12 +246,21 @@ class GripperPair:
                     self._validate_follower(cal, state)
                     ready()
                     self._engaged = True
+                    self._phase = "following"
+                    if self._config.open_on_start:
+                        self._phase = "opening"
+                        self._opening_since = time.monotonic()
+                        self._aligned_target = None
             else:
                 if not state.enabled:
                     raise RuntimeError("左夹爪未使能，已停止跟随")
-                if fast:
+                if self._opening_since is not None:
                     self._check_progress(state)
-                if fresh and (not fast or self._confirmed_angle(angle)):
+                    command = self._open_follower(state, target, fresh, ready)
+                elif fast:
+                    confirmed = fresh and self._confirmed_angle(angle)
+                    command = self._track_follower(state, target, confirmed, ready)
+                elif fresh:
                     command = self._follow(target, state, aligned, ready)
             if (
                 fresh
@@ -250,7 +268,7 @@ class GripperPair:
                 and not aligned
                 and (not self._config.manage_follower or self._engaged)
             ):
-                # 只在左端已经确认接管后回弹，左端目标始终来自实测角度。
+                # 只在左端已经确认接管后回弹。
                 self.master.spring(spring.command_deg, spring.force_n, ready)
         self._last = start
         self._snapshot = {
@@ -272,6 +290,10 @@ class GripperPair:
             ),
             "follower_enabled": state.enabled,
             "follower_torque_limit": state.torque,
+            "follower_load": state.load,
+            "follower_load_reverse": state.load_reverse,
+            "follower_current_raw": state.current,
+            "follower_phase": self._phase,
             "follower_voltage_v": state.voltage,
             "follower_temperature_c": state.temperature,
             "command_count": command,
@@ -324,7 +346,12 @@ class GripperPair:
             or not cal.closed_count <= state.position <= cal.open_count
         ):
             raise RuntimeError("从夹爪标定、力矩、供电或反馈异常")
-        if state.load >= state.torque:
+        if self._torque is not None and state.torque != self._torque:
+            raise RuntimeError("左夹爪限矩发生变化，已停止控制")
+        self._torque = state.torque
+        # 手动跟随时，负载可以抵达现有限矩。自动张开、接管时不允许饱和。
+        manual = self._config.grip_on_contact and self.ready and self._engaged
+        if state.load > state.torque or (state.load == state.torque and not manual):
             raise self._tracking_error(
                 f"左夹爪负载达到限矩（上限原值 {state.torque}）", state
             )
@@ -364,6 +391,72 @@ class GripperPair:
             raise RuntimeError("左夹爪接管失败，请检查空载、静止、供电和原位目标")
         self._aligned_target = target
 
+    def _open_follower(
+        self, state: ServoState, target: int, fresh: bool, ready: Callable[[], None]
+    ) -> int | None:
+        """原位接管后低速张开。每次只处理一帧，双臂控制和停机检查继续运行。"""
+        if time.monotonic() - self._opening_since >= _OPEN_TIMEOUT:
+            raise self._tracking_error("左夹爪启动张开超时", state)
+        if (
+            state.position > target
+            or state.goal > target
+            or state.position + _DELTA < self._anchor
+        ):
+            raise self._tracking_error("左夹爪启动张开方向或目标异常", state)
+        if not fresh:
+            self._open_frames = 0
+            return None
+        if (
+            state.goal == target
+            and target - state.position <= _DELTA
+            and abs(target - state.feedback_goal) <= _DELTA
+            and not state.speed
+            and not state.moving
+        ):
+            self._open_frames += 1
+            if self._open_frames >= 2:
+                self._opening_since = None
+                self._phase = "following"
+            return None
+        self._open_frames = 0
+        goal = min(target, state.position + _OPEN_LEAD)
+        if goal <= state.goal or (goal != target and goal - state.goal < _DELTA):
+            return None
+        return self._move(goal, state, ready, tracking=False)
+
+    def _track_follower(
+        self, state: ServoState, target: int, confirmed: bool, ready: Callable[[], None]
+    ) -> int | None:
+        """右手决定目标。负载只能辅助判断接触，不能证明已经抓稳。"""
+        self._phase = "following"
+        gripping = self._config.grip_on_contact and self._closing
+        releasing = gripping and confirmed and target >= state.goal + _DELTA
+        contact = (
+            gripping
+            and state.goal <= state.position
+            and state.load > 0
+            and not state.load_reverse
+            and not state.speed
+            and abs(state.position - self._snapshot["follower_count"]) <= 1
+        )
+        # 仅人工闭合且有同向负载时可维持夹持。反向指令不因上一帧受阻而丢失。
+        self._check_progress(state, contact=contact or releasing)
+        if contact and not releasing:
+            self._phase = "holding"
+            if not confirmed or state.load == state.torque:
+                return None
+            # 逐步缩小开度，受右手目标、行程及最大领先距离共同限制。
+            goal = max(target, state.position - _MAX_LEAD, state.goal - _DELTA)
+            if goal >= state.goal:
+                return None
+            self._phase = "tightening"
+            return self._move(goal, state, ready, tracking=False)
+        if not confirmed:
+            return None
+        if gripping and state.load == state.torque and not releasing:
+            return None
+        return self._follow(target, state, False, ready)
+
     def _follow(
         self,
         target: int,
@@ -397,7 +490,13 @@ class GripperPair:
             lo, hi = sorted((state.goal, self._aligned_target))
             if lo - _DELTA < target < hi + _DELTA:
                 return None
-        self.follower.move(goal, ready, tracking=self._config.fast_follow)
+        return self._move(goal, state, ready, tracking=self._config.fast_follow)
+
+    def _move(
+        self, goal: int, state: ServoState, ready: Callable[[], None], *, tracking: bool
+    ) -> int:
+        self.follower.move(goal, ready, tracking=tracking)
+        self._closing = goal < state.position
         if self._config.fast_follow and abs(goal - state.position) > _DELTA:
             if self._progress is None:
                 self._progress = (time.monotonic(), state.position)
@@ -408,11 +507,12 @@ class GripperPair:
         self._goal = goal
         return goal
 
-    def _check_progress(self, state: ServoState) -> None:
+    def _check_progress(self, state: ServoState, *, contact: bool = False) -> None:
         error = state.goal - state.position
-        if abs(error) > _MAX_LEAD + _MAX_LAG:
+        lead = _OPEN_LEAD if self._opening_since is not None else _MAX_LEAD
+        if abs(error) > lead + _MAX_LAG:
             raise self._tracking_error("左夹爪跟踪偏差过大", state)
-        if abs(error) <= _DELTA:
+        if abs(error) <= _DELTA or contact:
             self._progress = None
             return
         # 持续移动时目标也在更新，不能用目标误差是否减小判断受阻。

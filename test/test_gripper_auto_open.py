@@ -1,0 +1,268 @@
+"""使用 2080 完整配置、内存串口和模拟 SDK 回放左爪启动张开。"""
+
+from unittest.mock import Mock, call
+
+import pytest
+from test_gripper_2080 import _DISABLE, _check_release, _settle
+from test_gripper_2080 import opening_station as opening_station
+from test_gripper_shadow import rig as rig
+
+from vla_datacenter.configs.gripper import gripper_status
+
+_OPEN = 2699
+_SLOW = (5, 0, 100)
+_SPRING = call(63.985, force=0.3)
+
+
+def _position(station, count):
+    station.link.set_word(56, count)
+    station.link.set_word(67, count)
+
+
+def _take_over(station, start=2262):
+    _position(station, start)
+    pair = _settle(station)
+    snapshot = pair.step()
+    assert gripper_status()["gripper_open_on_start"]
+    assert snapshot["follower_enabled"] and not pair.ready
+    assert snapshot["follower_count"] == snapshot["follower_goal"] == start
+    assert snapshot["command_count"] is None
+    assert station.link.commands == [start] and station.link.profiles == [_SLOW]
+    station.robot.move_gripper_deg.assert_called_once_with(63.985, force=0.3)
+    return pair
+
+
+def _tick(station, pair):
+    station.clock.sleep(0.04)
+    return pair.step()["command_count"]
+
+
+def _finish_opening(station, pair):
+    # 模拟每轮只前进 4 格。检查新目标始终基于实测，不能累积未到达的步长。
+    link = station.link
+    actual = link.commands[-1]
+    while actual < _OPEN:
+        last = link.commands[-1]
+        goal = _tick(station, pair)
+        assert not pair.ready
+        if goal is not None:
+            assert last < goal <= min(actual + 8, _OPEN)
+            assert link.commands[-1] == goal and link.profiles[-1] == _SLOW
+        assert link.commands[-1] > actual
+        actual = min(actual + 4, link.commands[-1])
+        _position(station, actual)
+        link.reg[66] = int(actual < link.commands[-1])
+    assert _tick(station, pair) is None and not pair.ready
+    assert _tick(station, pair) is None and pair.ready
+    assert link.commands[-1] == _OPEN
+
+
+@pytest.mark.parametrize("start", [1944, 2262, 2698, _OPEN])
+def test_start_opens_from_any_valid_width_then_follows(opening_station, start):
+    station = opening_station
+    pair = _take_over(station, start)
+    _finish_opening(station, pair)
+    link = station.link
+    assert all(a < b for a, b in zip(link.commands, link.commands[1:]))
+    assert link.profiles == [_SLOW] * len(link.commands)
+    # 松手休止区保持全开，轻捏后按新映射跟随，松手恢复全开。
+    for angle, expected in [
+        (55.49, None),
+        (55, 2688),
+        (54, 2664),
+        (55, 2688),
+        (56.49, _OPEN),
+    ]:
+        station.robot.msg.value = angle
+        assert _tick(station, pair) == expected
+        _position(station, link.commands[-1])
+    assert link.profiles[-4:] == [(100, 0, 3000)] * 4
+    spring = station.robot.move_gripper_deg
+    assert spring.call_args_list == [_SPRING] * spring.call_count
+    pair.close()
+    _check_release(link)
+
+
+@pytest.mark.parametrize(
+    ("register", "value", "reason"),
+    [
+        (56, 1943, "范围"),
+        (56, 2700, "范围"),
+        (60, 1, "空载"),
+        (58, 1, "静止"),
+        (67, 2261, "原位目标"),
+        (69, 5, "空载"),
+    ],
+)
+def test_opening_still_requires_safe_takeover(opening_station, register, value, reason):
+    station = opening_station
+    _position(station, 2262)
+    station.link.set_word(register, value)
+    with pytest.raises(RuntimeError, match=reason):
+        station.make().open()
+    assert station.link.closed and not station.link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+
+
+def test_right_must_stay_released_before_takeover(opening_station):
+    station = opening_station
+    pair = _settle(station)
+    station.robot.msg.value = 54
+    with pytest.raises(RuntimeError, match="松开右夹爪"):
+        pair.step()
+    assert station.link.closed and not station.link.writes
+    station.robot.move_gripper_deg.assert_not_called()
+
+
+@pytest.mark.parametrize("interruption", ["cached", "moving", "speed", "feedback_goal"])
+def test_open_needs_two_consecutive_fresh_static_frames(opening_station, interruption):
+    station = opening_station
+    pair = _take_over(station, _OPEN)
+    assert _tick(station, pair) is None and not pair.ready
+    read = station.robot.get_gripper_status
+    if interruption == "cached":
+        station.robot.get_gripper_status = Mock(return_value=read())
+    elif interruption == "moving":
+        station.link.reg[66] = 1
+    elif interruption == "speed":
+        station.link.set_word(58, 1)
+    else:
+        station.link.set_word(67, _OPEN - 4)
+    assert _tick(station, pair) is None and not pair.ready
+    station.robot.get_gripper_status = read
+    station.link.reg[66] = 0
+    station.link.set_word(58, 0)
+    _position(station, _OPEN)
+    _finish_opening(station, pair)
+    assert station.link.commands == [_OPEN]
+    pair.close()
+    _check_release(station.link)
+
+
+def test_cached_feedback_cannot_advance_opening_or_repeat_spring(opening_station):
+    station = opening_station
+    pair = _take_over(station)
+    read = station.robot.get_gripper_status
+    station.robot.get_gripper_status = Mock(return_value=read())
+    for _ in range(2):
+        assert _tick(station, pair) is None and not pair.ready
+    assert station.link.commands == [2262]
+    station.robot.move_gripper_deg.assert_called_once()
+    with pytest.raises(RuntimeError, match="反馈过期"):
+        _tick(station, pair)
+    _check_release(station.link)
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("squeeze", "松开右夹爪"),
+        ("lock", "失锁"),
+        ("missing", "反馈缺失"),
+        ("load", "限矩"),
+        ("backward", "方向"),
+        ("goal", "改写"),
+        ("speed", "运动参数"),
+        ("period", "控制周期超时"),
+    ],
+)
+def test_fault_during_opening_stops_and_releases(opening_station, fault, reason):
+    station = opening_station
+    pair = _take_over(station)
+    assert _tick(station, pair) == 2270
+    if fault == "squeeze":
+        station.robot.msg.value = 54
+    elif fault == "lock":
+        station.robot.locked = False
+    elif fault == "missing":
+        station.robot.get_gripper_status = Mock(return_value=None)
+    elif fault == "load":
+        station.link.set_word(60, 200)
+    elif fault == "backward":
+        _position(station, 2258)
+    elif fault == "goal":
+        station.link.set_word(42, 2269)
+    elif fault == "speed":
+        station.link.set_word(46, 3000)
+    elif fault == "period":
+        station.clock.sleep(0.07)
+    with pytest.raises(RuntimeError, match=reason):
+        _tick(station, pair)
+    assert not pair.ready and station.link.commands == [2262, 2270]
+    assert station.robot.move_gripper_deg.call_count == 2
+    _check_release(station.link)
+
+
+def test_startup_stall_cannot_queue_more_commands(opening_station):
+    station = opening_station
+    pair = _take_over(station)
+    assert _tick(station, pair) == 2270
+    for _ in range(2):
+        assert _tick(station, pair) is None
+    with pytest.raises(RuntimeError, match="未跟上"):
+        _tick(station, pair)
+    assert station.link.commands == [2262, 2270]
+    _check_release(station.link)
+
+
+def test_opening_has_deadline_even_if_target_reached_but_moving(opening_station):
+    station = opening_station
+    pair = _take_over(station, _OPEN)
+    station.link.reg[66] = 1
+    for _ in range(299):
+        assert _tick(station, pair) is None and not pair.ready
+    with pytest.raises(RuntimeError, match="启动张开超时"):
+        for _ in range(2):
+            _tick(station, pair)
+    assert station.link.commands == [_OPEN]
+    _check_release(station.link)
+
+
+def test_manual_stop_during_opening_releases_once(opening_station):
+    station = opening_station
+    pair = _take_over(station)
+    assert _tick(station, pair) == 2270
+    with pytest.raises(RuntimeError, match="未就绪"):
+        pair.pause_for_home()
+    pair.close()
+    pair.close()
+    assert not pair.ready and station.link.commands == [2262, 2270]
+    _check_release(station.link)
+
+
+def test_home_cannot_start_before_follower_returns_to_open(opening_station):
+    station = opening_station
+    pair = _take_over(station, _OPEN)
+    _finish_opening(station, pair)
+    station.robot.msg.value = 54
+    assert _tick(station, pair) == 2667
+    _position(station, 2667)
+    station.robot.msg.value = 56.49
+    station.clock.sleep(0.04)
+    with pytest.raises(RuntimeError, match="对位|张开"):
+        pair.pause_for_home()
+    assert station.link.commands == [_OPEN, 2667]
+    _check_release(station.link)
+
+
+def test_home_resumes_with_new_hold_and_opening(opening_station):
+    station = opening_station
+    pair = _take_over(station, _OPEN)
+    _finish_opening(station, pair)
+    pair.pause_for_home()
+    link = station.link
+    assert not pair.ready and not link.reg[40] and not link.closed
+    station.clock.sleep(8)
+    _position(station, 2262)
+    pair.resume_after_home()
+    for _ in range(125):
+        assert pair.step()["command_count"] is None and not pair.ready
+        station.clock.sleep(0.04)
+    assert link.commands == [_OPEN] and not link.reg[40]
+    station.clock.sleep(0.01)
+    assert pair.step()["follower_enabled"] and not pair.ready
+    assert link.commands == [_OPEN, 2262]
+    _finish_opening(station, pair)
+    pair.close()
+    assert station.robot.registrations == 1
+    assert link.closed and not link.reg[40] and link.writes.count(_DISABLE) == 2

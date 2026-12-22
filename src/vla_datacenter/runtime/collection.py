@@ -1,6 +1,7 @@
 """单进程采集台。请求只提交动作，唯一的运动线程拥有双臂及其控制锁。"""
 
 import logging
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -27,6 +28,7 @@ _SHADOW = {
     "stopping": "正在恢复持位",
 }
 _CONFIRM = {"return_home", "shadow_on", "shadow_off", "stop"}
+_GRIP_MAX_AGE_S = 0.1
 
 
 class Conflict(RuntimeError):
@@ -46,6 +48,7 @@ class CollectionRuntime:
         self._halt = Event()
         self._home: HomeSnapshot | None = None
         self._shadow = "off"
+        self._gripper_sample: dict | None = None
         self._error = None
         self._record: Recording | None = None
         self._saved = 0
@@ -75,6 +78,34 @@ class CollectionRuntime:
             # 整个切换过程排斥启动命令，同时允许状态轮询。
             change_mode(side, command)
 
+    def _follower_grip(self):
+        # 运动线程只替换快照引用。状态查询不访问设备，不刷新采样时间。
+        sample = self._gripper_sample
+        if (
+            self._closed
+            or self._home
+            or self._shadow not in ("starting", "on")
+            or not sample
+        ):
+            return None
+        phase = sample.get("follower_phase")
+        stamp = sample.get("follower_timestamp")
+        width = sample.get("follower_mm")
+        load = sample.get("follower_load")
+        limit = sample.get("follower_torque_limit")
+        if (
+            phase not in ("opening", "following", "tightening", "holding")
+            or (self._shadow == "starting" and phase != "opening")
+            or not isinstance(stamp, (int, float))
+            or not 0 <= time.time() - stamp <= _GRIP_MAX_AGE_S
+            or not isinstance(width, (int, float))
+            or not math.isfinite(width)
+            or not isinstance(load, int)
+            or not isinstance(limit, int)
+        ):
+            return None
+        return {"width_mm": width, "load": load, "torque_limit": limit, "phase": phase}
+
     def state(self):
         with self._lock:
             rec = self._record
@@ -101,6 +132,7 @@ class CollectionRuntime:
                 "shadow": {
                     "state": self._shadow,
                     **gripper_status(),
+                    "follower_grip": self._follower_grip(),
                     "msg": "正在回 HOME，暂停跟随"
                     if shadow_home
                     else _SHADOW[self._shadow],
@@ -147,11 +179,12 @@ class CollectionRuntime:
                 if (
                     self._record
                     or self._home
-                    or self._shadow in ("starting", "stopping")
+                    or self._shadow == "stopping"
+                    or (self._shadow == "starting" and name != "shadow_off")
                 ):
                     raise Conflict("采集台忙，请等待当前操作完成")
                 if name == "shadow_off":
-                    if self._shadow != "on":
+                    if self._shadow not in ("on", "starting"):
                         raise Conflict("影子模式未开启")
                     self._shadow = "stopping"
                     self._halt.set()
@@ -296,6 +329,7 @@ class CollectionRuntime:
                 elif not self._halt.is_set():
                     self._follow(pair)
             finally:
+                self._gripper_sample = None
                 pair.close()
         except Exception as exc:
             _log.exception("双臂任务中断")
@@ -318,6 +352,7 @@ class CollectionRuntime:
             started = time.monotonic()
             home = self._home
             if home is not None:
+                self._gripper_sample = None
                 self._owned()
                 self._return_home(pair, home, resume_shadow=True)
                 with self._lock:
@@ -325,14 +360,16 @@ class CollectionRuntime:
                     self._shadow = "starting"
                 continue
             pair.step()
-            if pair.ready and self._shadow == "starting":
+            sample = pair.gripper_snapshot
+            self._gripper_sample = sample
+            if self._shadow == "starting" and pair.ready:
                 with self._lock:
-                    self._shadow = "on"
+                    # 等待就绪期间可能已收到停止请求，不能覆盖 stopping。
+                    if self._shadow == "starting" and not self._halt.is_set():
+                        self._shadow = "on"
             rec = self._record
             if rec and not rec.closing:
-                rec.submit(
-                    pair.snapshot(), self.cameras.frames(), pair.gripper_snapshot
-                )
+                rec.submit(pair.snapshot(), self.cameras.frames(), sample)
             self._halt.wait(max(0, started + 0.02 - time.monotonic()))
         pair.finish_shadow()
 

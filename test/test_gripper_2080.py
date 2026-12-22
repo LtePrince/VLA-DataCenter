@@ -69,7 +69,7 @@ class ManagedLink(Link):
 
 
 @pytest.fixture
-def station(rig, monkeypatch):
+def opening_station(rig, monkeypatch):
     rig.config.clear()
     rig.config.update(json.loads(_CONFIG.read_text()))
     rig.robot.move_gripper_deg = Mock()
@@ -79,6 +79,14 @@ def station(rig, monkeypatch):
     monkeypatch.setattr(st3215, "_serial", lambda name: rig.link)
     monkeypatch.setattr(st3215, "time", rig.clock)
     return rig
+
+
+@pytest.fixture
+def station(opening_station):
+    # 兼容仍使用原始开度映射、不自动张开的配置。
+    opening_station.config.pop("open_on_start")
+    opening_station.config.pop("grip_on_contact")
+    return opening_station
 
 
 def _settle(station):
@@ -590,6 +598,7 @@ def test_optional_spring_and_gripper_status(station):
         "gripper_mode": "follow",
         "gripper_managed": True,
         "gripper_spring": True,
+        "gripper_open_on_start": False,
     }
     station.config.pop("master_spring")
     pair = _settle(station)

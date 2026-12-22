@@ -31,6 +31,7 @@ class ServoState:
     speed: int = 0
     current: int = 0
     feedback_goal: int = 0
+    load_reverse: bool = False
 
     def check_hold(self, before: "ServoState", *, require_enabled: bool) -> None:
         """核对接管时的原位回读。目标必须精确匹配，测量量按使能状态检查。"""

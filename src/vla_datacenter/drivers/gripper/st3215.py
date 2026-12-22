@@ -82,7 +82,7 @@ class ST3215Gripper:
         self._managed = managed
         self._position_enables_torque = position_enables_torque
         self._must_release = False
-        self._tracking = False
+        self._motion_profile: tuple[int, int, int] | None = None
         self._link = None
 
     def open(self) -> None:
@@ -100,13 +100,13 @@ class ST3215Gripper:
         finally:
             link, self._link = self._link, None
             self._must_release = False
-            self._tracking = False
+            self._motion_profile = None
             link.close()
 
     def release(self) -> None:
         if self._link is None or not self._must_release:
             raise RuntimeError("未接管左夹爪，不能卸力")
-        self._tracking = False
+        self._motion_profile = None
         # 本次连接发过可能使能的指令才允许卸力。CAN 故障时仍持有排他串口，
         # 只允许关力矩和回读，任何位置指令都不得重发。
         for _ in range(3):
@@ -185,8 +185,11 @@ class ST3215Gripper:
             raise RuntimeError("从夹爪存在待执行指令")
         if data[65 - 3]:
             raise RuntimeError(f"从夹爪舵机故障 0x{data[65 - 3]:02X}")
-        # 跟随写入成功后复用周期反馈核对参数，原位使能阶段不作此要求。
-        if self._tracking and (data[41 - 3], word(44), word(46)) != _TRACKING_PROFILE:
+        # 自动张开和跟随阶段复用周期反馈核对参数，原位使能阶段不作此要求。
+        if (
+            self._motion_profile
+            and (data[41 - 3], word(44), word(46)) != self._motion_profile
+        ):
             raise RuntimeError("左夹爪跟随运动参数回读异常")
         if (
             not 0 <= word(9) < word(11) <= 4095
@@ -206,6 +209,7 @@ class ST3215Gripper:
             low=word(9),
             high=word(11),
             load=word(60) & 1023,
+            load_reverse=bool(word(60) & 1024),
             voltage=data[62 - 3] / 10,
             temperature=data[63 - 3],
             moving=bool(data[66 - 3]),
@@ -254,6 +258,8 @@ class ST3215Gripper:
         if not 0 < position < 4095:
             raise RuntimeError("从夹爪目标越界")
         acc, period, speed = _TRACKING_PROFILE if tracking else _HOLD_PROFILE
+        managed_motion = self._managed and self._must_release
         payload = struct.pack("<BBHHH", 41, acc, position, period, speed)
         self._request(3, payload, 0, ready)
-        self._tracking = tracking
+        if managed_motion:
+            self._motion_profile = (acc, period, speed)

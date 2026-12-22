@@ -203,6 +203,8 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
 
+`shadow.gripper_open_on_start` 指示是否自动张开左爪。启动期间也允许确认 `shadow_off`，录制和回位期间仍拒绝。运动线程复用录制快照发布 `shadow.follower_grip`，字段为 `width_mm`、`load`、`torque_limit` 和 `phase`。阶段值为 `opening`、`following`、`tightening` 或 `holding`。回位、停止、无有效采样或采样超过 100 ms 时返回 null。状态查询不触发硬件读取。
+
 跟随中提交 `return_home` 须额外传 `resume_shadow: true`，独立回位省略该字段。请求与当前影子状态不匹配、正在录制或保存、影子启停中或已有回位任务均返回 409。跟随中回位还须确认当前线程存活、双锁归本服务、两侧七轴速度反馈均在 ±0.02 rad/s 以内。受理后 `state=homing`、`shadow.state=on`、`shadow.busy=true`。同一运动线程重新核对持锁和 HOME 版本，暂停跟随并确认托管左爪卸力。保留上轮关节目标及右侧重力补偿，用 1 秒逐步恢复持位刚度。回位前后在持续发送持位目标的同时检查静止反馈，回位后确认相对 HOME 的各轴偏差及双臂各轴差均在 3° 以内。随后进入 `starting`，重新确认 MIT、夹爪对位和接管，准备完成才回到 `on`。中途异常按故障退出，禁止自动重试。
 
 [MotionPair.reserve()](../../src/vla_datacenter/runtime/motion.py) 在受理独立回 HOME 或影子启动请求前取得双臂控制锁，按上述流程排查一次旧控制程序。运动线程沿用同一组锁，每侧仅连接一次。核对固件、反馈、驱动状态与静止条件后才能接管。逐轴发送前复核双锁及反馈时效，要求两侧均返回新的 MOVE_MIT 确认。跟随中回位与录制沿用影子模式的控制会话，启动录制仍核对任务归属、设备反馈和画面时效，不重新加锁或扫描进程。

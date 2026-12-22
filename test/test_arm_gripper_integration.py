@@ -119,10 +119,15 @@ def test_managed_home_in_shadow_keeps_serial_and_rechecks_alignment(rig, monkeyp
     pair = rig.pair
     pair.open()
     pair.prepare_shadow()
-    for _ in range(130):
+    for _ in range(200):
         pair.step()
+        if link.commands:
+            link.set_word(56, link.commands[-1])
+            link.set_word(67, link.commands[-1])
         clock.sleep(0.04)
     assert pair.ready and link.reg[40]
+    assert link.commands[0] == 2278 and link.commands[-1] == 2699
+    before_home = link.commands.copy()
     springs = rig.master.move_gripper_deg.call_count
     assert springs > 0
     pair.home([4.0] + [0.0] * 6, [0.0] * 7, Event(), resume_shadow=True)
@@ -134,9 +139,11 @@ def test_managed_home_in_shadow_keeps_serial_and_rechecks_alignment(rig, monkeyp
         clock.sleep(0.04)
     assert rig.master.move_gripper_deg.call_count == springs
     clock.sleep(0.01)
-    pair.step()
-    assert pair.ready and link.reg[40] and link.commands == [2278, 2278]
-    assert rig.master.move_gripper_deg.call_count == springs + 1
+    for _ in range(3):
+        pair.step()
+        clock.sleep(0.04)
+    assert pair.ready and link.reg[40] and link.commands == [*before_home, 2699]
+    assert rig.master.move_gripper_deg.call_count == springs + 3
     serial.assert_called_once()
     rig.right.init_effector.assert_called_once_with("agx_gripper")
     pair.finish_shadow()

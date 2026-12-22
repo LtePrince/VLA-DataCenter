@@ -8,6 +8,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+REST_TOLERANCE_DEG = 1.0
+
 
 class Calibration(BaseModel):
     model_config = ConfigDict(
@@ -50,7 +52,17 @@ class Calibration(BaseModel):
             / (self.open_count - self.closed_count)
         )
 
-    def target(self, angle: float) -> int:
+    @property
+    def close_threshold_deg(self) -> float:
+        """原映射到达 5 mm 下限的角度。"""
+        fraction = (5 + self.master_travel_offset_mm) / (
+            self.open_mm + self.master_travel_offset_mm
+        )
+        return self.master_closed_deg + fraction * (
+            self.master_open_deg - self.master_closed_deg
+        )
+
+    def target(self, angle: float, *, full_open_deg: float | None = None) -> int:
         if (
             not (self.master_min_deg or self.master_closed_deg)
             <= angle
@@ -58,11 +70,17 @@ class Calibration(BaseModel):
         ):
             raise RuntimeError(f"主夹爪角度 {angle:.2f}° 超出标定范围，可能发生回绕")
         span = self.open_count - self.closed_count
-        fraction = (angle - self.master_closed_deg) / (
-            self.master_open_deg - self.master_closed_deg
-        )
-        mm = fraction * (self.open_mm + self.master_travel_offset_mm)
-        mm -= self.master_travel_offset_mm
+        if full_open_deg is None:
+            fraction = (angle - self.master_closed_deg) / (
+                self.master_open_deg - self.master_closed_deg
+            )
+            mm = fraction * (self.open_mm + self.master_travel_offset_mm)
+            mm -= self.master_travel_offset_mm
+        else:
+            # 保留原来的闭合区，右爪松手即对应左爪的可用开度上限。
+            lower = self.close_threshold_deg
+            fraction = (angle - lower) / (full_open_deg - lower)
+            mm = 5 + fraction * (self.open_mm - 10)
         margin = math.ceil(5 * span / self.open_mm)
         return self.closed_count + min(
             span - margin, max(margin, round(span * mm / self.open_mm))
@@ -87,6 +105,8 @@ class GripperConfig(BaseModel):
     manage_follower: bool = False
     position_enables_torque: bool = False
     fast_follow: bool = False
+    open_on_start: bool = False
+    grip_on_contact: bool = False
     master_spring: MasterSpring | None = None
 
     @model_validator(mode="after")
@@ -99,6 +119,10 @@ class GripperConfig(BaseModel):
             raise ValueError("位置写入使能仅适用于托管左夹爪")
         if self.fast_follow and not self.manage_follower:
             raise ValueError("快速跟随仅适用于托管左夹爪")
+        if self.open_on_start and not (self.fast_follow and self.master_spring):
+            raise ValueError("启动张开需要托管左夹爪、快速跟随和右爪回弹")
+        if self.grip_on_contact and not self.fast_follow:
+            raise ValueError("接触夹持需要托管左夹爪和快速跟随")
         if self.master_spring:
             rest = self.master_spring.rest_deg
             if (
@@ -109,7 +133,21 @@ class GripperConfig(BaseModel):
                 raise ValueError("右夹爪回弹点须在示教角度范围内")
             if not 0 <= self.master_spring.command_deg - rest <= 12:
                 raise ValueError("右夹爪回弹指令与实测开度不符")
+            if self.open_on_start and (
+                rest - REST_TOLERANCE_DEG - self.calibration.close_threshold_deg < 20
+            ):
+                raise ValueError("休止位与闭合区之间的示教行程不足")
         return self
+
+    def follow_target(self, angle: float) -> int:
+        if self.calibration is None:
+            raise RuntimeError("缺少夹爪标定")
+        full_open = (
+            self.master_spring.rest_deg - REST_TOLERANCE_DEG
+            if self.open_on_start
+            else None
+        )
+        return self.calibration.target(angle, full_open_deg=full_open)
 
 
 def load_gripper_config() -> GripperConfig | None:
@@ -139,4 +177,5 @@ def gripper_status() -> dict:
         "gripper_mode": config.mode if config else "off",
         "gripper_managed": bool(config and config.manage_follower),
         "gripper_spring": bool(config and config.master_spring),
+        "gripper_open_on_start": bool(config and config.open_on_start),
     }

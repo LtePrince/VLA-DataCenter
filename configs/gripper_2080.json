@@ -5,6 +5,8 @@
   "manage_follower": true,
   "position_enables_torque": true,
   "fast_follow": true,
+  "open_on_start": true,
+  "grip_on_contact": true,
   "master_spring": {
     "command_deg": 63.985,
     "rest_deg": 56.49,
