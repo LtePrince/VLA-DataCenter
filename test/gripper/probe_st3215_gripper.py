@@ -1,4 +1,4 @@
-"""通过 ST3215Gripper 单次读取、使能或失能 2080 左夹爪。"""
+"""通过 ST3215Gripper 单次读取、使能、失能或闭合 2080 左夹爪。"""
 
 import argparse
 import sys
@@ -8,6 +8,12 @@ from vla_datacenter.configs.st3215gripper import ST3215GripperConfig
 from vla_datacenter.drivers.gripper.base import ServoState
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
 from vla_datacenter.types.st3215 import ServoMode
+
+
+def move_closed(gripper: ST3215Gripper) -> None:
+    """向已连接的夹爪发送一次全闭目标，沿用当前运行限矩。"""
+    gripper.move(0.0)
+    print(f"move(0.0) 下发后回读 {gripper.state}", flush=True)
 
 
 def check_enable(state: ServoState, limit: int) -> None:
@@ -28,7 +34,7 @@ def probe(action: str) -> None:
         raise RuntimeError("配置未允许控制左爪")
 
     cal = config.calibration
-    # 只用标定值换算开度和核对限矩，测试不下发运动参数。
+    # 全闭实验使用以下速度和加速度，限矩沿用舵机当前值。
     params = ST3215GripperConfig(
         closed_count=cal.closed_count,
         open_count=cal.open_count,
@@ -39,6 +45,10 @@ def probe(action: str) -> None:
     gripper = ST3215Gripper(config.port, config.servo_id, params)
     gripper.open()
     try:
+        if action == "move-closed":
+            move_closed(gripper)
+            return
+
         gripper.ping()
         before = gripper.read()
         print(f"当前状态 {before}", flush=True)
@@ -62,7 +72,7 @@ def probe(action: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=("read", "enable", "disable"))
+    parser.add_argument("action", choices=("read", "enable", "disable", "move-closed"))
     parser.add_argument("--execute", action="store_true", help="连接真机执行所选操作")
     args = parser.parse_args(argv)
     if not args.execute:

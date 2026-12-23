@@ -121,11 +121,25 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 [`ST3215Gripper(port, servo_id, config)`](../../src/vla_datacenter/drivers/gripper/st3215gripper.py) 持有传入的配置对象，构造时不连接设备。`open()` 只打开串口，`ping()` 单独检查通信并向上层传递异常，`close()` 清除状态快照并关闭串口。这三个方法均不写入配置或切换扭矩使能。
 
+调用方在 `open()` 后按需调用 `initialize()`。该方法先读取舵机状态，在位置模式下依次对齐运行限矩、加速度和速度上限，只写入有差异的项。其他模式下会报错并跳过写入。同步过程不改目标位置、使能位和运行模式。速度上限看 `goal_speed`，实测速度 `speed` 随运动变化。
+
+| 设置函数 | 配置字段 | 状态回读字段 | 寄存器原值 |
+| --- | --- | --- | --- |
+| `set_torque_limit(limit)` | `torque_limit` | `torque` | 0～1000，每格 0.1% |
+| `set_acceleration(acceleration)` | `acceleration` | `acceleration` | 0～254 |
+| `set_speed(speed)` | `speed` | `goal_speed` | 0～32767 |
+
+每个设置函数写入一次并回读一次。回读一致后更新传入的配置对象，配置文件保持不变。回读不符时保留实测快照并报错，通信失败时清空快照。两种情况都不重发指令。
+
 `read()` 采样一次，按全闭和全开标定值将实测位置线性换算成 `opening`，保存并返回同一个不可变快照。开度限制在 0～1 之间，原始 `position` 保持不变。标定端点重合或舵机处于步进模式时，`opening` 为 `None`。只读属性 `state` 不发起串口通信，首次读取前、读取失败或关闭连接后返回 `None`。
+
+`move(opening)` 接受 0～1 的目标开度，按 `round(closed_count + opening * (open_count - closed_count))` 换算为目标位置。0 对应标定全闭点，1 对应全开点。超出范围或两个标定点重合时抛出 `ValueError`。驱动使用最近快照的运行模式，缺少快照时先读一次，再用配置的速度上限和加速度调用 `ST3215Servo.move()`。写入位置可能自动使能，调用方可先用 `initialize()` 同步限矩。
+
+下发后回读一次更新 `state`，不等待到位。夹住物体时 `position` 可以停在 `goal` 之前，`opening` 仍按实测位置计算。后续调用 `read()` 可观察夹持状态。`move(0)` 只请求标定全闭点，不自动提高限矩或越过该点加压。旧跟随流程的带载加压策略仍位于 [runtime/grippers.py](../../src/vla_datacenter/runtime/grippers.py)。
 
 `enable()` 和 `disable()` 各写一次扭矩开关，随后通过 `read()` 更新快照并确认 `enabled`。首次回读不符时，等待 3 ms 再读一次，仍不符则抛出 `RuntimeError` 并保留最后一次实测快照。读写通信失败时清空快照并向上传递异常，不重发指令。使能沿用舵机已有的目标位置和限矩，调用方需在使能前核对这两项。失能后串口保持连接。
 
-[左爪驱动真机测试](../../test/gripper/probe_st3215_gripper.py) 从站点配置读取端口、ID 和标定，通过 `ST3215Gripper` 单独执行 `read`、`enable` 或 `disable`。脚本打印 `goal`、`position` 和 `feedback_goal` 供现场查看，三者不同也允许使能。切换后打印驱动回读的 `state`，最后关闭连接。测试不启动跟随、张开或回 HOME 流程，也不写入目标位置和限矩。见[现场操作说明](../../test/README.md#st3215-左爪驱动检查)。
+[左爪驱动真机测试](../../test/gripper/probe_st3215_gripper.py) 从站点配置读取端口、ID 和标定。`read`、`enable` 和 `disable` 只读状态或切换扭矩开关，允许目标与实测位置不同。`move-closed` 打开连接后直接调用一次 `ST3215Gripper.move(0.0)`，打印即时回读后关闭连接。它沿用当前运行限矩，不执行初始化或额外的加压、卸力操作。见[现场操作说明](../../test/README.md#st3215-左爪驱动检查)。
 
 ### ST3215 寄存器
 

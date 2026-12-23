@@ -51,6 +51,67 @@ def sample():
     )
 
 
+def test_initialize_syncs_parameters_on_request(gripper, sample):
+    servo = gripper._servo
+    before = replace(sample, torque=1000, acceleration=1, goal_speed=300)
+    limited = replace(before, torque=200)
+    accelerated = replace(limited, acceleration=5)
+    ready = replace(accelerated, goal_speed=100)
+    servo.read.side_effect = [before, limited, accelerated, ready]
+
+    gripper.open()
+    assert servo.mock_calls == [call.open()]
+    gripper.initialize()
+    assert servo.mock_calls == [
+        call.open(),
+        call.read(),
+        call.set_torque_limit(200),
+        call.read(),
+        call.set_acceleration(5),
+        call.read(),
+        call.set_speed(100),
+        call.read(),
+    ]
+    assert replace(gripper.state, opening=None) == ready
+    assert gripper.state.speed == 30
+
+
+def test_initialize_only_writes_changed_settings(gripper, config, sample):
+    servo = gripper._servo
+    aligned = replace(sample, acceleration=5, goal_speed=100, speed=0)
+    servo.read.return_value = aligned
+    gripper.open()
+    gripper.initialize()
+    assert servo.mock_calls == [call.open(), call.read()]
+
+    config.speed = 400
+    servo.reset_mock()
+    servo.read.side_effect = [aligned, replace(aligned, goal_speed=400)]
+    gripper.initialize()
+    assert servo.mock_calls == [call.read(), call.set_speed(400), call.read()]
+    assert gripper.state.goal_speed == 400
+
+
+def test_initialize_stops_on_write_timeout(gripper, sample):
+    servo = gripper._servo
+    servo.read.return_value = replace(sample, torque=300)
+    servo.set_torque_limit.side_effect = TimeoutError
+    gripper.open()
+    with pytest.raises(TimeoutError):
+        gripper.initialize()
+    assert gripper.state is None
+    assert servo.mock_calls == [call.open(), call.read(), call.set_torque_limit(200)]
+
+
+def test_initialize_does_not_write_velocity_mode(gripper, sample):
+    servo = gripper._servo
+    servo.read.return_value = replace(sample, mode=ServoMode.VELOCITY)
+    gripper.open()
+    with pytest.raises(RuntimeError, match="位置模式"):
+        gripper.initialize()
+    assert servo.mock_calls == [call.open(), call.read()]
+
+
 def test_gripper_keeps_config_and_delegates_connection(servo_class, config, gripper):
     servo_class.assert_called_once_with("sim", 7)
     servo = servo_class.return_value
@@ -74,6 +135,44 @@ def test_gripper_propagates_ping_timeout(servo_class, gripper):
     with pytest.raises(TimeoutError, match="舵机未应答"):
         gripper.ping()
     assert servo.mock_calls == [call.open(), call.ping()]
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "value"),
+    [
+        ("speed", "goal_speed", 450),
+        ("acceleration", "acceleration", 9),
+        ("torque_limit", "torque", 150),
+    ],
+)
+def test_set_parameter_updates_config_after_confirmation(
+    gripper, config, sample, name, field, value
+):
+    servo = gripper._servo
+    setter = getattr(gripper, f"set_{name}")
+    write = getattr(call, f"set_{name}")(value)
+    original = getattr(config, name)
+    servo.read.side_effect = [sample, replace(sample, **{field: value}), TimeoutError]
+
+    with pytest.raises(RuntimeError, match="回读"):
+        setter(value)
+    assert getattr(config, name) == original
+    assert getattr(gripper.state, field) == getattr(sample, field)
+
+    setter(value)
+    assert getattr(config, name) == getattr(gripper.state, field) == value
+    with pytest.raises(TimeoutError):
+        setter(original)
+    assert getattr(config, name) == value
+    assert gripper.state is None
+    assert servo.mock_calls == [
+        write,
+        call.read(),
+        write,
+        call.read(),
+        getattr(call, f"set_{name}")(original),
+        call.read(),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -177,3 +276,94 @@ def test_switch_clears_state_on_io_failure(gripper, switch, read_count):
     assert exc.value is error
     assert gripper.state is None
     assert servo.mock_calls == [getattr(call, command)()] + [call.read()] * read_count
+
+
+@pytest.mark.parametrize(("opening", "goal"), [(0.0, 1921), (0.5, 2322), (1.0, 2722)])
+def test_move_reads_mode_and_refreshes_feedback_without_waiting(
+    gripper, sample, opening, goal
+):
+    servo = gripper._servo
+    after = replace(sample, goal=goal, goal_speed=100, acceleration=5)
+    servo.read.side_effect = [sample, after]
+    assert gripper.move(opening) is None
+    assert servo.mock_calls == [
+        call.read(),
+        call.move(goal, 100, 5, mode=sample.mode),
+        call.read(),
+    ]
+    assert replace(gripper.state, opening=None) == after
+    assert gripper.state.opening == pytest.approx(1 / 3)
+
+
+def test_move_reuses_snapshot_with_reversed_calibration(gripper, config, sample):
+    config.closed_count, config.open_count = 2722, 1921
+    config.speed, config.acceleration = 450, 9
+    servo = gripper._servo
+    servo.read.side_effect = [
+        sample,
+        replace(sample, goal=2522, goal_speed=450, acceleration=9),
+    ]
+    gripper.read()
+    gripper.move(0.25)
+    assert servo.mock_calls == [
+        call.read(),
+        call.move(2522, 450, 9, mode=sample.mode),
+        call.read(),
+    ]
+    assert gripper.state.opening == pytest.approx(2 / 3)
+
+
+def test_move_closed_keeps_target_when_contact_stops_motion(config):
+    """模拟薄物体让夹爪停在全闭点前 4 格，检查实际下发的寄存器。"""
+    with patch("vla_datacenter.drivers.gripper.st3215servo.ST3215Protocol") as protocol:
+        gripper = ST3215Gripper("sim", 7, config)
+        registers = bytearray(71)
+        registers[40] = 1
+        registers[48:50] = (200).to_bytes(2, "little")
+        registers[56:58] = (1925).to_bytes(2, "little")
+        before = bytes(registers[3:])
+        registers[42:44] = (1921).to_bytes(2, "little")
+        registers[60] = 80
+        bus = protocol.return_value
+        bus.read_registers.side_effect = [before, bytes(registers[3:])]
+
+        gripper.move(0.0)
+
+    assert bus.mock_calls == [
+        call.read_registers(7, 3, 68),
+        call.write_registers(7, 41, bytes.fromhex("05 81 07 00 00 64 00")),
+        call.read_registers(7, 3, 68),
+    ]
+    assert gripper.state.enabled and not gripper.state.moving
+    assert gripper.state.goal == 1921
+    assert gripper.state.opening == pytest.approx(4 / 801)
+    assert gripper.state.load == 80
+
+
+@pytest.mark.parametrize("opening", [-0.01, 1.01, float("nan")])
+def test_move_rejects_invalid_opening_without_io(gripper, opening):
+    with pytest.raises(ValueError):
+        gripper.move(opening)
+    assert not gripper._servo.mock_calls
+
+
+def test_move_rejects_zero_span_without_io(gripper, config):
+    config.open_count = config.closed_count
+    with pytest.raises(ValueError):
+        gripper.move(0.5)
+    assert not gripper._servo.mock_calls
+
+
+@pytest.mark.parametrize("failure", ["move", "read"])
+def test_move_timeout_clears_state_without_resending(gripper, sample, failure):
+    servo = gripper._servo
+    servo.read.return_value = sample
+    gripper.read()
+    getattr(servo, failure).side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        gripper.move(1.0)
+    assert gripper.state is None
+    expected = [call.read(), call.move(2722, 100, 5, mode=sample.mode)]
+    if failure == "read":
+        expected.append(call.read())
+    assert servo.mock_calls == expected

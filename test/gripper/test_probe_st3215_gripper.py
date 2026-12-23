@@ -45,7 +45,7 @@ def gripper(monkeypatch, tmp_path):
     return device
 
 
-@pytest.mark.parametrize("action", ["read", "enable", "disable"])
+@pytest.mark.parametrize("action", ["read", "enable", "disable", "move-closed"])
 def test_preview_does_not_open_gripper(gripper, action):
     assert probe.main([action]) == 0
     assert not gripper.mock_calls
@@ -54,6 +54,13 @@ def test_preview_does_not_open_gripper(gripper, action):
 def test_read_only(gripper):
     assert probe.main(["read", "--execute"]) == 0
     assert gripper.mock_calls == [*_START, call.close()]
+
+
+@pytest.mark.parametrize(("error", "result"), [(None, 0), (TimeoutError, 1)])
+def test_move_closed_once_and_close(gripper, error, result):
+    gripper.move.side_effect = error
+    assert probe.main(["move-closed", "--execute"]) == result
+    assert gripper.mock_calls == [call.open(), call.move(0.0), call.close()]
 
 
 @pytest.mark.parametrize(

@@ -40,9 +40,12 @@ export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
 .venv/bin/python test/gripper/probe_st3215_gripper.py read --execute
 .venv/bin/python test/gripper/probe_st3215_gripper.py enable
 .venv/bin/python test/gripper/probe_st3215_gripper.py disable
+.venv/bin/python test/gripper/probe_st3215_gripper.py move-closed
 ```
 
 使能沿用舵机已有的目标位置，即使目标、实测位置和反馈目标不同也允许使能，夹爪可能向原目标运动。失能可能松开物品。确认夹爪空载、人员离开夹持区后，按现场指令为单个动作追加 `--execute`。使能前检查位置模式、静止空载、故障、待执行指令和配置限矩。脚本只调用所选开关一次，退出时保留扭矩状态。若通信超时，先用 `read --execute` 核实状态。
+
+`move-closed` 默认只预览。按现场指令加 `--execute` 后，脚本打开串口并调用一次 `gripper.move(0.0)`。2080 标定全闭点为 1921 格，速度上限为 100，加速度为 5。动作沿用舵机当前运行限矩，可能自动使能。脚本打印下发后的即时快照，随后关闭串口，不等待到位、不追加加压或失能指令。需要观察稳定后的反馈时单独执行 `read --execute`。
 
 ## ST3215 左爪协议检查
 
