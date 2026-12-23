@@ -1,4 +1,4 @@
-"""单臂人工模式请求。调用者负责持锁和现场检查，只允许一次查询和一次切换。"""
+"""单臂人工控制。模式切换和复位各有独立的发送路径。"""
 
 import time
 from collections.abc import Callable
@@ -32,8 +32,34 @@ def _pack(parser, message, identifier: int, expected: bytes):
         or not _standard(frame, len(expected))
         or frame.data != expected
     ):
-        raise ArmNotReady("SDK 模式请求编码异常，已取消发送")
+        raise ArmNotReady("SDK 控制指令编码异常，已取消发送")
     return frame
+
+
+def send_reset(config: ArmConfig, *, verify: Callable[[], None]) -> None:
+    """使用 NERO reset() 的报文，只发送一次，不发急停、不查询、不等待应答。"""
+    try:
+        import can
+        from pyAgxArm.protocols.can_protocol.msgs.nero.default import ArmMsgMotionCtrl
+
+        # 对照 SDK Driver.reset()。沿用手动控制的编码器，避免启动控制线程。
+        request = _pack(
+            create_parser(config.sdk_profile),
+            ArmMsgMotionCtrl(2),
+            0x150,
+            b"\x02" + bytes(7),
+        )
+    except ImportError as exc:
+        raise ArmNotReady("请按 requirements-arm.txt 安装 NERO SDK") from exc
+
+    try:
+        with can.Bus(
+            interface="socketcan", channel=config.channel, ignore_config=True
+        ) as bus:
+            verify()
+            bus.send(request, timeout=0.01)
+    except can.CanError as exc:
+        raise RuntimeError(f"{config.channel} 复位请求发送结果未知") from exc
 
 
 def _verify_firmware(bus, request, expected: str):

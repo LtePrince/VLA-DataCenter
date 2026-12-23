@@ -12,7 +12,12 @@ from vla_datacenter.configs.gripper import gripper_status
 from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.home import HomeConflict, HomeSnapshot
-from vla_datacenter.runtime.arm_mode import ModeChange, change_mode
+from vla_datacenter.runtime.arm_mode import (
+    ControllerReset,
+    ModeChange,
+    change_mode,
+    reset_controller,
+)
 from vla_datacenter.runtime.cameras import CameraHub
 from vla_datacenter.runtime.home import apply_home, get_home
 from vla_datacenter.runtime.joints import read_joints
@@ -64,7 +69,8 @@ class CollectionRuntime:
             }
         return arms
 
-    def switch_mode(self, side: Side, command: ModeChange) -> None:
+    @contextmanager
+    def _manual_arm_slot(self):
         with self._command_slot():
             with self._lock:
                 if (
@@ -75,8 +81,16 @@ class CollectionRuntime:
                     or self._shadow != "off"
                 ):
                     raise Conflict("请先停止采集、影子模式和回 HOME")
-            # 整个切换过程排斥启动命令，同时允许状态轮询。
+            # 单臂操作期间排斥其他指令，同时允许状态轮询。
+            yield
+
+    def switch_mode(self, side: Side, command: ModeChange) -> None:
+        with self._manual_arm_slot():
             change_mode(side, command)
+
+    def initialize_controller(self, side: Side, command: ControllerReset) -> None:
+        with self._manual_arm_slot():
+            reset_controller(side, command)
 
     def _follower_grip(self):
         # 运动线程只替换快照引用。状态查询不访问设备，不刷新采样时间。

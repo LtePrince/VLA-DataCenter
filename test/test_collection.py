@@ -860,3 +860,151 @@ def test_mode_requires_fresh_stationary_feedback(mode_rig, monkeypatch, conditio
         503 if condition == "offline" else 409
     )
     assert sent == []
+
+
+_INITIALIZE = "/api/arms/right/initialize"
+_RESET = {"confirmed": True, "power_off_confirmed": True}
+
+
+@pytest.fixture
+def reset_rig(mode_rig, monkeypatch):
+    from vla_datacenter.runtime import arm_mode
+
+    client, pair, modes = mode_rig
+    resets = []
+
+    def reset(config, *, verify):
+        verify()
+        resets.append(config)
+
+    monkeypatch.setattr(arm_mode, "send_reset", reset)
+    return client, pair, modes, resets
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_initialize_sends_single_reset_without_feedback_or_targets(
+    reset_rig, monkeypatch, side
+):
+    client, pair, modes, resets = reset_rig
+    read = Mock(side_effect=AssertionError("复位不应读关节或检查运动模式"))
+    monkeypatch.setattr(joints, "read_feedback", read)
+    response = client.post(f"/api/arms/{side}/initialize", json=_RESET)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {"side": side, "reset_sent": True}
+    assert resets == [get_arms()[side]]
+    read.assert_not_called()
+    assert modes == pair.steps == []
+    assert client.get(URL + "state").json()["control"][side]["held"] is False
+
+
+def test_initialize_requires_explicit_power_off_confirmation(reset_rig):
+    client, _, modes, resets = reset_rig
+    assert client.get(_INITIALIZE).status_code == 405
+    assert client.post(_INITIALIZE + "?force=1", json=_RESET).status_code == 400
+    cross_origin = {"Origin": "https://other.example"}
+    assert (
+        client.post(_INITIALIZE, json=_RESET, headers=cross_origin).status_code == 403
+    )
+    assert client.post("/api/arms/can0/initialize", json=_RESET).status_code == 422
+    for body in (
+        {"confirmed": True},
+        {"power_off_confirmed": True},
+        {**_RESET, "confirmed": False},
+        {**_RESET, "confirmed": 1},
+        {**_RESET, "power_off_confirmed": False},
+        {**_RESET, "power_off_confirmed": 1},
+        {**_RESET, "speed_percent": 37},
+    ):
+        assert client.post(_INITIALIZE, json=body).status_code == 422
+    with control_lock(CHANNELS["right"]):
+        assert client.post(_INITIALIZE, json=_RESET).status_code == 409
+    assert modes == resets == []
+
+
+def test_initialize_does_not_weaken_move_j_guard(reset_rig, monkeypatch):
+    client, _, modes, resets = reset_rig
+    monkeypatch.setattr(
+        joints,
+        "read_feedback",
+        lambda *a: replace(
+            _feedback(*a), control_mode="ETHERNET_CONTROL_MODE", mode_feedback="MOVE_J"
+        ),
+    )
+    command = {
+        **_SWITCH,
+        "expected_control_mode": "ETHERNET_CONTROL_MODE",
+        "expected_mode_feedback": "MOVE_J",
+        "control_mode": "CAN_CTRL",
+        "mode_feedback": "MOVE_MIT",
+    }
+    assert client.post(_INITIALIZE, json=_RESET).status_code == 200
+    assert client.post("/api/arms/right/mode", json=command).status_code == 409
+    assert resets == [get_arms()["right"]] and modes == []
+
+
+def test_initialize_failure_releases_lock_without_retry(reset_rig, monkeypatch):
+    from vla_datacenter.runtime import arm_mode
+
+    client, pair, modes, _ = reset_rig
+    reset = Mock(side_effect=OSError("TX failed"))
+    monkeypatch.setattr(arm_mode, "send_reset", reset)
+    assert client.post(_INITIALIZE, json=_RESET).status_code == 503
+    reset.assert_called_once()
+    assert modes == pair.steps == []
+    assert client.get(URL + "state").json()["control"]["right"]["held"] is False
+
+
+def test_initialize_rechecks_lease_immediately_before_reset(
+    reset_rig, monkeypatch, tmp_path
+):
+    from vla_datacenter.runtime import arm_mode
+
+    client, _, _, resets = reset_rig
+    reset = arm_mode.send_reset
+
+    def lose_lock(config, **kwargs):
+        (tmp_path / "locks" / f"{config.channel}.lock").unlink()
+        reset(config, **kwargs)
+
+    monkeypatch.setattr(arm_mode, "send_reset", lose_lock)
+    assert client.post(_INITIALIZE, json=_RESET).status_code == 409
+    assert resets == []
+
+
+def test_initialize_excludes_motion_and_mode_changes(reset_rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vla_datacenter.runtime import arm_mode
+
+    client, pair, modes, resets = reset_rig
+    checking, release = Event(), Event()
+    reset = arm_mode.send_reset
+
+    def wait_and_send(config, **kwargs):
+        checking.set()
+        assert release.wait(2)
+        reset(config, **kwargs)
+
+    monkeypatch.setattr(arm_mode, "send_reset", wait_and_send)
+    with ThreadPoolExecutor(1) as worker:
+        outcome = worker.submit(client.post, _INITIALIZE, json=_RESET)
+        try:
+            assert checking.wait(2)
+            locks = client.get(URL + "state").json()["control"]
+            assert locks["right"]["held"] is True and locks["left"]["held"] is False
+            assert action(client, "shadow_on") == 409
+            assert client.post(_MODE_URL, json=_SWITCH).status_code == 409
+            assert (
+                client.post("/api/arms/left/initialize", json=_RESET).status_code == 409
+            )
+        finally:
+            release.set()
+        assert outcome.result().status_code == 200
+    assert modes == pair.steps == []
+    assert action(client, "preview_on") == 202
+    shadow(client)
+    assert client.post(_INITIALIZE, json=_RESET).status_code == 409
+    assert action(client, "start") == 202
+    assert client.post(_INITIALIZE, json=_RESET).status_code == 409
+    assert resets == [get_arms()["right"]]

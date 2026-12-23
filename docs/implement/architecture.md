@@ -134,11 +134,17 @@ def read_once(kind, builders):
 
 ## 协作锁与进程检查
 
-[control_session](../../src/vla_datacenter/drivers/arm/control.py) 管理一次控制会话。人工模式切换、`arm check`、`arm hold` 和左臂 MIT 诊断只锁定所选通道。独立回 HOME、启动影子模式各建立一次双臂会话。
+[control_session](../../src/vla_datacenter/drivers/arm/control.py) 管理一次控制会话。初始化控制器、人工模式切换、`arm check`、`arm hold` 和左臂 MIT 诊断只锁定所选通道。独立回 HOME、启动影子模式各建立一次双臂会话。
 
 1. 拒绝空通道列表和重复通道。按通道名排序，依次取得所有非阻塞 `flock` 写锁。默认目录为 `/tmp/stellar_locks`，可通过 `STELLAR_LOCK_DIR` 指定。锁文件名和持有者字段与 UMI 的 `oversea/hw_lock.py` 兼容。
 2. 全部锁取得后、首次打开驱动前，调用一次 `check_old_controllers()` 排查已知的旧控制程序，再核验每个锁。锁忙、发现冲突或检查失败时，`ExitStack` 逆序释放已取得的锁。不会终止其他进程或删除锁文件。
 3. 运行期间不启动进程扫描线程。`ControlLease.verify()` 复用 `/proc/self/fdinfo` 句柄，每次用 `pread` 读取当前内核锁记录，核对 PID、独占写锁、路径及文件身份。逐轴发送前仍要验证双锁。控制结束先断开驱动，再释放锁。未使用协作锁的程序仍可独立写入 CAN，启动后新出现的旧控制程序不会被自动发现。
+
+## 单臂控制器复位
+
+[人工控制接口](../../src/vla_datacenter/api/arm_mode.py) 的 `POST /api/arms/{side}/initialize` 只接受 `left` 或 `right`。沿用同源、JSON 和无查询参数约束。请求体严格限定为 `{"confirmed":true,"power_off_confirmed":true}`，分别确认现场已停止其他控制并清场、机械臂已撑稳且了解断力风险。200 返回 `{"side":"right","reset_sent":true}`（以右臂为例）。该回执只说明发送调用成功。确认缺失或无效返回 422，任务、控制锁或 SDK 编码冲突返回 409，通信失败返回 503。客户端不自动重试。
+
+[CollectionRuntime](../../src/vla_datacenter/runtime/collection.py) 复用人工模式切换的非阻塞互斥区，任何一侧复位期间都不能开始新的控制任务。[reset_controller](../../src/vla_datacenter/runtime/arm_mode.py) 仅申请所选臂通道的控制锁，按该臂配置选择 SDK 编码器。复位不调用关节读数、固件查询、模式切换和启动条件检查。[send_reset](../../src/vla_datacenter/drivers/arm/mode.py) 用 SDK 的 `ArmMsgMotionCtrl(2)` 构造与 NERO `Driver.reset()` 相同的单帧，核对标准帧 ID 和内容，发送前复核持锁状态。发送一次后释放会话，不读取应答，不把设备状态改为已到位，不清除采集任务的历史错误。服务启动和普通采集流程不会调用复位。
 
 ## 人工模式切换与启动检查
 
