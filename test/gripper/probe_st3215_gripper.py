@@ -46,6 +46,7 @@ def probe(action: str) -> None:
     gripper.open()
     try:
         if action == "move-closed":
+            params.closed_count = 1700
             move_closed(gripper)
             return
 
