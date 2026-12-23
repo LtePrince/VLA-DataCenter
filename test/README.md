@@ -31,6 +31,19 @@ uv run pytest -q -rs test/test_collection.py test/test_collection_motion.py
 uv run pytest -q test/test_gripper_shadow.py test/test_arm_gripper_integration.py
 ```
 
+## ST3215 左爪驱动检查
+
+从项目根目录运行 [夹爪驱动测试](gripper/probe_st3215_gripper.py)。先退出占用左爪串口的程序，核对站点配置。以下命令中只有 `read` 连接真机，只做通信检查和状态读取。
+
+```sh
+export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
+.venv/bin/python test/gripper/probe_st3215_gripper.py read --execute
+.venv/bin/python test/gripper/probe_st3215_gripper.py enable
+.venv/bin/python test/gripper/probe_st3215_gripper.py disable
+```
+
+使能可能引起运动，失能可能松开物品。确认夹爪空载、人员离开夹持区后，按现场指令为单个动作追加 `--execute`。使能前核对目标、实测位置与反馈目标一致，检查位置模式、静止空载、故障、待执行指令和配置限矩。失能无需位置一致。脚本只调用所选开关一次，退出时保留扭矩状态。若通信超时，先用 `read --execute` 核实状态。
+
 ## ST3215 左爪协议检查
 
 在项目根目录使用 `.venv/bin/python -m pytest -q test/utils` 运行离线测试。下列两个程序只调用串口链路和协议，省略 `--execute` 时只显示预览。现场先核对设备序列号、舵机 ID 和配置文件，退出其他串口控制进程。

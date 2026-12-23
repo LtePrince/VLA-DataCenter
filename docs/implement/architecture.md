@@ -113,7 +113,35 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 `read(size)` 允许短读。`read_exactly(size, deadline)` 接受按 `time.monotonic()` 计算的绝对截止时间，等待锁和分段读取共用同一时限。未读满时抛出 `TimeoutError`，此前已经读取的字节不会放回缓冲区。操作结束后恢复原读取超时。`write(data)` 短写时抛出 `OSError`，不会自动重发。
 
-同一链路的操作共用可重入锁。多个调用方共享连接时，用 `with link.transaction()` 包住完整的请求和应答。见[串口链路测试](../../test/utils/test_serial_link.py)。目前 ST3215 驱动仍使用自己的设备路径校验、串口独占及连接管理流程。
+同一链路的操作共用可重入锁。多个调用方共享连接时，用 `with link.transaction()` 包住完整的请求和应答。见[串口链路测试](../../test/utils/test_serial_link.py)。现有跟随和回 HOME 流程中的旧 ST3215 驱动仍使用自己的设备路径校验、串口独占及连接管理流程。
+
+### ST3215 夹爪配置
+
+[`ST3215GripperConfig`](../../src/vla_datacenter/configs/st3215gripper.py) 保存全闭和全开的编码器位置（`closed_count`、`open_count`），以及速度上限、加速度和运行限矩的寄存器原值（`speed`、`acceleration`、`torque_limit`）。五项均由调用方提供，可在运行时更新。更新配置只改变内存中的值。
+
+[`ST3215Gripper(port, servo_id, config)`](../../src/vla_datacenter/drivers/gripper/st3215gripper.py) 持有传入的配置对象，构造时不连接设备。`open()` 只打开串口，`ping()` 单独检查通信并向上层传递异常，`close()` 清除状态快照并关闭串口。这三个方法均不写入配置或切换扭矩使能。
+
+`read()` 采样一次，按全闭和全开标定值将实测位置线性换算成 `opening`，保存并返回同一个不可变快照。开度限制在 0～1 之间，原始 `position` 保持不变。标定端点重合或舵机处于步进模式时，`opening` 为 `None`。只读属性 `state` 不发起串口通信，首次读取前、读取失败或关闭连接后返回 `None`。
+
+`enable()` 和 `disable()` 各写一次扭矩开关，随后通过 `read()` 更新快照并确认 `enabled`。首次回读不符时，等待 3 ms 再读一次，仍不符则抛出 `RuntimeError` 并保留最后一次实测快照。读写通信失败时清空快照并向上传递异常，不重发指令。使能沿用舵机已有的目标位置和限矩，调用方需在使能前核对这两项。失能后串口保持连接。
+
+[左爪驱动真机测试](../../test/gripper/probe_st3215_gripper.py) 从站点配置读取端口、ID 和标定，通过 `ST3215Gripper` 单独执行 `read`、`enable` 或 `disable`。切换后打印驱动回读的 `state`，最后关闭连接。测试不启动跟随、张开或回 HOME 流程，也不写入目标位置和限矩。见[现场操作说明](../../test/README.md#st3215-左爪驱动检查)。
+
+### ST3215 寄存器
+
+[Register、ServoMode、TorqueSwitch 和 EEPROMLock](../../src/vla_datacenter/types/st3215.py) 分别定义寄存器起始地址、运行模式、扭矩开关值和 EEPROM 写入锁标志。`Register` 按[飞特 STS 内存表](https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-sts/)标明各区权限和字段长度。例如 `protocol.read_registers(servo_id, Register.PRESENT_POSITION, 2)` 读取地址 56～57 的两个小端字节。
+
+[ST3215Servo](../../src/vla_datacenter/drivers/gripper/st3215servo.py) 的 `enable()` 和 `disable()` 向 `Register.TORQUE_ENABLE`（地址 40）写入一个字节，分别为 `TorqueSwitch.ENABLE`（1）和 `TorqueSwitch.DISABLE`（0）。读取状态时使用同一枚举解释使能位。
+
+`set_mode(mode)` 只向 `Register.MODE`（地址 33）写入一个字节，支持位置伺服、恒速电机、PWM 开环和步进四种模式。调用方负责管理使能和 EEPROM 锁，可通过 `read().mode` 确认当前模式。
+
+`unlock_eeprom()` 向 `Register.EEPROM_LOCK`（地址 55）写入 0，允许后续 EEPROM 配置掉电保存。`lock_eeprom()` 写入 1，后续 EEPROM 配置只在本次上电期间生效。两个方法都只写锁标志。
+
+`ST3215Servo.read()` 每次返回新的 `ServoState` 快照。上层驱动负责保存和刷新状态，切换模式或设备重启后需重新读取。调用 `move(position, speed, acceleration, mode=state.mode)` 时必须显式传入当前模式。`ST3215Servo` 不缓存反馈，`move()` 也不读取或切换模式。
+
+位置伺服模式下，`move()` 一次写入地址 41～47，依次为加速度、目标位置、零值 PWM 和速度上限。恒速、PWM 和步进模式抛出 `NotImplementedError`，不写运动寄存器。见[舵机驱动离线测试](../../test/gripper/test_st3215_servo.py)。
+
+[ServoState](../../src/vla_datacenter/drivers/gripper/base.py) 保存一次采样的不可变快照。写入目标 `goal`、实测位置 `position` 和内部反馈目标 `feedback_goal` 分别来自地址 42、56 和 67。快照也保留型号、总线 ID、运行模式、加速度、PWM 和速度设定、异步写标志及故障位掩码。新驱动尚未接入跟随和回 HOME 流程。
 
 ### ST3215 串口协议
 

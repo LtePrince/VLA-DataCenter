@@ -17,22 +17,34 @@ class MasterSample:
 
 @dataclass(frozen=True, slots=True)
 class ServoState:
-    position: int
-    goal: int
-    enabled: bool
-    torque: int
-    offset: int
-    low: int
-    high: int
-    load: int
-    voltage: float
-    temperature: int
-    moving: bool
-    speed: int = 0
-    current: int = 0
-    feedback_goal: int = 0
-    load_reverse: bool = False
-    max_torque: int = 0
+    """舵机状态快照。位置以编码器计数表示，限矩以 0.1% 为单位。"""
+
+    position: int  # 56～57，编码器实测位置
+    goal: int  # 42～43，写入的目标位置
+    enabled: bool  # 40，扭矩是否使能
+    torque: int  # 48～49，当前运行限矩
+    offset: int  # 31～32，零点偏移原值
+    low: int  # 9～10，位置下限
+    high: int  # 11～12，位置上限
+    load: int  # 60～61，去除方向位后的负载幅值，单位为 0.1%
+    voltage: float  # 62，供电电压，单位为 V
+    temperature: int  # 63，内部温度，单位为 ℃
+    moving: bool  # 66，是否正在运动
+    speed: int = 0  # 58～59，带方向的实测速度，保留舵机速度单位
+    current: int = 0  # 69～70，带方向的电流读数，每格 6.5 mA
+    feedback_goal: int = 0  # 67～68，舵机内部反馈目标，可能与 goal 不同
+    load_reverse: bool = False  # 60～61，负载方向位 bit 10
+    max_torque: int = 0  # 16～17，上电时用于初始化运行限矩的最大扭矩
+
+    model: int | None = None  # 3～4，按小端合读的型号标识
+    servo_id: int | None = None  # 5，舵机总线 ID
+    mode: int = 0  # 33，0 位置伺服，1 恒速，2 开环 PWM，3 步进
+    acceleration: int = 0  # 41，加减速度设定原值
+    goal_pwm: int = 0  # 44～45，开环 PWM 设定原值，含方向位
+    goal_speed: int = 0  # 46～47，运行速度设定原值，含方向位
+    pending: bool = False  # 64，是否有待执行的异步写指令
+    fault: int = 0  # 65，舵机故障位掩码，保留同时出现的各项故障
+    opening: float | None = None  # 归一化开度，0 全闭，1 全开，未换算时为 None
 
     def check_hold(self, before: "ServoState", *, require_enabled: bool) -> None:
         """核对接管时的原位回读。目标必须精确匹配，测量量按使能状态检查。"""
