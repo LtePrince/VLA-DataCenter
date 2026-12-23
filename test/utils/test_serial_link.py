@@ -49,6 +49,13 @@ def test_construction_without_pyserial(monkeypatch):
     link.close()
 
 
+def test_default_serial_timeouts(serial_factory):
+    with SerialLink(SerialConfig("sim")):
+        options = serial_factory.call_args.kwargs
+        assert options["timeout"] == 0.006
+        assert options["write_timeout"] == 0.010
+
+
 def test_open_applies_config_once_and_close_is_idempotent(serial_factory):
     options = dict(
         baudrate=115200,

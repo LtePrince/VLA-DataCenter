@@ -114,7 +114,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 ### 通用串口链路
 
-[SerialConfig 和 SerialLink](../../src/vla_datacenter/utils/communication/serial_link.py) 提供字节收发接口。构造配置时校验参数，显式调用 `open()` 或进入 `with SerialLink(config) as link` 时才加载 pySerial 并打开设备。默认使用 1 Mbps、8N1，单次读写超时分别为 6 ms 和 4 ms，在 POSIX 上请求独占。重复打开会报错，重复关闭无副作用。
+[SerialConfig 和 SerialLink](../../src/vla_datacenter/utils/communication/serial_link.py) 提供字节收发接口。构造配置时校验参数，显式调用 `open()` 或进入 `with SerialLink(config) as link` 时才加载 pySerial 并打开设备。默认使用 1 Mbps、8N1，单次读取超时为 6 ms，写入超时为 10 ms，在 POSIX 上请求独占。重复打开会报错，重复关闭无副作用。
 
 `read(size)` 允许短读。`read_exactly(size, deadline)` 接受按 `time.monotonic()` 计算的绝对截止时间，等待锁和分段读取共用同一时限。未读满时抛出 `TimeoutError`，此前已经读取的字节不会放回缓冲区。操作结束后恢复原读取超时。`write(data)` 短写时抛出 `OSError`，不会自动重发。
 

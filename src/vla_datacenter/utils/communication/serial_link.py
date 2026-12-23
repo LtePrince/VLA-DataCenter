@@ -19,7 +19,7 @@ class SerialConfig:
     parity: str = "N"  # 校验方式，N 为无校验，E 为偶校验，O 为奇校验
     stopbits: int = 1  # 每个字符末尾的停止位数
     timeout: float = 0.006  # 单次读取超时，单位为秒，默认 6 毫秒
-    write_timeout: float = 0.004  # 单次写入超时，单位为秒，默认 4 毫秒
+    write_timeout: float = 0.010  # 单次写入超时，单位为秒，默认 10 毫秒
     exclusive: bool = True  # 是否请求独占打开串口（仅 POSIX 平台）
 
     def __post_init__(self) -> None:
