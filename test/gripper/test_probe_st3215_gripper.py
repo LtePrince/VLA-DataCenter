@@ -56,10 +56,20 @@ def test_read_only(gripper):
     assert gripper.mock_calls == [*_START, call.close()]
 
 
-@pytest.mark.parametrize("action", ["enable", "disable"])
-def test_switch_once_and_close(gripper, action):
-    if action == "disable":
-        gripper.state = replace(gripper.state, enabled=True, goal=1931)
+@pytest.mark.parametrize(
+    ("action", "change"),
+    [
+        ("enable", {}),
+        (
+            "enable",
+            {"position": 1852, "goal": 1931, "feedback_goal": 1852, "opening": 0.0},
+        ),
+        ("enable", {"feedback_goal": 1931}),
+        ("disable", {"enabled": True, "goal": 1931}),
+    ],
+)
+def test_switch_once_and_close(gripper, action, change):
+    gripper.state = replace(gripper.state, **change)
 
     def switch():
         gripper.state = replace(gripper.state, enabled=action == "enable")
@@ -78,8 +88,6 @@ def test_switch_once_and_close(gripper, action):
     [
         {"model": 0},
         {"servo_id": 2},
-        {"goal": 1931},
-        {"feedback_goal": 1931},
         {"mode": 3},
         {"pending": True},
         {"fault": 1},

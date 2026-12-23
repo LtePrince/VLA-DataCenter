@@ -125,7 +125,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 `enable()` 和 `disable()` 各写一次扭矩开关，随后通过 `read()` 更新快照并确认 `enabled`。首次回读不符时，等待 3 ms 再读一次，仍不符则抛出 `RuntimeError` 并保留最后一次实测快照。读写通信失败时清空快照并向上传递异常，不重发指令。使能沿用舵机已有的目标位置和限矩，调用方需在使能前核对这两项。失能后串口保持连接。
 
-[左爪驱动真机测试](../../test/gripper/probe_st3215_gripper.py) 从站点配置读取端口、ID 和标定，通过 `ST3215Gripper` 单独执行 `read`、`enable` 或 `disable`。切换后打印驱动回读的 `state`，最后关闭连接。测试不启动跟随、张开或回 HOME 流程，也不写入目标位置和限矩。见[现场操作说明](../../test/README.md#st3215-左爪驱动检查)。
+[左爪驱动真机测试](../../test/gripper/probe_st3215_gripper.py) 从站点配置读取端口、ID 和标定，通过 `ST3215Gripper` 单独执行 `read`、`enable` 或 `disable`。脚本打印 `goal`、`position` 和 `feedback_goal` 供现场查看，三者不同也允许使能。切换后打印驱动回读的 `state`，最后关闭连接。测试不启动跟随、张开或回 HOME 流程，也不写入目标位置和限矩。见[现场操作说明](../../test/README.md#st3215-左爪驱动检查)。
 
 ### ST3215 寄存器
 

@@ -11,9 +11,7 @@ from vla_datacenter.types.st3215 import ServoMode
 
 
 def check_enable(state: ServoState, limit: int) -> None:
-    """沿用左爪扭矩测试的原位检查。失能时目标寄存器可能保留旧值。"""
-    if not state.goal == state.position == state.feedback_goal:
-        raise RuntimeError("目标、实测位置和反馈目标不一致，未使能")
+    """检查运行状态和限矩，允许沿用舵机已有目标使能。"""
     if state.mode != ServoMode.POSITION or state.pending or state.fault:
         raise RuntimeError("模式、待执行指令或故障状态异常，未使能")
     if state.moving or state.speed or state.load or abs(state.current) > 4:
