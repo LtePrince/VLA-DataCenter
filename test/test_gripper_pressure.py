@@ -163,16 +163,109 @@ def test_replay_loaded_compression_then_release_within_pressure_range(tracking):
         _step(station, pair, 40)
 
 
-def test_retraction_cannot_stall_beyond_calibration(tracking):
+def _release_compressed(station, pair, position=1790, angle=25.671, load=16):
+    _press(station, pair)
+    _position(station, position)
+    station.link.set_word(60, 24)
+    station.robot.msg.value = angle
+    assert _step(station, pair)["command_count"] == 1931
+    assert _limit(station.link) == 200
+    station.link.set_word(60, load)
+
+
+@pytest.mark.parametrize(
+    "start,actual,angle,load", [(1790, 1791, 25.671, 16), (1796, 1796, 21.930, 56)]
+)
+def test_release_tolerates_slow_reversal_and_uses_latest_input(
+    tracking, start, actual, angle, load
+):
+    station, pair = tracking
+    _release_compressed(station, pair, start, angle, load)
+    writes = station.link.writes
+    # 两次现场报错均发生在低速退回 1931 时，模拟约 200 ms 后才明显张开。
+    for i in range(10):
+        _position(station, start if i < 4 else actual)
+        sample = _step(station, pair, 20.1)
+        assert pair.ready and sample["command_count"] is None
+        assert sample["follower_goal"] == 1931 and sample["follower_mm"] == 0
+    for pos in range(start + 4, 1928, 4):
+        _position(station, pos)
+        station.robot.msg.value = 56.438 if pos < 1880 else 24.26
+        assert _step(station, pair, 40)["command_count"] is None
+    assert station.link.writes == writes
+    _position(station, 1931)
+    assert _step(station, pair, 40)["command_count"] == 1944
+    assert _limit(station.link) == 200
+
+
+def test_regrip_during_retraction_requires_fresh_release_afterwards(tracking):
+    station, pair = tracking
+    _release_compressed(station, pair)
+    for pos in (1795, 1800, 1805, 1810):
+        _position(station, pos)
+        assert _step(station, pair, 40)["command_count"] is None
+    station.robot.msg.value = 18
+    for pos in (1815, 1870, 1931, 1934):
+        _position(station, pos)
+        assert _step(station, pair, 40)["command_count"] is None
+    # 退回时右手曾松开。最新 20° 映射到 1933，仍小于当前开度。
+    station.robot.msg.value = 20
+    assert _step(station, pair, 40)["command_count"] is None
+    assert _limit(station.link) == 200
+    station.robot.msg.value = 26
+    assert _step(station, pair, 40)["command_count"] == 1966
+
+
+@pytest.mark.parametrize(("load", "ticks"), [(0, 14), (16, 14), (200, 4)])
+def test_retraction_cannot_stall_beyond_calibration(tracking, load, ticks):
     station, pair = tracking
     _press(station, pair)
     _position(station, 1787)
     station.link.set_word(60, 0)
     assert _step(station, pair, 40)["command_count"] == 1931
-    with pytest.raises(RuntimeError, match="未跟上"):
-        for _ in range(4):
-            _step(station, pair, 40)
-    assert not station.link.reg[40]
+    station.link.set_word(60, load)
+    writes = station.link.writes
+    # 手柄反复换向、左爪抖动以及补读都不能延长撤压等待。
+    for i in range(ticks):
+        station.robot.msg.value = 12 if i % 2 else 55
+        _position(station, 1787 + i % 2)
+        assert _step(station, pair, 20)["command_count"] is None
+    assert station.link.writes == writes
+    with pytest.raises(RuntimeError, match="撤压无进展"):
+        _step(station, pair, 21)
+    assert not station.link.reg[40] and _limit(station.link) == 200
+
+
+def test_slow_retraction_has_an_overall_deadline(tracking):
+    station, pair = tracking
+    _release_compressed(station, pair)
+    # 每 200 ms 进展三格，单次检查合格，但不能无限期停在加压区。
+    for i in range(1, 75):
+        _position(station, 1790 + 3 * (i // 5))
+        assert _step(station, pair, 40)["command_count"] is None
+    with pytest.raises(RuntimeError, match="撤压超时"):
+        _step(station, pair, 41)
+    assert not station.link.reg[40] and station.link.commands[-1] == 1931
+
+
+@pytest.mark.parametrize(
+    ("address", "value", "message"),
+    [
+        (42, 1930, "改写"),
+        (56, 1786, "实测位置"),
+        (60, 201, "负载"),
+        (63, 55, "温度"),
+        (48, 250, "限矩"),
+    ],
+)
+def test_retraction_never_defers_servo_faults(tracking, address, value, message):
+    station, pair = tracking
+    _release_compressed(station, pair)
+    station.link.set_word(address, value)
+    station.clock.sleep(0.04)
+    with pytest.raises(RuntimeError, match=message):
+        pair.check_before_send()
+    assert not station.link.reg[40] and station.link.commands[-1] == 1931
 
 
 @pytest.mark.parametrize("reason", ["loss", "relax", "stale"])

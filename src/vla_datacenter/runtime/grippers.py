@@ -45,6 +45,8 @@ _MAX_LAG = 2 * _DELTA
 _MAX_LEAD = 32  # 快速跟随始终基于本轮实测位置，2080 约 7.2 mm
 _JUMP_DEG = 10.0
 _CATCH_UP_S = 0.1  # 暂停推进左爪目标，等待下一轮实测。不能阻塞双臂线程。
+_RETRACT_PROGRESS_S = 0.30  # 深捏后低速反向退压，允许短时回差。
+_RETRACT_TIMEOUT_S = 3.0  # 即使持续小步移动，退压也必须在有限时间内完成。
 
 
 def create_gripper_pair(
@@ -108,6 +110,7 @@ class GripperPair:
         self._pressure_confirmed = False
         self._pressure_active = False
         self._retract_from: int | None = None
+        self._retract_started = 0.0
         self._wait_for_open = False
         self._tighten_next = False
         self._held_contact = False
@@ -376,6 +379,10 @@ class GripperPair:
                         command = self._move(
                             max(low, state.position), state, ready, tracking=False
                         )
+                    elif self._retract_from is not None:
+                        # 退压只执行一次低速张开。右手仍采样，不排队，也不能
+                        # 用途中短暂的松手提前解除防重夹保护。
+                        self._check_progress(state)
                     elif self._wait_for_open and not (
                         confirmed
                         and 0 <= time.time() - stamp < _SAMPLE_BUDGET
@@ -507,6 +514,8 @@ class GripperPair:
         self, cal: Calibration, state: ServoState, initial_target: int | None = None
     ) -> None:
         issues = follower_issues(state, self._config, self._torque)
+        if self._goal is not None and self._goal != state.goal:
+            issues.append("位置指令未生效或被其他程序改写")
         low, high = self._config.command_limits
         tolerance = _FEEDBACK_TOLERANCE if state.enabled else 0
         if state.position >= low - tolerance:
@@ -549,8 +558,6 @@ class GripperPair:
             raise self._tracking_error(
                 f"左夹爪负载达到限矩（上限原值 {state.torque}）", state
             )
-        if self._goal is not None and self._goal != state.goal:
-            raise RuntimeError("从夹爪位置指令未生效或被其他程序改写")
         actual_low = (
             physical_low
             if self._pressure_active or self._retract_from is not None
@@ -807,8 +814,6 @@ class GripperPair:
         self._check_progress(
             state, contact=contact or releasing, closing_past_goal=closing_past_goal
         )
-        if self._retract_from is not None:
-            return None
         # 升限帧不叠加闭合位移。降限后仍优先响应松手，保留所有跟踪检查。
         if limit_changed and not releasing:
             return None
@@ -934,8 +939,9 @@ class GripperPair:
         if state.position - goal > lead_limit:
             raise self._tracking_error("左夹爪待发目标超出夹持距离", state)
         self.follower.move(goal, ready, tracking=tracking)
-        if self._pressure_active and not pressure:
+        if self._pressure_active and not pressure and state.position < low:
             self._retract_from = state.position
+            self._retract_started = time.monotonic()
         self._pressure_active = pressure
         self._closing = goal < state.position
         # 已发出的深捏目标可以大于普通跟随的领先量，松手时仍须能换向。
@@ -972,12 +978,21 @@ class GripperPair:
         # 计时只由实测推进重置，避免小幅抖动或改写目标延长等待。
         now = time.monotonic()
         direction = 1 if error > 0 and not closing_past_goal else -1
+        timeout = _CATCH_UP_S
+        if self._retract_from is not None:
+            if now - self._retract_started >= _RETRACT_TIMEOUT_S:
+                raise self._tracking_error("左夹爪撤压超时，请检查是否受阻", state)
+            # 仅放宽低速撤压的位移观察窗口。满载仍按普通受阻时限处理。
+            if state.load < state.torque:
+                timeout = _RETRACT_PROGRESS_S
         if (
             self._progress is None
             or (state.position - self._progress[1]) * direction >= _DELTA
         ):
             self._progress = (now, state.position)
-        elif now - self._progress[0] >= _CATCH_UP_S:
+        elif now - self._progress[0] >= timeout:
+            if self._retract_from is not None:
+                raise self._tracking_error("左夹爪撤压无进展，请检查是否受阻", state)
             raise self._tracking_error("左夹爪未跟上，请检查是否受阻", state)
 
     def _slow_goal(self, target: int, state: ServoState) -> int | None:

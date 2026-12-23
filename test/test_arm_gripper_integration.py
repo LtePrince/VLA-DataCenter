@@ -138,6 +138,67 @@ def managed(configured):
     return rig
 
 
+def test_shadow_follows_through_slow_gripper_pressure_release(managed):
+    rig = managed
+    pair, link, clock = rig.pair, rig.link, rig.left.clock
+
+    def tick(angle, position, load):
+        rig.master.msg.value = angle
+        link.set_word(56, position)
+        link.set_word(67, position)
+        link.set_word(60, load)
+        # 每个 50 Hz 周期都改变右臂 J1，确认两臂没有因等夹爪而停发。
+        rig.right.angles[0] += 0.001
+        before = len(rig.left.sent), len(rig.right.sent)
+        clock.sleep(0.02)
+        pair.step()
+        assert pair.ready and link.reg[40]
+        assert rig.left.angles == pytest.approx(rig.right.angles)
+        assert (len(rig.left.sent), len(rig.right.sent)) == (
+            before[0] + 7,
+            before[1] + 7,
+        )
+        sample = pair.gripper_snapshot
+        assert sample["master_deg"] == angle and sample["follower_count"] == position
+        return sample
+
+    # 先从全开空载闭合，再模拟薄物体带载压缩，实测落后于加压目标。
+    for _ in range(80):
+        tick(19.5, link.commands[-1], 0)
+        if link.commands[-1] == 1931:
+            break
+    assert link.commands[-1] == 1931
+    for _ in range(130):
+        tick(19.5, min(1931, link.commands[-1] + 10), 85)
+        if link.commands[-1] == 1780:
+            break
+    sample = tick(19.5, 1790, 85)
+    assert sample["follower_goal"] == 1780 and sample["follower_torque_limit"] == 400
+
+    sample = tick(25.671, 1790, 16)
+    assert sample["follower_torque_limit"] == 200
+    assert link.commands[-1] == 1931 and link.profiles[-1] == (5, 0, 100)
+    writes = link.writes
+    # 撤压初期 160 ms 只抖动一格，速度为零。随后手柄再次捏合也不能恢复加压。
+    link.set_word(58, 0)
+    for position in (1790, 1791, 1790, 1791, 1791, 1791, 1791, 1791):
+        tick(25.671, position, 16)
+    link.set_word(58, 100)
+    for position in range(1793, 1928, 2):
+        tick(19 if position < 1850 else 24.26, position, 0)
+    assert link.writes == writes
+
+    # 回到正常行程后只采用手柄最新开度，不能重放之前的松手或深捏。
+    link.set_word(58, 0)
+    for _ in range(2):
+        sample = tick(24.26, 1931, 0)
+    assert sample["follower_torque_limit"] == 200
+    assert link.commands[-2:] == [1931, 1944]
+    assert len(link.writes) == len(writes) + 1
+    pair.finish_shadow()
+    assert link.closed and not link.reg[40]
+
+
 _RELEASE = [_DISABLE, _READ_ENABLE, _READ_ENABLE]
 
 
