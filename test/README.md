@@ -31,6 +31,21 @@ uv run pytest -q -rs test/test_collection.py test/test_collection_motion.py
 uv run pytest -q test/test_gripper_shadow.py test/test_arm_gripper_integration.py
 ```
 
+## ST3215 左爪协议检查
+
+在项目根目录使用 `.venv/bin/python -m pytest -q test/utils` 运行离线测试。下列两个程序只调用串口链路和协议，省略 `--execute` 时只显示预览。现场先核对设备序列号、舵机 ID 和配置文件，退出其他串口控制进程。
+
+```sh
+export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
+.venv/bin/python test/utils/probe_st3215_read.py --execute
+.venv/bin/python test/utils/probe_st3215_torque.py enable
+.venv/bin/python test/utils/probe_st3215_torque.py disable
+```
+
+第一条程序只发 PING 和 READ，返回地址 0～70 中的关键字段。后两行只预览。**使能可能引起运动，失能可能松开物品。** 确认夹爪空载、人员离开夹持区、急停可用后，按现场指令单独选择 `enable` 或 `disable` 并在相应命令末尾加 `--execute`。
+
+使能前检查静止、负载、限矩以及地址 42、56、67 的位置是否一致。开关程序只写一次地址 40，随后回读，退出时保留写入状态。若应答超时，实际状态可能已改变，先执行只读检查核实。不要连续执行两种动作。
+
 ## 现场检查
 
 以下命令用于接入真机，当前尚未做现场验证。先由现场操作员确认正确的机械臂、CAN 接口、固件和工作区状态。每条命令单独取得控制锁，连接前只检查一次已知的旧控制程序。所有使用协作锁的程序都需访问同一目录下的锁文件。操作期间请保持其他控制程序关闭，尤其是未使用共享锁的 `zerog.py`。

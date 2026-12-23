@@ -5,15 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from vla_datacenter.drivers.arm import control, nero
-from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.gripper_manager import GripperManager
-from vla_datacenter.runtime.motion import MotionPair
-from vla_datacenter.runtime.resources import ResourceManager
-
 
 @pytest.fixture
 def make_motion_pair():
+    # 独立的链路和协议测试无需加载机械臂、夹爪运行时。
+    from vla_datacenter.runtime.arm import ArmManager
+    from vla_datacenter.runtime.gripper_manager import GripperManager
+    from vla_datacenter.runtime.motion import MotionPair
+    from vla_datacenter.runtime.resources import ResourceManager
+
     # 在各测试安装好虚拟通道和配置后再创建管理器。
     def create():
         return MotionPair(arms=ArmManager(ResourceManager()), grippers=GripperManager())
@@ -127,6 +127,8 @@ class FakeNero:
 
 @pytest.fixture
 def robot(monkeypatch, tmp_path):
+    from vla_datacenter.drivers.arm import control, nero
+
     device = FakeNero()
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr(control, "_PROC", tmp_path)

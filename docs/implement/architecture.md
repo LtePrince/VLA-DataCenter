@@ -43,6 +43,9 @@ src/vla_datacenter/
 │   ├── collection.py        录制会话、样本提交与保存结果
 │   └── recording.py         异步写入图像、样本与清单
 ├── types/frames.py          单路数据与帧组
+├── utils/
+│   ├── communication/serial_link.py  通用串口连接、字节收发和事务锁
+│   └── protocol/st3215_protocol.py   ST3215 编解码、收发与回显校验
 ├── inputs/cameras/
 │   ├── base.py              Camera 协议
 │   ├── x3.py、gemini.py     两个相机驱动
@@ -103,6 +106,22 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 [create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂初始化、机械臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
 
 启动影子模式且有夹爪配置时，`MotionPair` 使用 `GripperManager` 提供的 [GripperPair](../../src/vla_datacenter/runtime/grippers.py)。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调采样、接管、跟随和记录。影子模式内回位复用已有连接。独立回位按需连接 ST3215，使用 [HomeGripper](../../src/vla_datacenter/runtime/home_gripper.py) 在双臂到位后张开左爪，不创建右爪对象。
+
+### 通用串口链路
+
+[SerialConfig 和 SerialLink](../../src/vla_datacenter/utils/communication/serial_link.py) 提供字节收发接口。构造配置时校验参数，显式调用 `open()` 或进入 `with SerialLink(config) as link` 时才加载 pySerial 并打开设备。默认使用 1 Mbps、8N1，单次读写超时分别为 6 ms 和 4 ms，在 POSIX 上请求独占。重复打开会报错，重复关闭无副作用。
+
+`read(size)` 允许短读。`read_exactly(size, deadline)` 接受按 `time.monotonic()` 计算的绝对截止时间，等待锁和分段读取共用同一时限。未读满时抛出 `TimeoutError`，此前已经读取的字节不会放回缓冲区。操作结束后恢复原读取超时。`write(data)` 短写时抛出 `OSError`，不会自动重发。
+
+同一链路的操作共用可重入锁。多个调用方共享连接时，用 `with link.transaction()` 包住完整的请求和应答。见[串口链路测试](../../test/utils/test_serial_link.py)。目前 ST3215 驱动仍使用自己的设备路径校验、串口独占及连接管理流程。
+
+### ST3215 串口协议
+
+[ST3215Protocol](../../src/vla_datacenter/utils/protocol/st3215_protocol.py) 使用已打开的 `SerialLink`。协议层提供单播 `ping(servo_id)`、`read_registers(servo_id, address, size)` 和 `write_registers(servo_id, address, data)`。读操作返回原始字节，查询和写操作收到有效应答后返回 `None`。写操作要求寄存器 8 的应答级别为 1，写应答仅表示通信成功。地址范围按字节计算，每次最多读 253 字节或写 252 字节。
+
+每次收发共用一把事务锁。协议先检查残留输入，再调用可选的 `before_write`，发送后用同一个截止时间接收回显与应答。只有完整匹配请求的回显才会被剥离。帧头、ID、长度、校验和或状态码异常时抛出 `RuntimeError`，未读满时抛出 `TimeoutError`。失败不重发。见[固定帧测试](../../test/utils/test_st3215_protocol.py)。
+
+[只读测试](../../test/utils/probe_st3215_read.py)和[扭矩开关测试](../../test/utils/probe_st3215_torque.py)直接调用协议，独立于现有夹爪驱动。两者只在带 `--execute` 运行时连接设备，使用 `VLA_GRIPPER_CONFIG` 中的端口和 ID。扭矩开关测试只写 RAM 40，随后读取三次，以最后两次核实结果。操作步骤见[现场测试说明](../../test/README.md#st3215-左爪协议检查)。
 
 ## 设备与相机
 
