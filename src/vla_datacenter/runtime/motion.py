@@ -8,36 +8,31 @@ from threading import Event, RLock
 from time import thread_time
 from typing import Final
 
-from vla_datacenter.configs import ArmConfig, Side, get_arms
+from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm import (
     MARGIN_DEG,
     Arm,
     ArmNotReady,
     ArmSample,
-    create_arm,
 )
 from vla_datacenter.drivers.arm.control import ControlLease, control_session
-from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
-from vla_datacenter.runtime.home_gripper import HomeGripper, open_home_release
+from vla_datacenter.runtime.arm import ArmManager
+from vla_datacenter.runtime.gripper_manager import GripperManager
+from vla_datacenter.runtime.grippers import GripperPair
+from vla_datacenter.runtime.home_gripper import HomeGripper
+from vla_datacenter.runtime.joints import ALIGNMENT_HINT, aligned
+from vla_datacenter.runtime.joints import MATCH_RAD as _MATCH
+from vla_datacenter.runtime.joints import max_joint_distance as _distance
+from vla_datacenter.runtime.resources import ResourceManager
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
 _TRACKING = math.radians(5)
-_MATCH = math.radians(3)
-ALIGNMENT_HINT = "运动后跟随误差大于 3°，请回 HOME 校正"
 _MARGIN = math.radians(MARGIN_DEG)
 _HOME_SPEED = math.radians(15)
 _ZERO = (0.0,) * 7
 _Position = tuple[float, ...]
 _Poses = dict[str, _Position]
-
-
-def _distance(a: _Position, b: _Position) -> float:
-    return max(abs(x - y) for x, y in zip(a, b, strict=True))
-
-
-def aligned(left: _Position, right: _Position) -> bool:
-    return _distance(left, right) <= _MATCH
 
 
 def _require_mit(samples: dict[Side, ArmSample]) -> None:
@@ -89,7 +84,14 @@ class MotionPair:
     # 两侧采集连接共用同一策略，模式仅由操作员显式切换。
     SDK_AUTO_MOTION_MODE: Final = False
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        arms: ArmManager | None = None,
+        grippers: GripperManager | None = None,
+    ):
+        self._arm_manager = arms if arms is not None else ArmManager(ResourceManager())
+        self._gripper_manager = grippers if grippers is not None else GripperManager()
         self._lock = RLock()
         self._stack = ExitStack()
         self._arms: dict[Side, Arm] = {}
@@ -156,7 +158,7 @@ class MotionPair:
         with self._lock:
             if self._leases:
                 raise ArmNotReady("已取得双臂控制锁")
-            channels = (arm.channel for arm in get_arms().values())
+            channels = (arm.channel for arm in self._arm_manager.configs.values())
             self._leases = self._stack.enter_context(control_session(*channels))
             self._fault = False
 
@@ -167,17 +169,17 @@ class MotionPair:
             try:
                 if not self._leases:
                     self.reserve()
-                for side, config in get_arms().items():
+                for side, config in self._arm_manager.configs.items():
                     lease = next(x for x in self._leases if x.channel == config.channel)
-                    self._arms[side] = self._connect(config, lease)
+                    self._arms[side] = self._connect(side, lease)
                 self._stationary()
             except BaseException:
                 self.close()
                 raise
 
-    def _connect(self, config: ArmConfig, lease: ControlLease) -> Arm:
+    def _connect(self, side: Side, lease: ControlLease) -> Arm:
         self._verify()
-        arm = create_arm(config.channel, firmware=config.sdk_profile)
+        arm = self._arm_manager.create_driver(side)
         arm.open(lease=lease, manual_mode=not self.SDK_AUTO_MOTION_MODE)
         self._stack.callback(arm.close)
         self._verify()
@@ -462,7 +464,9 @@ class MotionPair:
                 self._restore_hold(self._last, stop)
             else:
                 reset = resources.enter_context(
-                    open_home_release(lambda: self._check_home(stop))
+                    self._gripper_manager.open_home_release(
+                        lambda: self._check_home(stop)
+                    )
                 )
                 self._check_home(stop)
             current = self._stationary(hold_stop=stop if resuming else None)
@@ -506,7 +510,9 @@ class MotionPair:
             if self._model is None:
                 self._model = _gravity()
             if self._grippers is None:
-                self._grippers = create_gripper_pair(self._arms["right"], self._verify)
+                self._grippers = self._gripper_manager.create_pair(
+                    self._arms["right"], self._verify
+                )
             if self._grippers is not None:
                 self._grippers_active = True
                 self._grippers.open()

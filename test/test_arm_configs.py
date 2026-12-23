@@ -8,8 +8,7 @@ import pytest
 from vla_datacenter.configs import ArmConfig, get_arms, load_arms, sdk_profile_for
 from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.drivers.arm.home import HomeConflict
-from vla_datacenter.runtime import home, joints, parameters
-from vla_datacenter.runtime.collection import CollectionRuntime
+from vla_datacenter.runtime import Runtime, home, joints, parameters
 
 
 def test_2080_defaults_outside_working_directory(tmp_path, monkeypatch):
@@ -81,7 +80,7 @@ def test_bad_config_never_falls_back(directory: Path, invalid):
     else:
         path.write_text(invalid)
     with pytest.raises(ValueError):
-        CollectionRuntime()
+        Runtime()
 
 
 def test_runtime_uses_one_snapshot_for_feedback_queries_and_locks(
@@ -92,9 +91,9 @@ def test_runtime_uses_one_snapshot_for_feedback_queries_and_locks(
     assert arms["right"].sdk_profile == "v121"
     with pytest.raises(TypeError):
         arms["left"] = arms["right"]
-    runtime = CollectionRuntime()
+    runtime = Runtime()
     with control_lock("sim_b"):
-        controls = runtime.state()["control"]
+        controls = runtime.resource_manager.controls()
         assert controls["right"]["held"] and not controls["left"]["held"]
         with pytest.raises(HomeConflict, match="sim_b"):
             home._require_idle()

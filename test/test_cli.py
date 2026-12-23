@@ -59,7 +59,9 @@ def test_arm_side_uses_configured_channel_and_profile(
 ):
     channel = f"sim_{side}"
     config = SimpleNamespace(channel=channel, sdk_profile=profile)
-    monkeypatch.setattr("vla_datacenter.cli.main.get_arms", lambda: {side: config})
+    monkeypatch.setattr(
+        "vla_datacenter.runtime.resources.get_arms", lambda: {side: config}
+    )
     assert main(["arm", "check", "--side", side]) == 0
     arm_commands.check.assert_called_once_with(channel, profile)
     assert json.loads(capsys.readouterr().out)["channel"] == channel
@@ -93,7 +95,8 @@ def test_arm_rejects_ambiguous_or_incomplete_args(args, arm_commands):
 
 def test_side_config_failure_never_falls_back(arm_commands, monkeypatch, capsys):
     monkeypatch.setattr(
-        "vla_datacenter.cli.main.get_arms", Mock(side_effect=ValueError("配置无效"))
+        "vla_datacenter.runtime.resources.get_arms",
+        Mock(side_effect=ValueError("配置无效")),
     )
     assert main(["arm", "hold", "--side", "left", "--execute"]) == 1
     assert "配置无效" in capsys.readouterr().err

@@ -23,8 +23,7 @@ from vla_datacenter.drivers.arm.feedback import (
 )
 from vla_datacenter.drivers.arm.gravity import Gravity
 from vla_datacenter.drivers.arm.home import CAMDOWN
-from vla_datacenter.runtime import collection, joints
-from vla_datacenter.runtime.collection import CollectionRuntime
+from vla_datacenter.runtime import Runtime, joints, motion_manager, resources
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
 URL = "/api/collection/"
@@ -131,8 +130,9 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(joints, "read_feedback", _feedback)
     pair, preview = Pair(), Preview()
-    app = create_app()
-    app.state.collection = CollectionRuntime(preview, lambda: pair)
+    app = create_app(
+        runtime_factory=lambda: Runtime(cameras=preview, pair_factory=lambda: pair)
+    )
     with TestClient(app) as client:
         yield client, pair, preview, tmp_path / "data"
 
@@ -289,7 +289,7 @@ def test_conflict_before_hardware(rig, channel):
 
 def test_start_never_queues_behind_another_command(rig):
     client, pair, _, _ = rig
-    with client.app.state.collection._command_slot():
+    with client.app_state["runtime"].resource_manager.command():
         assert action(client, "shadow_on") == 409
     assert not pair.steps
 
@@ -317,7 +317,7 @@ def test_failed_worker_launch_releases_both_locks(rig, monkeypatch):
     worker = Mock()
     worker.start.side_effect = RuntimeError("无法创建运动线程")
     with monkeypatch.context() as patch:
-        patch.setattr(collection, "Thread", Mock(return_value=worker))
+        patch.setattr(motion_manager, "Thread", Mock(return_value=worker))
         assert action(client, "shadow_on") == 503
     assert pair.steps == ["close"]
     state = client.get(URL + "state").json()
@@ -465,7 +465,7 @@ def test_home_within_shadow_reuses_worker_and_locks_until_shadow_stops(
     assert action(client, "return_home", **args, resume_shadow=True) == 409
     assert action(client, "shadow_on", resume_shadow=True) == 409
     shadow(client)
-    worker = client.app.state.collection._motion
+    worker = client.app_state["runtime"].motion_manager._worker
     assert action(client, "shadow_on") == 409
     assert (
         client.post(
@@ -498,7 +498,7 @@ def test_home_within_shadow_reuses_worker_and_locks_until_shadow_stops(
             client, lambda s: s["state"] == "idle" and s["shadow"]["state"] == "on"
         )
         assert all(v["owned"] for v in state["control"].values())
-        assert client.app.state.collection._motion is worker
+        assert client.app_state["runtime"].motion_manager._worker is worker
     expected = ["open", "prepare"] + ["pause", target, "resume"] * 2
     assert pair.steps == expected
     assert action(client, "shadow_off") == 202
@@ -572,7 +572,7 @@ def test_shadow_home_rechecks_both_arms_before_handoff(rig, monkeypatch, fault):
         revision=client.get(URL + "home").json()["revision"], resume_shadow=True
     )
     if fault == "lock":
-        monkeypatch.setattr(collection, "observe_control_lock", lambda c: (True, 0))
+        monkeypatch.setattr(resources, "observe_control_lock", lambda c: (True, 0))
     else:
 
         def feedback(channel, profile):
@@ -1052,3 +1052,121 @@ def test_initialize_excludes_motion_and_mode_changes(initialization_rig):
     assert action(client, "start") == 202
     assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
     factory.assert_called_once()
+
+
+def test_new_motion_fault_takes_precedence_over_earlier_recording_error(rig):
+    client, pair, preview, _ = rig
+    shadow(client)
+    assert action(client, "preview_on") == 202
+    assert action(client, "start") == 202
+    until(client, lambda s: s["ep"] >= 1)
+    preview.stale = True
+    state = until(client, lambda s: s["state"] == "error")
+    assert state["shadow"]["state"] == "on" and "相机画面" in state["error"]
+    pair.fail.set()
+    state = until(client, lambda s: s["shadow"]["state"] == "off")
+    assert state["error"] == "控制锁已丢失"
+
+
+def test_runtime_shutdown_drains_recording_and_releases_devices(rig):
+    client, pair, preview, folder = rig
+    runtime = client.app_state["runtime"]
+    shadow(client)
+    assert action(client, "preview_on") == 202
+    assert action(client, "start") == 202
+    sid = until(client, lambda s: s["ep"] >= 1)["session"]
+    runtime.close()
+    assert pair.steps == ["open", "prepare", "finish", "close"]
+    assert not preview.on and runtime.resource_manager.closed
+    assert not runtime.collection_manager.status()["session"]
+    assert not any(
+        item["held"] for item in runtime.resource_manager.controls().values()
+    )
+    manifest = json.loads((folder / sid / "manifest.json").read_text())
+    assert manifest["status"] == "incomplete" and "服务退出" in manifest["error"]
+    assert action(client, "shadow_on") == 409
+
+
+def test_shutdown_during_open_does_not_prepare_shadow(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, pair, _, _ = rig
+    runtime = client.app_state["runtime"]
+    opening, release, stopping = Event(), Event(), Event()
+
+    def open_slowly():
+        pair.steps.append("open")
+        opening.set()
+        assert release.wait(3)
+
+    request_stop = runtime.motion_manager.request_stop
+
+    def signal_stop():
+        request_stop()
+        stopping.set()
+
+    monkeypatch.setattr(pair, "open", open_slowly)
+    monkeypatch.setattr(runtime.motion_manager, "request_stop", signal_stop)
+    with ThreadPoolExecutor(1) as worker:
+        try:
+            assert action(client, "shadow_on") == 202
+            assert opening.wait(2)
+            timeout = worker.submit(runtime.close)
+            assert stopping.wait(2)
+        finally:
+            release.set()
+        timeout.result(3)
+    assert pair.steps == ["open", "close"]
+    assert all(
+        not item["held"] for item in runtime.resource_manager.controls().values()
+    )
+
+
+def test_motion_failure_rejects_new_actions_before_driver_close(rig, monkeypatch):
+    client, pair, _, folder = rig
+    closing, release = Event(), Event()
+    close = pair.close
+
+    def delay_close():
+        closing.set()
+        try:
+            assert release.wait(3)
+        finally:
+            close()
+
+    monkeypatch.setattr(pair, "close", delay_close)
+    revision = client.get(URL + "home").json()["revision"]
+    assert action(client, "preview_on") == 202
+    shadow(client)
+    try:
+        pair.fail.set()
+        assert closing.wait(2)
+        state = client.get(URL + "state").json()
+        assert state["shadow"]["state"] == "stopping"
+        assert all(item["owned"] for item in state["control"].values())
+        assert (
+            action(client, "return_home", revision=revision, resume_shadow=True) == 409
+        )
+        assert action(client, "start") == 409
+        assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
+        assert not folder.exists()
+    finally:
+        release.set()
+    until(client, lambda s: s["shadow"]["state"] == "off")
+    assert pair.steps == ["open", "prepare", "close"]
+
+
+def test_failed_writer_launch_releases_session(rig, monkeypatch):
+    from vla_datacenter.runtime.recording import Recording
+
+    client, _, _, _ = rig
+    shadow(client)
+    assert action(client, "preview_on") == 202
+    with monkeypatch.context() as patch:
+        patch.setattr(Recording, "start", Mock(side_effect=OSError("disk unavailable")))
+        assert action(client, "start") == 503
+    assert client.get(URL + "state").json()["session"] is None
+    assert action(client, "start") == 202
+    sid = until(client, lambda s: s["ep"] >= 1)["session"]
+    assert action(client, "stop", session=sid) == 202
+    until(client, lambda s: s["session"] is None)

@@ -1,0 +1,121 @@
+"""管理当前进程的操作互斥、任务占用及 CAN 协作锁的核验。"""
+
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import Lock, RLock
+from typing import Protocol
+
+from vla_datacenter.configs import get_arms
+from vla_datacenter.drivers.arm.control import observe_control_lock
+
+_BUSY = "采集台忙，请等待当前操作完成"
+
+
+class Conflict(RuntimeError):
+    """操作与当前设备或任务状态冲突。"""
+
+
+class MotionOwner(Protocol):
+    """只有已稳定跟随的任务允许并行预览和录制。"""
+
+    @property
+    def connected(self) -> bool: ...
+
+    @property
+    def following(self) -> bool: ...
+
+
+class ResourceManager:
+    def __init__(self) -> None:
+        self.configs = get_arms()
+        self._commands = Lock()
+        self.lock = RLock()
+        self.closed = False
+        self._motion: MotionOwner | None = None
+        self._session: str | None = None
+
+    @contextmanager
+    def command(self) -> Iterator[None]:
+        # 现场确认仅对当下状态有效，不能排队到下一项任务。
+        if not self._commands.acquire(blocking=False):
+            raise Conflict(_BUSY)
+        try:
+            if self.closed:
+                raise Conflict("采集服务正在关闭")
+            yield
+        finally:
+            self._commands.release()
+
+    @contextmanager
+    def shutdown(self) -> Iterator[None]:
+        # 与运动线程的一次就绪判定互斥。通知完成后释放锁，再等待线程退出。
+        with self._commands, self.lock:
+            self.closed = True
+            yield
+
+    @contextmanager
+    def manual_arm(self) -> Iterator[None]:
+        with self.command():
+            with self.lock:
+                if self._session is not None or self._motion is not None:
+                    raise Conflict("请先停止采集、影子模式和回 HOME")
+            # 单臂操作期间保留命令互斥，允许状态轮询。
+            yield
+
+    def check_session(self, session: str | None, *, stopping: bool = False) -> None:
+        if session != self._session:
+            raise Conflict("采集会话已变化，请刷新后重试")
+        if not stopping and self._session is not None:
+            raise Conflict(_BUSY)
+
+    def claim_recording(self, session: str) -> None:
+        if self._session is not None or not self.following:
+            raise Conflict("影子任务已变化，请重新确认")
+        self._session = session
+
+    def release_recording(self, session: str) -> None:
+        if self._session != session:
+            raise RuntimeError("采集会话与资源持有者不符")
+        self._session = None
+
+    @property
+    def following(self) -> bool:
+        return self._motion is not None and self._motion.following
+
+    def require_shareable(self) -> None:
+        if self._motion is not None and not self.following:
+            raise Conflict(_BUSY)
+
+    def claim_motion(self, owner: MotionOwner) -> None:
+        if self._motion is not None or self._session is not None:
+            raise Conflict(_BUSY)
+        self._motion = owner
+
+    def release_motion(self, owner: MotionOwner) -> None:
+        if self._motion is not owner:
+            raise RuntimeError("运动任务与资源持有者不符")
+        self._motion = None
+
+    def controls(self) -> dict:
+        with self.lock:
+            connected = self._motion is not None and self._motion.connected
+            arms = {}
+            for side, config in self.configs.items():
+                held, pid = observe_control_lock(config.channel)
+                arms[side] = {
+                    "held": held,
+                    "pid": pid,
+                    "owned": connected and held is True and pid == os.getpid(),
+                }
+            return arms
+
+    def require_owned(self) -> None:
+        if not all(arm["owned"] for arm in self.controls().values()):
+            raise Conflict("无法确认本服务持有双臂控制锁")
+
+    def check_locks(self) -> None:
+        if self._motion is not None:
+            self.require_owned()
+        elif any(arm["held"] is not False for arm in self.controls().values()):
+            raise Conflict("双臂控制锁被占用或无法核实")

@@ -14,7 +14,8 @@ from test_nero_virtual import _controller
 from vla_datacenter.configs import ArmConfig, get_arms
 from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control, nero
 from vla_datacenter.drivers.arm.home import LIMITS_DEG
-from vla_datacenter.runtime import motion
+from vla_datacenter.runtime import gripper_manager, motion, resources
+from vla_datacenter.runtime.arm import ArmManager
 
 CHANNELS = {side: arm.channel for side, arm in get_arms().items()}
 GOAL = [7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -25,7 +26,7 @@ VIA = [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 def gripper(monkeypatch):
     monkeypatch.delenv("VLA_GRIPPER_CONFIG", raising=False)
     stub = Mock(return_value=None)
-    monkeypatch.setattr(motion, "create_gripper_pair", stub)
+    monkeypatch.setattr(gripper_manager, "create_gripper_pair", stub)
     return stub
 
 
@@ -72,6 +73,28 @@ def test_busy_second_lock_opens_neither_sdk(rig):
         nero._create_robot.assert_not_called()
         assert control.observe_control_lock(CHANNELS["left"]) == (False, None)
     assert not left.sent and not right.sent
+
+
+def test_injected_managers_create_devices_only_after_reservation(rig):
+    manager = ArmManager(resources.ResourceManager())
+    arms = Mock(wraps=manager, configs=manager.configs)
+    grippers = Mock(wraps=gripper_manager.GripperManager())
+    pair = motion.MotionPair(arms=arms, grippers=grippers)
+    try:
+        pair.reserve()
+        arms.create_driver.assert_not_called()
+        pair.open()
+        assert arms.create_driver.call_args_list == [
+            call(side) for side in arms.configs
+        ]
+        grippers.open_home_release.assert_not_called()
+        pair.home(GOAL, VIA, Event())
+        grippers.open_home_release.assert_called_once()
+        grippers.create_pair.assert_not_called()
+        pair.prepare_shadow()
+        grippers.create_pair.assert_called_once_with(pair._arms["right"], pair._verify)
+    finally:
+        pair.close()
 
 
 def test_auto_mode_must_be_disabled_on_both_before_targets(rig):
@@ -670,7 +693,7 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_in_mit):
         "right": ArmConfig("sim_111", "1.11"),
     }
     channels = {side: config.channel for side, config in configs.items()}
-    monkeypatch.setattr(motion, "get_arms", lambda: configs)
+    monkeypatch.setattr(resources, "get_arms", lambda: configs)
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr(control, "_PROC", tmp_path)
     monkeypatch.setattr(motion, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7))

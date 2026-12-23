@@ -15,7 +15,7 @@ from test_gripper_shadow import Link, Robot
 from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import control, nero
 from vla_datacenter.drivers.gripper import agx, st3215
-from vla_datacenter.runtime import grippers, home_gripper, motion
+from vla_datacenter.runtime import gripper_manager, grippers, home_gripper, motion
 
 
 @pytest.fixture
@@ -195,7 +195,7 @@ def test_standalone_home_opens_left_only_after_arrival(
 ):
     rig = configured
     factory = Mock(side_effect=AssertionError("独立回位不能连接主夹爪"))
-    monkeypatch.setattr(motion, "create_gripper_pair", factory)
+    monkeypatch.setattr(gripper_manager, "create_gripper_pair", factory)
     rig.link.reg[40] = enabled
     rig.master.msg.value = 12
     goals = _home_and_open(rig, angle)

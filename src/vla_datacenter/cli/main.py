@@ -8,9 +8,8 @@ import os
 import sys
 
 from vla_datacenter import __version__
-from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import FIRMWARE, ArmBusy
-from vla_datacenter.runtime import arm
+from vla_datacenter.runtime import Runtime, arm
 
 
 def _duration(text: str) -> float:
@@ -91,15 +90,21 @@ def main(argv: list[str] | None = None) -> int:
 
     channel, firmware = args.channel, args.firmware
     try:
+        checking = args.action == "check"
         if args.side:
-            config = get_arms()[args.side]
-            channel, firmware = config.channel, config.sdk_profile
-        if args.action == "check":
+            with Runtime() as runtime:
+                arms = runtime.arm_manager
+                channel = arms.configs[args.side].channel
+                q = (
+                    arms.check_control(args.side)
+                    if checking
+                    else arms.hold_current(args.side, args.duration)
+                )
+        elif checking:
             q = arm.check_control(channel, firmware)
-            result = "control_checked"
         else:
             q = arm.hold_current(channel, firmware, args.duration)
-            result = "hold_finished"
+        result = "control_checked" if checking else "hold_finished"
     except KeyboardInterrupt:
         return 130
     except (RuntimeError, ValueError, OSError) as exc:

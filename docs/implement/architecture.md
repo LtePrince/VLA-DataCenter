@@ -17,22 +17,31 @@ src/vla_datacenter/
 ├── configs/gripper.py       可选的夹爪配置与标定
 ├── cli/main.py              serve、arm check、arm hold
 ├── api/
-│   ├── app.py               create_app() 创建 FastAPI 实例
+│   ├── app.py               创建 FastAPI 实例并管理 Runtime 生命周期
+│   ├── dependencies.py      为路由注入当前运行环境中的管理器
+│   ├── validation.py        共用的请求来源、参数和内容类型检查
+│   ├── validation.py        共享的同源、查询参数和 JSON 请求校验
 │   ├── joints.py            七轴反馈和手动参数查询，校验左右臂
 │   ├── arm_mode.py          单臂初始化和人工模式切换接口
 │   ├── collection.py、home.py  采集命令、流和配置
 │   └── health.py            进程健康检查
 ├── runtime/
+│   ├── core.py              Runtime 创建六个管理器并协调退出
+│   ├── resources.py         操作互斥、任务占用与控制锁检查
+│   ├── status.py            汇总采集台只读状态
 │   ├── devices.py           显式连接与逆序释放
+│   ├── arm.py               左右臂管理、初始化、检查与保持
+│   ├── arm_mode.py          人工切换控制来源与运动模式
 │   ├── joints.py            按配置读取关节状态快照
 │   ├── parameters.py        按臂限制手动查询频率
-│   ├── collection.py        采集台状态与命令串行化
-│   ├── home.py、motion.py   配置与双臂运动
+│   ├── motion_manager.py    双臂运动任务、影子模式与回 HOME
+│   ├── home.py、motion.py   HOME 配置与双臂运动控制循环
+│   ├── gripper_manager.py   夹爪配置检查、对象创建与状态快照
 │   ├── grippers.py          夹爪配对、对位、跟随与记录快照
 │   ├── grip_diagnostics.py  深捏摘要与退出日志
-│   ├── cameras.py、recording.py  预览和采集归档
-│   ├── arm_mode.py          人工切换控制来源与运动模式
-│   └── arm.py               单臂初始化、检查与保持流程
+│   ├── cameras.py           相机预览、共享帧与画面流
+│   ├── collection.py        录制会话、样本提交与保存结果
+│   └── recording.py         异步写入图像、样本与清单
 ├── types/frames.py          单路数据与帧组
 ├── inputs/cameras/
 │   ├── base.py              Camera 协议
@@ -56,6 +65,29 @@ src/vla_datacenter/
 
 [pyproject.toml](../../pyproject.toml) 将 `vla-datacenter` 注册到 [cli.main:main](../../src/vla_datacenter/cli/main.py)。`python -m vla_datacenter` 调用相同入口。`serve` 才加载 Uvicorn 并调用 [create_app](../../src/vla_datacenter/api/app.py)。[src/main.py](../../src/main.py) 保留旧启动命令 `uv run uvicorn src.main:app`。CLI 的机械臂命令在独立进程内运行，不经 HTTP。
 
+## Runtime 与管理器
+
+[Runtime](../../src/vla_datacenter/runtime/core.py) 独立于 FastAPI，负责创建管理器并注入各自需要的依赖。创建运行环境时加载左右臂配置，不打开 CAN、串口或相机。以下代码可在本地读取双臂通道。
+
+```python
+from vla_datacenter.runtime import Runtime
+
+with Runtime() as runtime:
+    arms = runtime.arm_manager
+    print(arms.left.config.channel, arms.right.config.channel)
+```
+
+| Runtime 属性 | 职责 |
+| --- | --- |
+| [arm_manager](../../src/vla_datacenter/runtime/arm.py) | 分别管理 `left` 和 `right`，按侧读取反馈、查询参数、初始化和切换模式。双臂任务使用同一组配置检查就绪条件 |
+| [gripper_manager](../../src/vla_datacenter/runtime/gripper_manager.py) | 按任务创建跟随或回位所需的夹爪对象，发布最新的左爪反馈 |
+| [camera_manager](../../src/vla_datacenter/runtime/cameras.py) | 管理预览启停，向网页和录制会话提供同一个 `CameraHub` 的帧 |
+| [motion_manager](../../src/vla_datacenter/runtime/motion_manager.py) | 管理 HOME 配置、回位和影子模式，调度唯一的双臂运动线程 |
+| [collection_manager](../../src/vla_datacenter/runtime/collection.py) | 启停录制，接收运动样本并配对相机帧，跟踪写入和会话结果 |
+| [resource_manager](../../src/vla_datacenter/runtime/resources.py) | 协调互斥操作，检查任务占用和 CAN 控制锁归属。跨进程锁由驱动层的 `control_session` 管理 |
+
+HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/api/app.py) 启动时创建一个 `Runtime`，通过 lifespan 让不同请求共享该实例。[get_runtime](../../src/vla_datacenter/api/dependencies.py) 从 `request.state.runtime` 取得运行环境，路由用 `Depends` 声明所需管理器。服务退出时拒绝新操作，通知运动和录制线程结束，等待归档后释放相机。各进程的运行环境彼此独立，CLI 无法直接读取服务的线程或录制会话。
+
 ## 机械臂配置
 
 [configs/arms.py](../../src/vla_datacenter/configs/arms.py) 用 Python 的 `tomllib` 读取 [left_arm.toml](../../configs/left_arm.toml) 与 [right_arm.toml](../../configs/right_arm.toml)。优先使用 `VLA_CONFIG_DIR`。源码和可编辑安装默认从项目根目录的 `configs/` 加载，wheel 安装后从 Python 安装前缀下的 `share/vla-datacenter/configs/` 加载。配置缺失、通道重复、键名或类型错误会在初始化阶段报错，禁止回退到其他通道。加载配置不会连接硬件。
@@ -66,9 +98,11 @@ src/vla_datacenter/
 
 ## 双臂与夹爪对象
 
+`arm_manager.left` 和 `arm_manager.right` 各自对应一个 `ArmEndpoint`，保存侧别和配置，不缓存活动连接。
+
 [create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂初始化、机械臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
 
-启动影子模式且有夹爪配置时，`MotionPair` 通过 [create_gripper_pair](../../src/vla_datacenter/runtime/grippers.py) 组合两个夹爪对象。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调采样、接管、跟随和记录。影子模式内回位复用已有连接。独立回位按需连接 ST3215，使用 [HomeGripper](../../src/vla_datacenter/runtime/home_gripper.py) 在双臂到位后张开左爪，不创建右爪对象。
+启动影子模式且有夹爪配置时，`MotionPair` 使用 `GripperManager` 提供的 [GripperPair](../../src/vla_datacenter/runtime/grippers.py)。右主夹爪和左从夹爪实现共同的 `open/read/close` 接口。`GripperPair` 协调采样、接管、跟随和记录。影子模式内回位复用已有连接。独立回位按需连接 ST3215，使用 [HomeGripper](../../src/vla_datacenter/runtime/home_gripper.py) 在双臂到位后张开左爪，不创建右爪对象。
 
 ## 设备与相机
 
@@ -138,6 +172,8 @@ def read_once(kind, builders):
 
 ## 协作锁与进程检查
 
+`ResourceManager.command()` 对同一运行环境中的操作请求实行非阻塞互斥。忙时立即拒绝，不排队执行。HTTP 请求返回后，运动任务和录制会话仍各自保留占用记录。单臂初始化或切换模式等待设备应答期间，页面可以继续轮询状态。
+
 [control_session](../../src/vla_datacenter/drivers/arm/control.py) 管理一次控制会话。单臂初始化、人工模式切换、`arm check`、`arm hold` 和左臂 MIT 诊断只锁定所选通道。独立回 HOME、启动影子模式各建立一次双臂会话。
 
 1. 拒绝空通道列表和重复通道。按通道名排序，依次取得所有非阻塞 `flock` 写锁。默认目录为 `/tmp/stellar_locks`，可通过 `STELLAR_LOCK_DIR` 指定。锁文件名和持有者字段与 UMI 的 `oversea/hw_lock.py` 兼容。
@@ -148,7 +184,7 @@ def read_once(kind, builders):
 
 [初始化接口](../../src/vla_datacenter/api/arm_mode.py) 使用同源 JSON `POST /api/arms/{side}/initialize`。路径只接受 `left` 和 `right`，禁止查询参数。请求体严格限定为 `{"confirmed":true,"enable_hold_confirmed":true}`，要求操作员确认原任务已终止、现场已支撑并允许使能和原位保持。缺少确认、任一字段不为布尔值 `true` 或带有多余字段时返回 422。旧版复位请求不能授权初始化。
 
-[CollectionRuntime](../../src/vla_datacenter/runtime/collection.py) 通过 `_manual_arm_slot()` 与人工模式切换和采集动作互斥，忙时直接拒绝。[initialize_arm](../../src/vla_datacenter/runtime/arm.py) 在所选通道持锁创建驱动，用 `open(lease=lease, manual_mode=False)` 允许该连接显式切换模式。[NeroArm.initialize()](../../src/vla_datacenter/drivers/arm/nero.py) 将锁核验挂到每次 CAN 发送前，再交给 [bringup.py](../../src/vla_datacenter/drivers/arm/bringup.py) 执行。服务启动和普通任务都不会调用此流程。
+路由通过 `Depends(get_arm_manager)` 取得 [ArmManager](../../src/vla_datacenter/runtime/arm.py)，调用 `initialize_arm(side, body)`。[ResourceManager.manual_arm()](../../src/vla_datacenter/runtime/resources.py) 保证初始化与人工模式切换、运动和采集动作互斥，忙时直接拒绝。初始化在所选通道持锁创建驱动，用 `open(lease=lease, manual_mode=False)` 允许该连接显式切换模式。[NeroArm.initialize()](../../src/vla_datacenter/drivers/arm/nero.py) 将锁核验挂到每次 CAN 发送前，再交给 [bringup.py](../../src/vla_datacenter/drivers/arm/bringup.py) 执行。服务启动和普通任务都不会调用此流程。
 
 1. **等待反馈。** 关闭 SDK 自动模式切换并回读确认，最多等待 3 秒。仅 `v111` 在 300 ms 后仍无状态帧、四组关节角和七轴驱动反馈时，调用一次 `set_normal_mode()` 尝试恢复推流。已有部分反馈或其他版本只等候完整反馈。
 2. **核验设备。** `_read_state()` 检查反馈时效（150 ms）、控制器状态、示教、错误码、角度限位和驱动标志。初始化允许待机、CAN 或 WEB 来源，运动模式限 MOVE_P、MOVE_J 和 MOVE_MIT。MOVE_J 未到位可进入静止检查。实测固件版本必须与所选臂配置完全一致。
@@ -176,7 +212,7 @@ def read_once(kind, builders):
 
 ## NERO 命令行控制流程
 
-[运行层](../../src/vla_datacenter/runtime/arm.py) 为每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
+指定 `--side` 时，CLI 通过 `Runtime` 的 `arm_manager` 使用对应的左右臂配置。指定 `--channel` 和 `--firmware` 时，CLI 直接将通道与驱动版本交给[单臂流程](../../src/vla_datacenter/runtime/arm.py)。每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
 
 1. `arm check` 和 `arm hold` 由 `NeroArm.open()` 建立控制会话。单臂初始化、双臂任务和左臂 MIT 诊断传入已持有的 `ControlLease`，驱动核验通道和持锁状态后复用，避免重复加锁和扫描。
 2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。每条连接在 `_ctx.get_comm().send_bus` 包装一层 `_GuardedSender`，记录发送失败并拦截后续帧，直到断开。这样即使 SDK 忽略 `ENOBUFS`、`ENETDOWN` 并在接收后清空 `last_error`，发送失败也不会丢失。
@@ -209,7 +245,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 ## 数据采集 API
 
-[采集路由](../../src/vla_datacenter/api/collection.py) 和 [HOME 路由](../../src/vla_datacenter/api/home.py) 的前缀均为 `/api/collection`。一个 FastAPI 实例持有一个 [CollectionRuntime](../../src/vla_datacenter/runtime/collection.py)。部署单进程，启动不连接硬件。关闭时通知工作线程退出并等待归档，释放相机。
+[采集路由](../../src/vla_datacenter/api/collection.py) 和 [HOME 路由](../../src/vla_datacenter/api/home.py) 的前缀均为 `/api/collection`。预览动作由 `CameraManager` 处理，影子模式和 HOME 由 `MotionManager` 处理，录制启停由 `CollectionManager` 处理。状态接口通过 [collection_status](../../src/vla_datacenter/runtime/status.py) 合并各管理器的快照，页面可以一次读取当前任务和设备状态。录制中断后若机械臂又发生故障，优先显示运动错误。
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
@@ -266,5 +302,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 `serve` 在加载 OpenCV 前将 `OPENCV_FOR_THREADS_NUM` 默认设为 1，保留已有环境设置，减少预览线程与运动线程争用 CPU。[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
 
 X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
+
+`MotionManager` 通过 `MotionSink` 协议向 `CollectionManager` 通知运动开始、采样和中断。每个跟随周期只传入关节快照的读取函数和当前夹爪样本。仅在录制中，`CollectionManager.on_sample()` 才读取关节快照和三路相机帧并提交写入队列。结束录制后，运动线程可以继续跟随。
 
 [Recording](../../src/vla_datacenter/runtime/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。

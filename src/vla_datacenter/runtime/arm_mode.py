@@ -2,16 +2,18 @@
 
 import math
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.drivers.arm.base import ArmNotReady
 from vla_datacenter.drivers.arm.control import control_session
 from vla_datacenter.drivers.arm.mode import send_mode
-from vla_datacenter.runtime.joints import JointSnapshot, read_joints
+from vla_datacenter.runtime.joints import JointSnapshot
 from vla_datacenter.runtime.readiness import device_issue
+
+if TYPE_CHECKING:
+    from vla_datacenter.runtime.arm import ArmEndpoint
 
 Source = Literal["CAN_CTRL", "ETHERNET_CONTROL_MODE"]
 Motion = Literal["MOVE_J", "MOVE_MIT"]
@@ -45,26 +47,23 @@ def mode_issue(snapshot: JointSnapshot) -> str | None:
             return "MOVE_J 未到位，暂不能切换模式"
     elif snapshot.mode_feedback != "MOVE_MIT":
         return "当前运动模式不支持切换"
-    if any(
-        j.velocity_rad_s is None or not abs(j.velocity_rad_s) <= 0.02
-        for j in snapshot.joints
-    ):
+    if not snapshot.stationary:
         return "请确认七轴静止且速度反馈正常"
     return None
 
 
-def change_mode(side: Side, command: ModeChange) -> None:
+def change_mode(endpoint: "ArmEndpoint", command: ModeChange) -> None:
     expected = command.expected_control_mode, command.expected_mode_feedback
     target = command.control_mode, command.mode_feedback
     if expected == target:
         raise ArmNotReady("控制来源与运动模式均未改变")
-    config = get_arms()[side]
+    config = endpoint.config
     with control_session(config.channel) as (lease,):
 
         def check():
             lease.verify()
-            current = read_joints(side)
-            if current.side != side or current.channel != config.channel:
+            current = endpoint.read_joints()
+            if current.side != endpoint.side or current.channel != config.channel:
                 raise ArmNotReady("反馈通道与所选机械臂不符")
             if (current.control_mode, current.mode_feedback) != expected:
                 raise ArmNotReady("当前模式已变化，请重新核对")

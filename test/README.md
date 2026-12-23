@@ -17,6 +17,12 @@ uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 
 第四组检查手动读取的路由、按臂限频、控制锁独立性和异常恢复。模拟总线逐字节比对 16 帧与 SDK 打包的查询帧，验证参数单位、时间戳、缺帧、过期帧、超时及套接字关闭。
 
+[运行环境测试](test_runtime.py) 验证 Runtime 实例及其生命周期。[机械臂管理器测试](test_arm_manager.py) 验证左右臂的配置和访问。[夹爪管理器测试](test_gripper_manager.py) 验证配置异常、状态可见性和反馈快照时效。
+
+```sh
+uv run pytest -q test/test_runtime.py test/test_arm_manager.py test/test_gripper_manager.py
+```
+
 以下测试覆盖双臂独立实例、控制会话、跟随中持锁回 HOME 和重新对位、设备反馈和夹爪故障清理。启动前按通道名顺序取得所需锁，持锁检查一次旧控制程序。锁冲突或初始化失败时应释放已取得的资源。运行期间保留逐轴持锁和反馈检查，跟随中回位和开始录制不重复扫描进程。
 
 ```sh

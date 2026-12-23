@@ -1,0 +1,49 @@
+"""装配单进程运行环境。构造时只读取配置，不持有设备或启动线程。"""
+
+from collections.abc import Callable
+from typing import Self
+
+from vla_datacenter.runtime.arm import ArmManager
+from vla_datacenter.runtime.cameras import CameraHub, CameraManager
+from vla_datacenter.runtime.collection import CollectionManager
+from vla_datacenter.runtime.gripper_manager import GripperManager
+from vla_datacenter.runtime.motion import MotionPair
+from vla_datacenter.runtime.motion_manager import MotionManager
+from vla_datacenter.runtime.resources import ResourceManager
+
+
+class Runtime:
+    def __init__(
+        self,
+        *,
+        cameras: CameraHub | None = None,
+        pair_factory: Callable[[], MotionPair] | None = None,
+    ):
+        self.resource_manager = ResourceManager()
+        self.arm_manager = ArmManager(self.resource_manager)
+        self.gripper_manager = GripperManager()
+        self.camera_manager = CameraManager(self.resource_manager, cameras)
+        self.collection_manager = CollectionManager(
+            self.resource_manager, self.arm_manager, self.camera_manager
+        )
+        self.motion_manager = MotionManager(
+            self.resource_manager,
+            self.arm_manager,
+            self.gripper_manager,
+            self.collection_manager,
+            pair_factory,
+        )
+
+    def close(self) -> None:
+        with self.resource_manager.shutdown():
+            self.motion_manager.request_stop()
+            self.collection_manager.interrupt("服务退出，采集中断")
+        self.motion_manager.join()
+        self.collection_manager.join()
+        self.camera_manager.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()

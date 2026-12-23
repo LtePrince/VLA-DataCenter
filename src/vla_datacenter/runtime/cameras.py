@@ -9,6 +9,7 @@ from vla_datacenter.inputs.cameras.gemini import GeminiCamera, depth_preview
 from vla_datacenter.inputs.cameras.ownership import camera_lease
 from vla_datacenter.inputs.cameras.x3 import X3Camera
 from vla_datacenter.runtime.devices import open_devices
+from vla_datacenter.runtime.resources import ResourceManager
 
 _NAMES = {"wrist": "X3", "gemini": "Gemini"}
 _MAX_AGE_S = 2.0
@@ -146,3 +147,33 @@ class CameraHub:
                 + f"Content-Length: {len(jpg)}\r\n\r\n".encode()
             )
             yield header + jpg + b"\r\n"
+
+
+class CameraManager:
+    """预览与录制共用一个采集源，等待相机退出时不持有任务状态锁。"""
+
+    def __init__(self, resources: ResourceManager, hub: CameraHub | None = None):
+        self._resources = resources
+        self._hub = hub if hub is not None else CameraHub()
+
+    def set_preview(self, enabled: bool, *, session: str | None = None) -> None:
+        with self._resources.command():
+            with self._resources.lock:
+                self._resources.check_session(session)
+                self._resources.require_shareable()
+            if enabled:
+                self._hub.start()
+            else:
+                self._hub.stop()
+
+    def frames(self) -> dict[str, CameraFrame]:
+        return self._hub.frames()
+
+    def status(self) -> dict:
+        return self._hub.status()
+
+    def mjpeg(self, camera: str) -> Iterator[bytes]:
+        return self._hub.mjpeg(camera)
+
+    def close(self) -> None:
+        self._hub.stop()
