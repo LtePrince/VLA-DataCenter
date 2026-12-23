@@ -42,6 +42,10 @@ class Arm(DeviceDriver, Protocol):
         """借用的锁由调用方释放。manual_mode 禁止驱动自动切换运动模式。"""
         ...
 
+    def initialize(self, expected_version: str) -> None:
+        """在单独的初始化会话中按需使能并短时保持实测姿态。"""
+        ...
+
     def verify_firmware(self) -> str: ...
 
     def poll(self) -> ArmSample | None:

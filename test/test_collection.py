@@ -863,67 +863,102 @@ def test_mode_requires_fresh_stationary_feedback(mode_rig, monkeypatch, conditio
 
 
 _INITIALIZE = "/api/arms/right/initialize"
-_RESET = {"confirmed": True, "power_off_confirmed": True}
+_ENABLE_HOLD = {"confirmed": True, "enable_hold_confirmed": True}
 
 
 @pytest.fixture
-def reset_rig(mode_rig, monkeypatch):
-    from vla_datacenter.runtime import arm_mode
+def initialization_rig(mode_rig, monkeypatch):
+    import sys
+
+    from vla_datacenter.runtime import arm
 
     client, pair, modes = mode_rig
-    resets = []
-
-    def reset(config, *, verify):
-        verify()
-        resets.append(config)
-
-    monkeypatch.setattr(arm_mode, "send_reset", reset)
-    return client, pair, modes, resets
+    # 旧版请求仅用于检验拒绝路径，禁止任何真实 CAN 访问。
+    monkeypatch.setitem(sys.modules, "can", None)
+    device = Mock(spec_set=["open", "initialize", "close"])
+    factory = Mock(return_value=device)
+    monkeypatch.setattr(arm, "create_arm", factory)
+    return client, pair, modes, factory
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-def test_initialize_sends_single_reset_without_feedback_or_targets(
-    reset_rig, monkeypatch, side
-):
-    client, pair, modes, resets = reset_rig
-    read = Mock(side_effect=AssertionError("复位不应读关节或检查运动模式"))
-    monkeypatch.setattr(joints, "read_feedback", read)
-    response = client.post(f"/api/arms/{side}/initialize", json=_RESET)
+def test_initialize_opens_only_selected_arm_under_lock(initialization_rig, side):
+    from unittest.mock import ANY, call
+
+    client, pair, modes, factory = initialization_rig
+    device = factory.return_value
+    config = get_arms()[side]
+
+    def verify_lock(*_):
+        lease = device.open.call_args.kwargs["lease"]
+        assert lease.channel == config.channel
+        lease.verify()
+
+    device.initialize.side_effect = verify_lock
+    device.close.side_effect = verify_lock
+    response = client.post(f"/api/arms/{side}/initialize", json=_ENABLE_HOLD)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    assert response.json() == {"side": side, "reset_sent": True}
-    assert resets == [get_arms()[side]]
-    read.assert_not_called()
+    assert response.json() == {
+        "side": side,
+        "initialized": True,
+        "control_mode": "CAN_CTRL",
+        "mode_feedback": "MOVE_MIT",
+    }
+    factory.assert_called_once_with(config.channel, firmware=config.sdk_profile)
+    assert device.method_calls == [
+        call.open(lease=ANY, manual_mode=False),
+        call.initialize(config.firmware_version),
+        call.close(),
+    ]
     assert modes == pair.steps == []
     assert client.get(URL + "state").json()["control"][side]["held"] is False
 
 
-def test_initialize_requires_explicit_power_off_confirmation(reset_rig):
-    client, _, modes, resets = reset_rig
+def test_initialize_requires_explicit_enable_hold_confirmation(initialization_rig):
+    client, _, modes, factory = initialization_rig
     assert client.get(_INITIALIZE).status_code == 405
-    assert client.post(_INITIALIZE + "?force=1", json=_RESET).status_code == 400
+    assert client.post(_INITIALIZE + "?force=1", json=_ENABLE_HOLD).status_code == 400
     cross_origin = {"Origin": "https://other.example"}
     assert (
-        client.post(_INITIALIZE, json=_RESET, headers=cross_origin).status_code == 403
+        client.post(_INITIALIZE, json=_ENABLE_HOLD, headers=cross_origin).status_code
+        == 403
     )
-    assert client.post("/api/arms/can0/initialize", json=_RESET).status_code == 422
+    assert (
+        client.post("/api/arms/can0/initialize", json=_ENABLE_HOLD).status_code == 422
+    )
     for body in (
+        {"confirmed": True, "power_off_confirmed": True},  # 旧版复位确认不能授权上电。
         {"confirmed": True},
-        {"power_off_confirmed": True},
-        {**_RESET, "confirmed": False},
-        {**_RESET, "confirmed": 1},
-        {**_RESET, "power_off_confirmed": False},
-        {**_RESET, "power_off_confirmed": 1},
-        {**_RESET, "speed_percent": 37},
+        {"enable_hold_confirmed": True},
+        {**_ENABLE_HOLD, "confirmed": False},
+        {**_ENABLE_HOLD, "confirmed": 1},
+        {**_ENABLE_HOLD, "enable_hold_confirmed": False},
+        {**_ENABLE_HOLD, "enable_hold_confirmed": 1},
+        {**_ENABLE_HOLD, "speed_percent": 37},
+        {**_ENABLE_HOLD, "power_off_confirmed": True},
     ):
         assert client.post(_INITIALIZE, json=body).status_code == 422
+    factory.assert_not_called()
+    assert modes == []
+
+
+def test_initialize_rejects_conflicts_before_open(initialization_rig, monkeypatch):
+    client, _, _, factory = initialization_rig
     with control_lock(CHANNELS["right"]):
-        assert client.post(_INITIALIZE, json=_RESET).status_code == 409
-    assert modes == resets == []
+        assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
+    check = Mock(side_effect=control.ArmBusy("旧控制程序正在运行"))
+    monkeypatch.setattr(control, "check_old_controllers", check)
+    assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
+    check.assert_called_once()
+    factory.assert_not_called()
+    assert client.get(URL + "state").json()["control"]["right"]["held"] is False
 
 
-def test_initialize_does_not_weaken_move_j_guard(reset_rig, monkeypatch):
-    client, _, modes, resets = reset_rig
+def test_initialize_stalled_move_j_preserves_normal_mode_guard(
+    initialization_rig, monkeypatch
+):
+    client, _, modes, factory = initialization_rig
     monkeypatch.setattr(
         joints,
         "read_feedback",
@@ -938,57 +973,65 @@ def test_initialize_does_not_weaken_move_j_guard(reset_rig, monkeypatch):
         "control_mode": "CAN_CTRL",
         "mode_feedback": "MOVE_MIT",
     }
-    assert client.post(_INITIALIZE, json=_RESET).status_code == 200
     assert client.post("/api/arms/right/mode", json=command).status_code == 409
-    assert resets == [get_arms()["right"]] and modes == []
+    assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 200
+    factory.return_value.initialize.assert_called_once_with(
+        get_arms()["right"].firmware_version
+    )
+    assert modes == []
 
 
-def test_initialize_failure_releases_lock_without_retry(reset_rig, monkeypatch):
-    from vla_datacenter.runtime import arm_mode
+@pytest.mark.parametrize(
+    "failure, status", [("open", 503), ("io", 503), ("rejected", 409)]
+)
+def test_initialize_failure_releases_lock_without_retry(
+    initialization_rig, failure, status
+):
+    from vla_datacenter.drivers.arm.base import ArmNotReady
 
-    client, pair, modes, _ = reset_rig
-    reset = Mock(side_effect=OSError("TX failed"))
-    monkeypatch.setattr(arm_mode, "send_reset", reset)
-    assert client.post(_INITIALIZE, json=_RESET).status_code == 503
-    reset.assert_called_once()
+    client, pair, modes, factory = initialization_rig
+    device = factory.return_value
+    if failure == "open":
+        device.open.side_effect = OSError("open failed")
+    elif failure == "io":
+        device.initialize.side_effect = OSError("TX failed")
+    else:
+        device.initialize.side_effect = ArmNotReady("未确认 MOVE_MIT")
+    response = client.post(_INITIALIZE, json=_ENABLE_HOLD)
+    assert response.status_code == status
+    assert device.initialize.call_count == (0 if failure == "open" else 1)
+    factory.assert_called_once()
+    device.open.assert_called_once()
+    device.close.assert_called_once()
     assert modes == pair.steps == []
     assert client.get(URL + "state").json()["control"]["right"]["held"] is False
 
 
-def test_initialize_rechecks_lease_immediately_before_reset(
-    reset_rig, monkeypatch, tmp_path
+def test_initialize_rejects_lost_lease_before_reporting_success(
+    initialization_rig, tmp_path
 ):
-    from vla_datacenter.runtime import arm_mode
-
-    client, _, _, resets = reset_rig
-    reset = arm_mode.send_reset
-
-    def lose_lock(config, **kwargs):
-        (tmp_path / "locks" / f"{config.channel}.lock").unlink()
-        reset(config, **kwargs)
-
-    monkeypatch.setattr(arm_mode, "send_reset", lose_lock)
-    assert client.post(_INITIALIZE, json=_RESET).status_code == 409
-    assert resets == []
+    client, _, _, factory = initialization_rig
+    device = factory.return_value
+    lock_path = tmp_path / "locks" / f"{CHANNELS['right']}.lock"
+    device.initialize.side_effect = lambda _version: lock_path.unlink()
+    assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
+    device.initialize.assert_called_once()
+    device.close.assert_called_once()
 
 
-def test_initialize_excludes_motion_and_mode_changes(reset_rig, monkeypatch):
+def test_initialize_excludes_motion_and_mode_changes(initialization_rig):
     from concurrent.futures import ThreadPoolExecutor
 
-    from vla_datacenter.runtime import arm_mode
-
-    client, pair, modes, resets = reset_rig
+    client, pair, modes, factory = initialization_rig
     checking, release = Event(), Event()
-    reset = arm_mode.send_reset
 
-    def wait_and_send(config, **kwargs):
+    def wait_for_feedback(version):
         checking.set()
         assert release.wait(2)
-        reset(config, **kwargs)
 
-    monkeypatch.setattr(arm_mode, "send_reset", wait_and_send)
+    factory.return_value.initialize.side_effect = wait_for_feedback
     with ThreadPoolExecutor(1) as worker:
-        outcome = worker.submit(client.post, _INITIALIZE, json=_RESET)
+        outcome = worker.submit(client.post, _INITIALIZE, json=_ENABLE_HOLD)
         try:
             assert checking.wait(2)
             locks = client.get(URL + "state").json()["control"]
@@ -996,7 +1039,8 @@ def test_initialize_excludes_motion_and_mode_changes(reset_rig, monkeypatch):
             assert action(client, "shadow_on") == 409
             assert client.post(_MODE_URL, json=_SWITCH).status_code == 409
             assert (
-                client.post("/api/arms/left/initialize", json=_RESET).status_code == 409
+                client.post("/api/arms/left/initialize", json=_ENABLE_HOLD).status_code
+                == 409
             )
         finally:
             release.set()
@@ -1004,7 +1048,7 @@ def test_initialize_excludes_motion_and_mode_changes(reset_rig, monkeypatch):
     assert modes == pair.steps == []
     assert action(client, "preview_on") == 202
     shadow(client)
-    assert client.post(_INITIALIZE, json=_RESET).status_code == 409
+    assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
     assert action(client, "start") == 202
-    assert client.post(_INITIALIZE, json=_RESET).status_code == 409
-    assert resets == [get_arms()["right"]]
+    assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
+    factory.assert_called_once()

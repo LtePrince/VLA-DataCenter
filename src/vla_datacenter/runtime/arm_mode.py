@@ -1,6 +1,5 @@
-"""单臂人工模式切换和控制器复位。普通任务不能调用这两项操作。"""
+"""单臂人工模式切换。普通任务不能调用此流程。"""
 
-import logging
 import math
 import time
 from typing import Literal
@@ -10,36 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.drivers.arm.base import ArmNotReady
 from vla_datacenter.drivers.arm.control import control_session
-from vla_datacenter.drivers.arm.mode import send_mode, send_reset
+from vla_datacenter.drivers.arm.mode import send_mode
 from vla_datacenter.runtime.joints import JointSnapshot, read_joints
 from vla_datacenter.runtime.readiness import device_issue
 
 Source = Literal["CAN_CTRL", "ETHERNET_CONTROL_MODE"]
 Motion = Literal["MOVE_J", "MOVE_MIT"]
-_log = logging.getLogger(__name__)
-
-
-class ControllerReset(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    confirmed: bool
-    power_off_confirmed: bool
-
-    @field_validator("confirmed", "power_off_confirmed")
-    @classmethod
-    def require_confirmation(cls, value: bool) -> bool:
-        if not value:
-            raise ValueError("请确认其他控制已停止、机械臂已撑稳且了解断力风险")
-        return value
-
-
-def reset_controller(side: Side, command: ControllerReset) -> None:
-    """显式人工复位。仅独占所选通道，无需硬件反馈，成功只表示已发送。"""
-    if command.confirmed is not True or command.power_off_confirmed is not True:
-        raise ArmNotReady("复位前需要人工确认现场条件和断力风险")
-    config = get_arms()[side]
-    with control_session(config.channel) as (lease,):
-        send_reset(config, verify=lease.verify)
-        _log.info("%s 单臂复位请求已发送，未验证控制器执行结果", config.channel)
 
 
 class ModeChange(BaseModel):

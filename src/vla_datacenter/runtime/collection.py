@@ -12,12 +12,8 @@ from vla_datacenter.configs.gripper import gripper_status
 from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.home import HomeConflict, HomeSnapshot
-from vla_datacenter.runtime.arm_mode import (
-    ControllerReset,
-    ModeChange,
-    change_mode,
-    reset_controller,
-)
+from vla_datacenter.runtime.arm import ArmInitialization, initialize_arm
+from vla_datacenter.runtime.arm_mode import ModeChange, change_mode
 from vla_datacenter.runtime.cameras import CameraHub
 from vla_datacenter.runtime.home import apply_home, get_home
 from vla_datacenter.runtime.joints import read_joints
@@ -88,9 +84,9 @@ class CollectionRuntime:
         with self._manual_arm_slot():
             change_mode(side, command)
 
-    def initialize_controller(self, side: Side, command: ControllerReset) -> None:
+    def initialize_arm(self, side: Side, command: ArmInitialization) -> None:
         with self._manual_arm_slot():
-            reset_controller(side, command)
+            initialize_arm(side, command)
 
     def _follower_grip(self):
         # 运动线程只替换快照引用。状态查询不访问设备，不刷新采样时间。

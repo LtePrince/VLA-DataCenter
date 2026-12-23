@@ -1,9 +1,10 @@
-"""NERO 七轴机械臂。仅显式 open 时打开 CAN，不接管拖动模式或清除故障。"""
+"""NERO 七轴机械臂。连接和单臂初始化均需显式调用。"""
 
 import math
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, get_args
 
 from vla_datacenter.configs import SDKProfile, sdk_profile_for
@@ -59,6 +60,7 @@ class _GuardedSender:
             raise ArmNotReady("SDK 缺少 CAN 发送接口，无法监测丢帧")
         self._bus = bus
         self._manual_mode = manual_mode
+        self.verify: Callable[[], None] | None = None
         self.failed = False
 
     def send(self, msg, timeout=None):
@@ -67,6 +69,8 @@ class _GuardedSender:
         try:
             if self._manual_mode and msg.arbitration_id == 0x151:
                 raise ArmNotReady("当前连接禁止发送模式切换指令")
+            if self.verify is not None:
+                self.verify()
             self._bus.send(msg, timeout)
         except Exception:
             # 官方 SDK 可能吞掉 ENOBUFS / ENETDOWN，后续帧也必须停止。
@@ -79,6 +83,14 @@ class _GuardedSender:
 
 def _drift(a: ArmSample, b: ArmSample) -> float:
     return max(abs(x - y) for x, y in zip(a.angles, b.angles, strict=True))
+
+
+@dataclass(frozen=True)
+class _State:
+    sample: ArmSample
+    source: int
+    motion: int
+    enabled: tuple[bool, ...]
 
 
 class NeroArm:
@@ -136,7 +148,18 @@ class NeroArm:
             raise ArmNotReady("CAN 通信异常")
         return robot
 
-    def poll(self) -> ArmSample | None:
+    def initialize(self, expected_version: str) -> None:
+        from .bringup import initialize
+
+        robot = self._connected()
+        sender = robot._ctx.get_comm().send_bus
+        if self._lease is None or sender._manual_mode:
+            raise ArmNotReady("初始化需要独立持锁的人工控制会话")
+        sender.verify = self._lease.verify
+        initialize(self, robot, self._lease, expected_version)
+
+    def _read_state(self) -> _State | None:
+        """共享的反馈校验。控制来源、到位与使能要求由具体阶段决定。"""
         robot = self._connected()
         status = robot.get_arm_status()
         # 此 SDK 的聚合读数会用 0 填充还未收到的组，时间戳也只取最后一组。
@@ -168,8 +191,6 @@ class NeroArm:
             )
         if teach != enums.TeachingState.DISABLED:
             raise ArmNotReady(f"{self.channel} 未退出示教模式")
-        if source != enums.CtrlMode.CAN_CTRL:
-            raise ArmNotReady(f"{self.channel} 未切换至 CAN 控制")
         if motion not in (
             enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY,
             enums.MotionStatus.REACH_TARGET_POS_FAILED,
@@ -177,30 +198,41 @@ class NeroArm:
             raise ArmNotReady(f"{self.channel} 执行状态未知")
         if mode == enums.ModeFeedback.UNKNOWN:
             raise ArmNotReady(f"{self.channel} 运动模式未知")
-        if (
-            mode != enums.ModeFeedback.MOVE_MIT
-            and motion != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
-        ):
-            raise ArmNotReady("控制器上一个运动目标尚未到位")
         if len(q) != 7:
             raise ArmNotReady("未收到完整七轴角度")
         limits = robot.get_config()["joint_limits"]
+        enabled = []
         for j, (angle, state) in enumerate(zip(q, states, strict=True), 1):
             # 低速状态的 bit 6 为使能位，其余位均为异常标记。
-            if state.msg.foc_status_code != 0x40:
-                raise ArmNotReady(f"关节 {j} 未使能或驱动器报告故障")
+            flags = state.msg.foc_status_code
+            if flags not in (0, 0x40):
+                raise ArmNotReady(f"关节 {j} 驱动器报告故障")
+            enabled.append(flags == 0x40)
             lo, hi = limits[f"joint{j}"]
             lo = max(lo, math.radians(LIMITS_DEG[j - 1][0]))
             hi = min(hi, math.radians(LIMITS_DEG[j - 1][1]))
             if not math.isfinite(angle) or not lo <= angle <= hi:
                 raise ArmNotReady(f"关节 {j} 角度无效或越界")
-        return ArmSample(
-            q,
-            ts,
-            angle_times,
-            min(timestamps),
-            enums.ModeFeedback(mode).name,
+        sample = ArmSample(
+            q, ts, angle_times, min(timestamps), enums.ModeFeedback(mode).name
         )
+        return _State(sample, source, motion, tuple(enabled))
+
+    def poll(self) -> ArmSample | None:
+        state = self._read_state()
+        if state is None:
+            return None
+        enums = self._robot.ARM_STATUS
+        if state.source != enums.CtrlMode.CAN_CTRL:
+            raise ArmNotReady(f"{self.channel} 未切换至 CAN 控制")
+        if (
+            not state.sample.mit
+            and state.motion != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
+        ):
+            raise ArmNotReady("控制器上一个运动目标尚未到位")
+        if not all(state.enabled):
+            raise ArmNotReady(f"关节 {state.enabled.index(False) + 1} 未使能")
+        return state.sample
 
     def _stationary_sample(self) -> ArmSample:
         deadline = time.monotonic() + 2.0

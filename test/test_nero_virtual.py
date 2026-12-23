@@ -26,13 +26,30 @@ def _feedback():
         yield can_id, bytes.fromhex("01 e0 00 19 19 40 00 00")  # enabled
 
 
-def _controller(can, peer, stop, minor, accept_mit=True, *, initial_mode=1):
+def _controller(
+    can,
+    peer,
+    stop,
+    minor,
+    accept_mit=True,
+    *,
+    initial_mode=1,
+    web=False,
+    enabled=True,
+    push=True,
+):
     """Refresh all feedback until close, then drain the last cycle of commands."""
     feedback = [
         can.Message(arbitration_id=i, data=payload, is_extended_id=False)
         for i, payload in _feedback()
     ]
     feedback[0].data[2] = initial_mode
+    if web:  # 2080 右臂曾经停在 WEB + MOVE_J 未到位。
+        feedback[0].data[0] = 3
+        feedback[0].data[4] = 1
+    if not enabled:
+        for driver in feedback[-7:]:
+            driver.data[5] = 0
     version = can.Message(
         arbitration_id=0x4AF,
         data=bytes([0, 0, 0, 0, 0, 0, 1, minor]),
@@ -44,18 +61,26 @@ def _controller(can, peer, stop, minor, accept_mit=True, *, initial_mode=1):
         while (msg := peer.recv(timeout=0)) is not None:
             if msg.arbitration_id == 0x4AF:
                 peer.send(version)
+            elif msg.arbitration_id == 0x151 and msg.data[6] == 1:
+                push = True
+                feedback[0].data[0] = 1
+            elif msg.arbitration_id == 0x471 and msg.data[:2] == bytes([8, 2]):
+                for driver in feedback[-7:]:
+                    driver.data[5] = 0x40
             elif (
                 accept_mit
                 and msg.arbitration_id == 0x151
                 and msg.data[:2] == b"\x01\x06"
                 and msg.data[3] == 0xAD
             ):
+                feedback[0].data[0] = 1
                 feedback[0].data[2] = 0x06
             commands.append((msg.arbitration_id, bytes(msg.data)))
         if done:
             return commands
-        for frame in feedback:
-            peer.send(frame)
+        if push:
+            for frame in feedback:
+                peer.send(frame)
         stop.wait(0.01)
 
 
@@ -196,4 +221,61 @@ def test_explicit_left_mit_only_sends_one_mode_request(
     assert "RX 0x2A1" in output
     assert ("收到 MOVE_MIT" if accept_mit else "持续反馈 MOVE_J") in output
     assert code == (0 if accept_mit else 1)
+    assert control.observe_control_lock(_CHANNEL) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "minor,web,enabled,push,mode",
+    [
+        (11, True, True, True, 1),
+        (11, False, False, False, 1),
+        (23, True, False, True, 1),
+        (23, False, True, True, 6),
+    ],
+)
+def test_initialize_real_sdk_virtual_can(virtual_sdk, minor, web, enabled, push, mode):
+    from vla_datacenter.drivers.arm.nero import NeroArm
+
+    _, can, virtual_bus = virtual_sdk
+    arm = NeroArm(_CHANNEL, firmware="v111" if minor == 11 else "v121")
+    stop = Event()
+    with virtual_bus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
+        controller = pool.submit(
+            _controller,
+            can,
+            peer,
+            stop,
+            minor,
+            web=web,
+            enabled=enabled,
+            push=push,
+            initial_mode=mode,
+        )
+        try:
+            arm.open(manual_mode=False)
+            arm.initialize(f"1.{minor}")
+        finally:
+            stop.set()
+            arm.close()
+        commands = controller.result()
+
+    expected = []
+    if not push:
+        expected += [
+            (0x470, bytes(8)),
+            (0x151, bytes.fromhex("01 ff 32 00 00 00 01 00")),
+        ]
+    expected += [(0x4AF, b"\x01"), (0x475, bytes.fromhex("08 00 00 01 f4 ae 00 00"))]
+    if not enabled:
+        expected.append((0x471, bytes.fromhex("08 02 00 00 00 00 00 00")))
+    if mode != 6 or web:
+        expected.append((0x151, bytes.fromhex("01 06 32 ad 00 00 00 00")))
+    assert commands[: len(expected)] == expected
+    holds = commands[len(expected) :]
+    assert 35 * 7 <= len(holds) <= 51 * 7
+    assert [cid for cid, _ in holds] == list(range(0x15A, 0x161)) * (len(holds) // 7)
+    for cid, payload in holds:
+        ref = int.from_bytes(payload[:2], "big") * 25 / 65535 - 12.5
+        assert ref == pytest.approx(math.radians(_DEGREES[cid - 0x15A]), abs=25 / 65535)
+        assert payload[2:] == bytes.fromhex("7f f0 51 94 77 ff")
     assert control.observe_control_lock(_CHANNEL) == (False, None)
