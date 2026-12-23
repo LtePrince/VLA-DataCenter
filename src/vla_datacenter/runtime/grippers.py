@@ -41,6 +41,7 @@ _DRIFT_WINDOW = 0.2  # 卸力后只看短时间内的位置变化，允许被动
 _SETTLE = 5.0  # 双臂柔顺过渡期间只观察对位
 _DELTA = 3  # 静止容差、目标死区和普通模式的步长
 _FEEDBACK_TOLERANCE = 3  # 仅用于使能后的实测读数，不能作为指令余量。
+_MIN_FEEDBACK_2080 = 1700  # 手动跟随的绝对读数下限，已包含余量。
 _MAX_LAG = 2 * _DELTA
 _MAX_LEAD = 32  # 快速跟随始终基于本轮实测位置，2080 约 7.2 mm
 _JUMP_DEG = 10.0
@@ -354,6 +355,7 @@ class GripperPair:
                     new_control = control and fresh
                     confirmed = new_control and self._confirmed_angle(angle)
                     squeeze = self._config.squeeze
+                    low, _ = self._config.command_limits
                     deep = squeeze is not None and angle <= squeeze.full_grip_deg
                     contact = self._in_contact(state, deep=deep)
                     changed = self._adjust_limit(
@@ -375,13 +377,20 @@ class GripperPair:
                         self._phase = "following"
                         self._held_contact = False
                         self._wait_for_open = True
-                        low, _ = self._config.command_limits
                         command = self._move(
                             max(low, state.position), state, ready, tracking=False
                         )
                     elif self._retract_from is not None:
                         # 退压只执行一次低速张开。右手仍采样，不排队，也不能
                         # 用途中短暂的松手提前解除防重夹保护。
+                        self._check_progress(state)
+                    elif (
+                        not self._pressure_active
+                        and state.position < low - _FEEDBACK_TOLERANCE
+                        and state.goal - state.position >= _MAX_LEAD
+                    ):
+                        # 原目标已在向外带回左爪。等待实测追上，避免松手时
+                        # 从越位读数推算出更低的目标，或重复清空受阻计时。
                         self._check_progress(state)
                     elif self._wait_for_open and not (
                         confirmed
@@ -447,8 +456,7 @@ class GripperPair:
                 and cal.offset_raw == state.offset
                 and (
                     cal.closed_count <= state.position <= cal.open_count
-                    or self._pressure_active
-                    or self._retract_from is not None
+                    or self._config.mode == "follow"  # 已经通过实测范围检查
                 )
                 else None
             ),
@@ -521,24 +529,31 @@ class GripperPair:
         if state.position >= low - tolerance:
             self._retract_from = None
         squeeze = self._config.squeeze
-        # 只有本次已确认下发的压力目标及其退回过程允许越过标定零开度。
-        physical_low = cal.closed_count
+        actual_low, actual_high = low - tolerance, high + tolerance
+        physical_low, physical_high = cal.closed_count, cal.open_count
+        # 配置校验仅允许 2080 标定启用压力目标。手动跟随时分开检查
+        # 编码器范围和指令范围，接管、启动张开仍使用原来的限制。
         if (
             squeeze
             and squeeze.pressure_min_count is not None
             and self._engaged
+            and self.ready
             and state.enabled
             and state.goal == self._goal
-            and (self._pressure_active or self._retract_from is not None)
         ):
-            anchor = state.goal if self._pressure_active else self._retract_from
-            physical_low = max(
-                squeeze.pressure_min_count, state.low, anchor - tolerance
-            )
-        if not physical_low <= state.position <= cal.open_count:
+            actual_low = max(_MIN_FEEDBACK_2080, state.low)
+            actual_high = min(actual_high, state.high)
+            if self._pressure_active or self._retract_from is not None:
+                # 已加压和撤压时仍限制向内越过压力目标或撤压起点的距离。
+                anchor = state.goal if self._pressure_active else self._retract_from
+                actual_low = max(
+                    actual_low, squeeze.pressure_min_count, anchor - tolerance
+                )
+            physical_low, physical_high = actual_low, actual_high
+        if not physical_low <= state.position <= physical_high:
             issues.append(
                 f"实测位置 {state.position} 格"
-                f"（允许范围 {physical_low}～{cal.open_count} 格）"
+                f"（允许范围 {physical_low}～{physical_high} 格）"
             )
         if issues:
             error = RuntimeError("左夹爪" + "，".join(issues))
@@ -558,12 +573,7 @@ class GripperPair:
             raise self._tracking_error(
                 f"左夹爪负载达到限矩（上限原值 {state.torque}）", state
             )
-        actual_low = (
-            physical_low
-            if self._pressure_active or self._retract_from is not None
-            else low - tolerance
-        )
-        outside = not actual_low <= state.position <= high + tolerance
+        outside = not actual_low <= state.position <= actual_high
         if (
             initial_target is not None
             and not state.enabled
@@ -576,7 +586,7 @@ class GripperPair:
             )
         if outside:
             raise self._tracking_error(
-                f"左夹爪实测位置超出范围 {actual_low}～{high + tolerance}", state
+                f"左夹爪实测位置超出范围 {actual_low}～{actual_high}", state
             )
         if squeeze and squeeze.pressure_min_count is not None:
             # 卸力不清除位置寄存器。仅在卸力且空载原位验证通过后，接管

@@ -159,7 +159,7 @@ def test_replay_loaded_compression_then_release_within_pressure_range(tracking):
     _position(station, 1931)
     assert _step(station, pair, 40)["command_count"] == 1963
     _position(station, 1920)
-    with pytest.raises(RuntimeError, match="实测位置"):
+    with pytest.raises(RuntimeError, match="跟踪偏差过大.*偏差 43"):
         _step(station, pair, 40)
 
 
