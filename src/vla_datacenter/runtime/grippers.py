@@ -29,6 +29,7 @@ from vla_datacenter.runtime.home_gripper import (
     HomeGripper,
     at_open_target,
     follower_issues,
+    is_residual_pressure_goal,
     next_open_goal,
     unloaded_issues,
 )
@@ -588,18 +589,16 @@ class GripperPair:
             raise self._tracking_error(
                 f"左夹爪实测位置超出范围 {actual_low}～{actual_high}", state
             )
-        if squeeze and squeeze.pressure_min_count is not None:
-            # 卸力不清除位置寄存器。仅在卸力且空载原位验证通过后，接管
-            # 流程才会以实测位置覆盖残留目标，绝不重发该压力目标。
-            pending = (
-                not self._engaged
-                and not state.enabled
-                and state.feedback_goal == state.position
-                and 0 < state.position - state.goal <= self._config.contact_lead_counts
-            )
-            if pending or (self._pressure_active and self._goal == state.goal):
-                low = max(squeeze.pressure_min_count, state.low)
-        if not low <= state.goal <= high:
+        if (
+            self._pressure_active
+            and self._goal == state.goal
+            and squeeze
+            and squeeze.pressure_min_count is not None
+        ):
+            low = max(squeeze.pressure_min_count, state.low)
+        if not low <= state.goal <= high and (
+            self._engaged or not is_residual_pressure_goal(state, self._config)
+        ):
             raise self._tracking_error(f"左夹爪目标超出范围 {low}～{high}", state)
         self._goal = state.goal
 

@@ -111,11 +111,16 @@ def test_pressure_preserves_fault_guards(tracking, register, value, reason):
     assert not station.link.reg[40] and _limit(station.link) == 200
 
 
-def test_disabled_pressure_goal_overwritten_with_verified_position(opening_station):
+@pytest.mark.parametrize(
+    "actual,old_goal", [(1933, 1780), (1937, 1780), (2181, 1780), (2699, 1930)]
+)
+def test_disabled_pressure_goal_overwritten_with_verified_position(
+    opening_station, actual, old_goal
+):
     station = opening_station
-    station.link.set_word(42, 1780)
-    pair = _take_over(station, 1933)
-    assert station.link.commands == [1933]
+    station.link.set_word(42, old_goal)
+    pair = _take_over(station, actual)
+    assert station.link.commands == [actual]
     pair.close()
 
 
@@ -301,7 +306,7 @@ def test_no_automatic_fast_reclose_after_pressure_cancel(tracking, reason):
 @pytest.mark.parametrize(
     ("actual", "goal", "feedback"),
     [
-        (1937, 1780, 1937),
+        (2181, 1780, 2180),
         (1936, 1779, 1936),
         (1936, 1780, 1937),
     ],

@@ -88,7 +88,7 @@ def test_start_opens_from_any_valid_width_then_follows(opening_station, start):
     [
         (56, 1930, "范围"),
         (56, 2700, "范围"),
-        (42, 1930, "目标.*范围"),
+        (42, 1779, "目标.*范围"),
         (42, 2700, "目标.*范围"),
         (60, 1, "空载"),
         (58, 1, "静止"),

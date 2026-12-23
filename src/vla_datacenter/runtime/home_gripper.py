@@ -64,6 +64,22 @@ def unloaded_issues(state: ServoState) -> list[str]:
     return issues
 
 
+def is_residual_pressure_goal(state: ServoState, config: GripperConfig) -> bool:
+    """识别卸力后 RAM 42 的旧压力目标。接管前仍须独立检查静止和空载。"""
+    squeeze = config.squeeze
+    if not squeeze or squeeze.pressure_min_count is None:
+        return False
+    low, high = config.command_limits
+    # 卸力后左爪可以被动张开。夹持时的领先距离只约束在用指令，
+    # 接管首写使用当前实测位置，绝不重新执行这个旧目标。
+    return (
+        not state.enabled
+        and state.feedback_goal == state.position
+        and low <= state.position <= high
+        and max(squeeze.pressure_min_count, state.low) <= state.goal < low
+    )
+
+
 def at_open_target(state: ServoState, target: int) -> bool:
     return (
         state.goal == target
@@ -153,16 +169,9 @@ class HomeGripper:
             issues.append(f"实测位置 {state.position} 超出允许范围")
         if self._goal is not None and state.goal != self._goal:
             issues.append(f"目标被改写（应为 {self._goal}，回读 {state.goal}）")
-        squeeze = self.config.squeeze
-        if (
-            not self._engaged
-            and squeeze
-            and squeeze.pressure_min_count is not None
-            and 0 < state.position - state.goal <= self.config.contact_lead_counts
+        if not low <= state.goal <= high and (
+            self._engaged or not is_residual_pressure_goal(state, self.config)
         ):
-            # 卸力不清 RAM42。只允许观察旧压力目标，接管时必须覆盖为实测值。
-            low = max(squeeze.pressure_min_count, state.low)
-        if not low <= state.goal <= high:
             issues.append(f"左夹爪目标 {state.goal} 超出允许范围")
         if issues:
             error = RuntimeError("，".join(issues))

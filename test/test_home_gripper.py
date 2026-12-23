@@ -56,11 +56,21 @@ def _take_over(station, gripper, actual=2262):
     assert station.link.commands == [actual] and station.link.reg[40]
 
 
-@pytest.mark.parametrize("start", [1933, 2262, 2698, 2699])
-def test_only_open_after_home_and_confirm_release(station, released, start):
+@pytest.mark.parametrize(
+    "start,old_goal",
+    [
+        (1933, 1780),
+        (2181, 1780),
+        (2262, 1930),
+        (2262, 2279),
+        (2698, 2279),
+        (2699, 1780),
+    ],
+)
+def test_only_open_after_home_and_confirm_release(station, released, start, old_goal):
     link = station.link
-    if start == 1933:
-        link.set_word(42, 1780)  # 卸力前的旧压力目标
+    link.set_word(42, old_goal)
+    link.reg[63] = 33
     # 回位途中被动漂移。直到上层调用 step 才能采样、观察和接管。
     station.clock.sleep(15)
     assert link.packets == _RELEASE
@@ -82,7 +92,7 @@ def test_only_open_after_home_and_confirm_release(station, released, start):
         link.reg[66] = int(actual < link.commands[-1])
     assert actual == _OPEN
     assert link.profiles == [_SLOW] * len(link.commands)
-    assert _ENABLE not in link.writes and 1780 not in link.commands
+    assert _ENABLE not in link.writes and old_goal not in link.commands
     before = len(link.requests)
     assert _tick(station, released) is False and link.reg[40]
     for _ in range(5):
@@ -119,7 +129,7 @@ def test_still_window_uses_latest_position(station, released):
         (48, 250, "限矩"),
         (9, 1922, "限位"),
         (56, 1930, "范围"),
-        (42, 1780, "目标"),
+        (42, 1779, "目标"),
     ],
 )
 def test_unsafe_takeover_never_writes_position(
@@ -132,6 +142,33 @@ def test_unsafe_takeover_never_writes_position(
     with pytest.raises(RuntimeError, match=f"已到 HOME.*{reason}"):
         _tick(station, released)
     assert station.link.writes == [_DISABLE]
+
+
+@pytest.mark.parametrize(
+    "register,value,reason",
+    [
+        (9, 1800, "目标"),
+        (40, 1, "已使能"),
+        (60, 1, "空载"),
+        (67, 2180, "原位目标"),
+        (58, 1, "未静止"),
+        (42, 1781, "目标被改写"),
+    ],
+)
+def test_residual_pressure_does_not_bypass_takeover_checks(
+    station, released, register, value, reason
+):
+    link = station.link
+    _position(station, 2181)
+    link.set_word(42, 1780)
+    assert not _tick(station, released)
+    if register == 40:
+        link.reg[40] = value
+    else:
+        link.set_word(register, value)
+    with pytest.raises(RuntimeError, match=reason):
+        _tick(station, released)
+    assert link.writes == [_DISABLE] and not link.commands
 
 
 def test_shadow_previous_goal_checked_before_takeover(station):

@@ -271,6 +271,19 @@ def test_standalone_home_opens_left_only_after_arrival(
     rig.master.move_gripper_deg.assert_not_called()
 
 
+def test_home_after_deep_grip_only_moves_outward_from_released_position(configured):
+    rig = configured
+    # 2080 卸力后 RAM 42 保留深捏目标，实测和原位反馈均已回到 2181。
+    rig.link.set_word(42, 1780)
+    rig.link.set_word(56, 2181)
+    rig.link.set_word(67, 2181)
+    rig.link.reg[63] = 33
+    goals = _home_and_open(rig, 0.0)
+    assert goals[0] == 2181 and min(goals) == 2181
+    assert rig.link.closed and not rig.link.reg[40]
+    rig.right.init_effector.assert_not_called()
+
+
 def test_managed_without_auto_open_only_releases(configured):
     rig = configured
     config = json.loads(_CONFIG.read_text())
