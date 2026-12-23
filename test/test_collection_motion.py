@@ -31,7 +31,7 @@ def gripper(monkeypatch):
 
 
 @pytest.fixture
-def rig(robot, monkeypatch, tmp_path):
+def rig(robot, monkeypatch, tmp_path, make_motion_pair):
     monkeypatch.setattr(control, "_PROC", tmp_path)
     left, right = robot, type(robot)()
     right.clock = left.clock
@@ -57,7 +57,7 @@ def rig(robot, monkeypatch, tmp_path):
     model = Mock()
     model.torque.return_value = (0.25,) * 7
     monkeypatch.setattr(motion, "_gravity", lambda: model)
-    pair = motion.MotionPair()
+    pair = make_motion_pair()
     yield pair, left, right
     pair.close()
     assert not left.connected and not right.connected
@@ -683,7 +683,9 @@ def test_gripper_closed_on_failure(rig, failure, gripper):
 
 
 @pytest.mark.parametrize("left_in_mit", [True, False])
-def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_in_mit):
+def test_dual_firmware_virtual_can(
+    monkeypatch, tmp_path, left_in_mit, make_motion_pair
+):
     """真实 SDK 编解码，仅连接两个进程内虚拟总线。"""
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
@@ -713,7 +715,7 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_in_mit):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(sdk, "create_agx_arm_config", config)
-    pair = motion.MotionPair()
+    pair = make_motion_pair()
     stop = Event()
     with ExitStack() as stack:
         peers = [

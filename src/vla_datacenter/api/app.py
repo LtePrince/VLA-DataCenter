@@ -11,7 +11,7 @@ from vla_datacenter.runtime import Runtime
 
 def create_app(*, runtime_factory: Callable[[], Runtime] = Runtime) -> FastAPI:
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    async def lifespan(_app: FastAPI):
         runtime = runtime_factory()
         try:
             yield {"runtime": runtime}

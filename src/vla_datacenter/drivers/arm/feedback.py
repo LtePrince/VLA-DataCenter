@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from vla_datacenter.configs import SDKProfile
 
-from .codec import create_parser
+from .codec import create_parser, is_standard_frame
 
 _ANGLES = {0x2A5: "joint_12", 0x2A6: "joint_34", 0x2A7: "joint_56", 0x2A9: "joint_7"}
 _FLANGE_POSE = {0x2A2, 0x2A3, 0x2A4}
@@ -68,12 +68,7 @@ def _receive(bus):
         if (
             frame.arbitration_id not in _IDS
             or not frame.is_rx
-            or frame.is_remote_frame
-            or frame.is_error_frame
-            or frame.is_extended_id
-            or frame.is_fd
-            or frame.dlc != 8
-            or len(frame.data) != 8
+            or not is_standard_frame(frame, 8)
             or not 0 <= time.time() - frame.timestamp <= _MAX_AGE
         ):
             continue
@@ -130,7 +125,7 @@ def _decode(parser, frames) -> Feedback:
 
     # 法兰位姿由三帧共同描述，按 SDK get_flange_pose 的顺序和范围整组校验。
     position_m = orientation_rad = None
-    if _FLANGE_POSE <= frames.keys():
+    if _FLANGE_POSE.issubset(frames):
         from pyAgxArm.utiles.validator import Validator
 
         xy = parser.end_pose_xy.msg

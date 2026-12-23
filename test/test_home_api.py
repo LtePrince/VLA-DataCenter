@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
 from vla_datacenter.drivers.arm import home as store
-from vla_datacenter.runtime import home
+from vla_datacenter.runtime import resources
 
 URL = "/api/collection/home"
 
@@ -127,7 +127,7 @@ def test_limits(panel, field):
 @pytest.mark.parametrize("occupied", [True, None])
 def test_locks(panel, monkeypatch, occupied):
     client, path, body = panel
-    monkeypatch.setattr(home, "observe_control_lock", lambda c: (occupied, None))
+    monkeypatch.setattr(resources, "observe_control_lock", lambda c: (occupied, None))
     assert client.post(URL, json=body).status_code == 409
     assert list(path.parent.iterdir()) == [path]
 
@@ -148,7 +148,11 @@ def test_origin_and_stale_revision(panel):
 def test_file_changed_while_checking(panel, monkeypatch):
     client, path, body = panel
     changed = path.read_bytes() + b" "
-    monkeypatch.setattr(home, "_require_idle", lambda: path.write_bytes(changed))
+    monkeypatch.setattr(
+        client.app_state["runtime"].resource_manager,
+        "require_free",
+        lambda: path.write_bytes(changed),
+    )
     assert client.post(URL, json=body).status_code == 409
     assert path.read_bytes() == changed
 

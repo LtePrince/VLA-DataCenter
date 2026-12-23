@@ -9,12 +9,13 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 REST_TOLERANCE_DEG = 1.0
+_CALIBRATION_CONFIG = ConfigDict(
+    frozen=True, strict=True, extra="forbid", allow_inf_nan=False
+)
 
 
 class Calibration(BaseModel):
-    model_config = ConfigDict(
-        frozen=True, strict=True, extra="forbid", allow_inf_nan=False
-    )
+    model_config = _CALIBRATION_CONFIG
     master_closed_deg: float = Field(ge=5)
     master_open_deg: float = Field(le=100)
     # 仅接受该次标定对应的使能/归零状态，归零位变化后必须重新核对。
@@ -92,9 +93,7 @@ class Calibration(BaseModel):
 
 
 class MasterSpring(BaseModel):
-    model_config = ConfigDict(
-        frozen=True, strict=True, extra="forbid", allow_inf_nan=False
-    )
+    model_config = _CALIBRATION_CONFIG
     command_deg: float = Field(ge=5, le=95)
     rest_deg: float = Field(ge=5, le=95)
     force_n: float = Field(gt=0, le=0.3)
@@ -103,9 +102,7 @@ class MasterSpring(BaseModel):
 class Squeeze(BaseModel):
     """右手深捏时的额外闭合行程，可独立启用带载加力。"""
 
-    model_config = ConfigDict(
-        frozen=True, strict=True, extra="forbid", allow_inf_nan=False
-    )
+    model_config = _CALIBRATION_CONFIG
     full_grip_deg: float = Field(gt=0, le=100)
     torque_pct: int | None = Field(default=None, gt=20, le=40)
     min_count: int = Field(gt=0, lt=4095)

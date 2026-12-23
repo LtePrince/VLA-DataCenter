@@ -94,7 +94,7 @@ class MotionManager:
 
     def set_home(self, angles: HomeAngles, revision: str) -> HomeSnapshot:
         with self._resources.manual_arm():
-            return apply_home(angles, revision)
+            return apply_home(angles, revision, resources=self._resources)
 
     def _check_request(self, session: str | None, confirmed: bool) -> None:
         if confirmed is not True:

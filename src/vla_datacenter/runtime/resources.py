@@ -114,8 +114,13 @@ class ResourceManager:
         if not all(arm["owned"] for arm in self.controls().values()):
             raise Conflict("无法确认本服务持有双臂控制锁")
 
+    def require_free(self) -> None:
+        for config in self.configs.values():
+            if observe_control_lock(config.channel)[0] is not False:
+                raise Conflict(f"{config.channel} 控制锁被占用或状态未知")
+
     def check_locks(self) -> None:
         if self._motion is not None:
             self.require_owned()
-        elif any(arm["held"] is not False for arm in self.controls().values()):
-            raise Conflict("双臂控制锁被占用或无法核实")
+        else:
+            self.require_free()

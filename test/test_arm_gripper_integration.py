@@ -19,7 +19,7 @@ from vla_datacenter.runtime import gripper_manager, grippers, home_gripper, moti
 
 
 @pytest.fixture
-def rig(robot, monkeypatch, tmp_path):
+def rig(robot, monkeypatch, tmp_path, make_motion_pair):
     clock = robot.clock
     for module in (motion, agx, grippers, home_gripper):
         monkeypatch.setattr(module, "time", clock)
@@ -55,7 +55,7 @@ def rig(robot, monkeypatch, tmp_path):
         return links[-1]
 
     monkeypatch.setattr(st3215, "_serial", serial)
-    pair = motion.MotionPair()
+    pair = make_motion_pair()
     try:
         yield SimpleNamespace(
             pair=pair, left=left, right=right, master=master, links=links

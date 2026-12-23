@@ -51,7 +51,7 @@ src/vla_datacenter/
     ├── base.py              DeviceDriver 协议
     ├── arm/base.py、factory.py  Arm 接口、ArmSample 与单臂工厂
     ├── arm/control.py       按 CAN 通道加锁及只读观察锁表
-    ├── arm/codec.py         按单臂驱动版本创建 SDK 解码器
+    ├── arm/codec.py         标准帧校验和 SDK 解码器创建
     ├── arm/feedback.py      被动接收 SocketCAN 并用 NERO 协议解析
     ├── arm/parameters.py    固定的 NERO 参数查询和应答解析
     ├── arm/bringup.py       单臂推流、静止检查、使能与短时持位
@@ -98,7 +98,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 ## 双臂与夹爪对象
 
-`arm_manager.left` 和 `arm_manager.right` 各自对应一个 `ArmEndpoint`，保存侧别和配置，不缓存活动连接。
+`arm_manager.left` 和 `arm_manager.right` 各自对应一个 `ArmEndpoint`，保存侧别和配置，不缓存活动连接。关节反馈和参数查询直接使用该侧配置。创建双臂运动任务时，`MotionPair` 复用运行环境注入的机械臂和夹爪管理器。HOME 写入与启动双臂任务均由 `ResourceManager` 核验通道占用。
 
 [create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂初始化、机械臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
 
@@ -130,7 +130,7 @@ def read_once(kind, builders):
 
 `GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，2080 配置中分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
 
-[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入官方 pyAgxArm，通过 [codec.py](../../src/vla_datacenter/drivers/arm/codec.py) 按每侧的 `sdk_profile` 取出驱动类的 `_Parser`，只调用协议解码。`v120` 与 `v121` 继承 `v112` 的解析器，缺少指定驱动时直接报错。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
+[feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入官方 pyAgxArm，通过 [codec.py](../../src/vla_datacenter/drivers/arm/codec.py) 按每侧的 `sdk_profile` 取出驱动类的 `_Parser`，只调用协议解码。`is_standard_frame` 统一核对帧类型、DLC 与实际载荷长度，反馈、参数查询、模式切换和独立 MIT 诊断分别检查各自的报文内容。`v120` 与 `v121` 继承 `v112` 的解析器，缺少指定驱动时直接报错。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
 
 同一接收窗口还收集法兰反馈 `0x2A2`（X、Y）、`0x2A3`（Z、Rx）和 `0x2A4`（Ry、Rz）。SDK 将位置从微米换算为米，角度从千分之一度换算为弧度。三帧均有效且未超过 150 ms 后按 SDK 的 `get_flange_pose` 顺序组装，调用 `Validator.is_pose6` 检查角度范围。任一帧缺失、过期或姿态校验失败时，两个位姿字段同时为 `null`，不影响关节角度的可用性。
 

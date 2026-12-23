@@ -6,6 +6,19 @@ from types import SimpleNamespace
 import pytest
 
 from vla_datacenter.drivers.arm import control, nero
+from vla_datacenter.runtime.arm import ArmManager
+from vla_datacenter.runtime.gripper_manager import GripperManager
+from vla_datacenter.runtime.motion import MotionPair
+from vla_datacenter.runtime.resources import ResourceManager
+
+
+@pytest.fixture
+def make_motion_pair():
+    # 在各测试安装好虚拟通道和配置后再创建管理器。
+    def create():
+        return MotionPair(arms=ArmManager(ResourceManager()), grippers=GripperManager())
+
+    return create
 
 
 class Clock:

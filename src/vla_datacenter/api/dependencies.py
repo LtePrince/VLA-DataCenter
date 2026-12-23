@@ -37,3 +37,10 @@ async def get_motion_manager(runtime: _Runtime) -> MotionManager:
 
 async def get_resource_manager(runtime: _Runtime) -> ResourceManager:
     return runtime.resource_manager
+
+
+ArmDep = Annotated[ArmManager, Depends(get_arm_manager)]
+CameraDep = Annotated[CameraManager, Depends(get_camera_manager)]
+CollectionDep = Annotated[CollectionManager, Depends(get_collection_manager)]
+MotionDep = Annotated[MotionManager, Depends(get_motion_manager)]
+ResourceDep = Annotated[ResourceManager, Depends(get_resource_manager)]

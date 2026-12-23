@@ -7,8 +7,8 @@ import pytest
 
 from vla_datacenter.configs import ArmConfig, get_arms, load_arms, sdk_profile_for
 from vla_datacenter.drivers.arm.control import control_lock
-from vla_datacenter.drivers.arm.home import HomeConflict
-from vla_datacenter.runtime import Runtime, home, joints, parameters
+from vla_datacenter.runtime import Runtime, joints, parameters
+from vla_datacenter.runtime.resources import Conflict
 
 
 def test_2080_defaults_outside_working_directory(tmp_path, monkeypatch):
@@ -95,8 +95,8 @@ def test_runtime_uses_one_snapshot_for_feedback_queries_and_locks(
     with control_lock("sim_b"):
         controls = runtime.resource_manager.controls()
         assert controls["right"]["held"] and not controls["left"]["held"]
-        with pytest.raises(HomeConflict, match="sim_b"):
-            home._require_idle()
+        with pytest.raises(Conflict, match="sim_b"):
+            runtime.resource_manager.require_free()
 
     # 磁盘改动只能在下次加载时生效，不能影响已经建立的通道和驱动映射。
     (directory / "right_arm.toml").write_text(
@@ -108,7 +108,8 @@ def test_runtime_uses_one_snapshot_for_feedback_queries_and_locks(
     monkeypatch.setattr(joints, "read_feedback", mock)
     monkeypatch.setattr(parameters, "read_parameters", mock)
     monkeypatch.setattr(parameters, "_next_query", {})
-    for fn in [joints.read_joints, parameters.query_parameters]:
+    manager = runtime.arm_manager
+    for fn in [manager.read_joints, manager.query_parameters]:
         for side in ["left", "right"]:
             with pytest.raises(RuntimeError, match="offline"):
                 fn(side)

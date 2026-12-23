@@ -1,27 +1,21 @@
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vla_datacenter.api.dependencies import (
-    get_camera_manager,
-    get_collection_manager,
-    get_motion_manager,
-    get_resource_manager,
+    CameraDep,
+    CollectionDep,
+    MotionDep,
+    ResourceDep,
 )
 from vla_datacenter.api.validation import NO_STORE, validate, validate_post
 from vla_datacenter.drivers.arm.control import ArmBusy
-from vla_datacenter.runtime.cameras import CameraManager
-from vla_datacenter.runtime.collection import CollectionManager
-from vla_datacenter.runtime.motion_manager import MotionManager
-from vla_datacenter.runtime.resources import Conflict, ResourceManager
+from vla_datacenter.runtime.resources import Conflict
 from vla_datacenter.runtime.status import collection_status
 
 router = APIRouter(prefix="/api/collection", tags=["数据采集"])
-_Cameras = Annotated[CameraManager, Depends(get_camera_manager)]
-_Collection = Annotated[CollectionManager, Depends(get_collection_manager)]
-_Motion = Annotated[MotionManager, Depends(get_motion_manager)]
 Action = Literal[
     "start",
     "stop",
@@ -52,10 +46,10 @@ class Command(BaseModel):
 def state(
     request: Request,
     response: Response,
-    collection: _Collection,
-    motion: _Motion,
-    cameras: _Cameras,
-    resources: Annotated[ResourceManager, Depends(get_resource_manager)],
+    collection: CollectionDep,
+    motion: MotionDep,
+    cameras: CameraDep,
+    resources: ResourceDep,
 ):
     """sdk_auto_motion_mode 为双臂采集连接共用的 SDK 配置，查询不连接设备。"""
     validate(request)
@@ -73,9 +67,9 @@ def submit(
     action: Action,
     body: Command,
     response: Response,
-    collection: _Collection,
-    motion: _Motion,
-    cameras: _Cameras,
+    collection: CollectionDep,
+    motion: MotionDep,
+    cameras: CameraDep,
 ):
     response.headers.update(NO_STORE)
     try:
@@ -112,7 +106,7 @@ def submit(
 
 @router.get("/cameras/{camera}", summary="查看已开启的相机预览")
 def preview(
-    camera: Literal["wrist", "gemini", "depth"], request: Request, cameras: _Cameras
+    camera: Literal["wrist", "gemini", "depth"], request: Request, cameras: CameraDep
 ):
     validate(request)
     if not cameras.status()["gemini" if camera == "depth" else camera]:

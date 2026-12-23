@@ -81,6 +81,13 @@ class _GuardedSender:
         self._bus.shutdown()
 
 
+def _joint_limits(limits, joint: int) -> tuple[float, float]:
+    """反馈和目标都使用 SDK 限位与现场限位的交集，单位为弧度。"""
+    lo, hi = limits[f"joint{joint}"]
+    lower, upper = LIMITS_DEG[joint - 1]
+    return max(lo, math.radians(lower)), min(hi, math.radians(upper))
+
+
 def _drift(a: ArmSample, b: ArmSample) -> float:
     return max(abs(x - y) for x, y in zip(a.angles, b.angles, strict=True))
 
@@ -208,9 +215,7 @@ class NeroArm:
             if flags not in (0, 0x40):
                 raise ArmNotReady(f"关节 {j} 驱动器报告故障")
             enabled.append(flags == 0x40)
-            lo, hi = limits[f"joint{j}"]
-            lo = max(lo, math.radians(LIMITS_DEG[j - 1][0]))
-            hi = min(hi, math.radians(LIMITS_DEG[j - 1][1]))
+            lo, hi = _joint_limits(limits, j)
             if not math.isfinite(angle) or not lo <= angle <= hi:
                 raise ArmNotReady(f"关节 {j} 角度无效或越界")
         sample = ArmSample(
@@ -291,9 +296,7 @@ class NeroArm:
         if len(target) != 7:
             raise ArmNotReady("需要七个关节目标")
         for j, angle in enumerate(target, 1):
-            lo, hi = limits[f"joint{j}"]
-            lo = max(lo, math.radians(LIMITS_DEG[j - 1][0]))
-            hi = min(hi, math.radians(LIMITS_DEG[j - 1][1]))
+            lo, hi = _joint_limits(limits, j)
             if (
                 not math.isfinite(angle)
                 or not lo + margin - 1e-12 <= angle <= hi - margin + 1e-12

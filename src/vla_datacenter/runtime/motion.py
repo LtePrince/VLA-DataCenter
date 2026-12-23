@@ -23,7 +23,6 @@ from vla_datacenter.runtime.home_gripper import HomeGripper
 from vla_datacenter.runtime.joints import ALIGNMENT_HINT, aligned
 from vla_datacenter.runtime.joints import MATCH_RAD as _MATCH
 from vla_datacenter.runtime.joints import max_joint_distance as _distance
-from vla_datacenter.runtime.resources import ResourceManager
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
@@ -84,14 +83,9 @@ class MotionPair:
     # 两侧采集连接共用同一策略，模式仅由操作员显式切换。
     SDK_AUTO_MOTION_MODE: Final = False
 
-    def __init__(
-        self,
-        *,
-        arms: ArmManager | None = None,
-        grippers: GripperManager | None = None,
-    ):
-        self._arm_manager = arms if arms is not None else ArmManager(ResourceManager())
-        self._gripper_manager = grippers if grippers is not None else GripperManager()
+    def __init__(self, *, arms: ArmManager, grippers: GripperManager):
+        self._arm_manager = arms
+        self._gripper_manager = grippers
         self._lock = RLock()
         self._stack = ExitStack()
         self._arms: dict[Side, Arm] = {}

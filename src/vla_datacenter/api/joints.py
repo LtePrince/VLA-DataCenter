@@ -1,14 +1,12 @@
 from dataclasses import dataclass
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 
-from vla_datacenter.api.dependencies import get_arm_manager
+from vla_datacenter.api.dependencies import ArmDep
 from vla_datacenter.api.validation import NO_STORE, validate_origin
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.parameters import ParameterUnavailable
-from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.arm_mode import mode_issue
 from vla_datacenter.runtime.joints import JointSnapshot
 from vla_datacenter.runtime.parameters import ParameterSnapshot, QueryBusy
@@ -31,7 +29,7 @@ class JointStatus(JointSnapshot):
 def joints(
     side: Side,
     response: Response,
-    arms: Annotated[ArmManager, Depends(get_arm_manager)],
+    arms: ArmDep,
 ) -> JointStatus:
     """被动读取关节角度、速度、估算力矩、使能、电机诊断和控制器状态。
 
@@ -68,7 +66,7 @@ def parameters(
     side: Side,
     request: Request,
     response: Response,
-    arms: Annotated[ArmManager, Depends(get_arm_manager)],
+    arms: ArmDep,
 ) -> ParameterSnapshot:
     """发送固定的 NERO 参数查询帧，不申请控制权，不配置设备。
 

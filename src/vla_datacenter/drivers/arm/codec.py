@@ -1,8 +1,19 @@
-"""按单臂配置创建独立的 CAN 反馈解析器，不建立设备连接。"""
+"""检查 NERO 标准数据帧并按单臂配置创建独立解析器。"""
 
 from typing import get_args
 
 from vla_datacenter.configs import SDKProfile
+
+
+def is_standard_frame(frame, length: int) -> bool:
+    """校验经典 CAN 数据帧格式和载荷长度。方向、ID 和时效由各协议检查。"""
+    return (
+        not frame.is_extended_id
+        and not frame.is_remote_frame
+        and not frame.is_error_frame
+        and not frame.is_fd
+        and frame.dlc == len(frame.data) == length
+    )
 
 
 def create_parser(sdk_profile: SDKProfile):

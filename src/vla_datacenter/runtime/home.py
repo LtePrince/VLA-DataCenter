@@ -1,7 +1,5 @@
 """HOME 配置读写流程，仅校验设备闲置条件，不触发运动。"""
 
-from vla_datacenter.configs import get_arms
-from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.home import (
     HomeAngles,
     HomeConflict,
@@ -10,16 +8,11 @@ from vla_datacenter.drivers.arm.home import (
     read_home,
     save_home,
 )
+from vla_datacenter.runtime.resources import ResourceManager
 
 
 class HomeUnavailable(RuntimeError):
     """本机 HOME 文件不可用。"""
-
-
-def _require_idle() -> None:
-    for arm in get_arms().values():
-        if observe_control_lock(arm.channel)[0] is not False:
-            raise HomeConflict(f"{arm.channel} 控制锁被占用或状态未知")
 
 
 def get_home() -> HomeSnapshot:
@@ -29,7 +22,9 @@ def get_home() -> HomeSnapshot:
         raise HomeUnavailable("本机 HOME 文件不可读或内容无效") from exc
 
 
-def apply_home(angles: HomeAngles, revision: str) -> HomeSnapshot:
+def apply_home(
+    angles: HomeAngles, revision: str, *, resources: ResourceManager
+) -> HomeSnapshot:
     try:
         with edit_home():
             snapshot = get_home()
@@ -41,7 +36,7 @@ def apply_home(angles: HomeAngles, revision: str) -> HomeSnapshot:
                 and current.via_deg == angles.via_deg
             ):
                 return snapshot
-            _require_idle()
+            resources.require_free()
             return save_home(angles, revision)
     except (OSError, ValueError) as exc:
         raise HomeUnavailable("保存 HOME 失败，请刷新并检查配置") from exc

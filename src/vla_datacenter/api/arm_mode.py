@@ -1,14 +1,11 @@
-from typing import Annotated
-
 from fastapi import APIRouter, Depends, HTTPException, Response
 
-from vla_datacenter.api.dependencies import get_arm_manager
+from vla_datacenter.api.dependencies import ArmDep
 from vla_datacenter.api.validation import NO_STORE, validate_post
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.base import ArmNotReady
 from vla_datacenter.drivers.arm.control import ArmBusy
-from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
-from vla_datacenter.runtime.arm import ArmInitialization, ArmManager
+from vla_datacenter.runtime.arm import ArmInitialization
 from vla_datacenter.runtime.arm_mode import ModeChange
 from vla_datacenter.runtime.resources import Conflict
 
@@ -24,7 +21,7 @@ def initialize_arm(
     side: Side,
     body: ArmInitialization,
     response: Response,
-    arms: Annotated[ArmManager, Depends(get_arm_manager)],
+    arms: ArmDep,
 ):
     """核验反馈，按需使能并执行一秒 MIT 原位保持。结束时停止发送并释放锁。"""
     response.headers.update(NO_STORE)
@@ -53,7 +50,7 @@ def switch_mode(
     side: Side,
     body: ModeChange,
     response: Response,
-    arms: Annotated[ArmManager, Depends(get_arm_manager)],
+    arms: ArmDep,
 ):
     """速度百分比随模式一同下发。仅在收到新的控制来源与运动模式反馈后返回成功。"""
     response.headers.update(NO_STORE)
@@ -61,7 +58,7 @@ def switch_mode(
         arms.switch_mode(side, body)
     except (Conflict, ArmBusy, ArmNotReady) as exc:
         raise HTTPException(409, str(exc), headers=NO_STORE) from exc
-    except (FeedbackUnavailable, RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError) as exc:
         raise HTTPException(
             503, "切换结果未确认，请检查设备反馈", headers=NO_STORE
         ) from exc

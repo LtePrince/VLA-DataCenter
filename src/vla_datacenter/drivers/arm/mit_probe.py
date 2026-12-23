@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .base import ArmNotReady
+from .codec import is_standard_frame
 from .nero import NeroArm
 
 _MODE = bytes.fromhex("01 06 32 ad 00 00 00 00")
@@ -47,13 +48,8 @@ class _ProbeBus:
 
     def send(self, msg, timeout=None):
         payload = bytes(msg.data)
-        if (
-            self.allowed != (msg.arbitration_id, payload)
-            or msg.is_extended_id
-            or msg.is_remote_frame
-            or msg.is_error_frame
-            or msg.is_fd
-            or msg.dlc != len(payload)
+        if self.allowed != (msg.arbitration_id, payload) or not is_standard_frame(
+            msg, len(payload)
         ):
             raise ArmNotReady("拒绝意外或重复的 CAN 报文")
         self.allowed = None
@@ -85,15 +81,7 @@ class NeroMITProbe(NeroArm):
         frames = deque(maxlen=128)
 
         def observe(msg):
-            if (
-                msg.arbitration_id == 0x2A1
-                and msg.is_rx
-                and not msg.is_extended_id
-                and not msg.is_remote_frame
-                and not msg.is_error_frame
-                and not msg.is_fd
-                and msg.dlc == len(msg.data) == 8
-            ):
+            if msg.arbitration_id == 0x2A1 and msg.is_rx and is_standard_frame(msg, 8):
                 frames.append((msg.timestamp, bytes(msg.data)))
 
         robot._ctx.register_parser_packet_fun(observe)

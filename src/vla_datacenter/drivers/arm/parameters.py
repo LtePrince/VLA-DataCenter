@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from vla_datacenter.configs import SDKProfile
 
-from .codec import create_parser
+from .codec import create_parser, is_standard_frame
 
 _AXES = range(1, 8)
 # (应答 ID, 轴号) -> (查询 ID, 固定载荷)。0x477 同时支持写入，严格限定为
@@ -56,15 +56,7 @@ def _collect(bus, pending, replies, deadline):
         frame = bus.recv(timeout=remaining)
         if frame is None:
             break
-        if (
-            not frame.is_rx
-            or frame.is_remote_frame
-            or frame.is_error_frame
-            or frame.is_extended_id
-            or frame.is_fd
-            or frame.dlc != 8
-            or len(frame.data) != 8
-        ):
+        if not frame.is_rx or not is_standard_frame(frame, 8):
             continue
         identifier = frame.arbitration_id
         axis = frame.data[0] if identifier in (0x473, 0x47C) else None

@@ -4,7 +4,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from vla_datacenter.configs import ArmConfig, Side, get_arms
+from vla_datacenter.configs import ArmConfig, Side
 from vla_datacenter.drivers.arm.control import observe_control_lock
 from vla_datacenter.drivers.arm.feedback import Feedback, read_feedback
 
@@ -36,9 +36,7 @@ class JointSnapshot(Feedback):
         )
 
 
-def read_joints(side: Side, *, config: ArmConfig | None = None) -> JointSnapshot:
-    if config is None:
-        config = get_arms()[side]
+def read_joints(side: Side, *, config: ArmConfig) -> JointSnapshot:
     channel = config.channel
     lock_held, lock_pid = observe_control_lock(channel)
     feedback = read_feedback(channel, config.sdk_profile)

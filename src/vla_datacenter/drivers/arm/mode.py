@@ -6,7 +6,7 @@ from collections.abc import Callable
 from vla_datacenter.configs import ArmConfig
 
 from .base import ArmNotReady
-from .codec import create_parser
+from .codec import create_parser, is_standard_frame
 
 _SOURCES = {"CAN_CTRL": 0x01, "ETHERNET_CONTROL_MODE": 0x03}
 _MODES = {"MOVE_J": (0x01, 0x00), "MOVE_MIT": (0x06, 0xAD)}
@@ -14,22 +14,12 @@ _WINDOW = 0.150
 _MAX_GAP = 0.050
 
 
-def _standard(frame, length: int) -> bool:
-    return (
-        not frame.is_extended_id
-        and not frame.is_remote_frame
-        and not frame.is_error_frame
-        and not frame.is_fd
-        and frame.dlc == len(frame.data) == length
-    )
-
-
 def _pack(parser, message, identifier: int, expected: bytes):
     frame = parser.pack(message)
     if (
         frame is None
         or frame.arbitration_id != identifier
-        or not _standard(frame, len(expected))
+        or not is_standard_frame(frame, len(expected))
         or frame.data != expected
     ):
         raise ArmNotReady("SDK 控制指令编码异常，已取消发送")
@@ -49,7 +39,7 @@ def _verify_firmware(bus, request, expected: str):
             continue
         if (
             not frame.is_rx
-            or not _standard(frame, 8)
+            or not is_standard_frame(frame, 8)
             or not queried < frame.timestamp <= time.time()
             or time.time() - frame.timestamp > _WINDOW
         ):
@@ -76,7 +66,7 @@ def _confirm(bus, sent: float, source: int, mode: int):
         ts = frame.timestamp
         if (
             not frame.is_rx
-            or not _standard(frame, 8)
+            or not is_standard_frame(frame, 8)
             or not 0 <= time.time() - ts <= _MAX_GAP
             or (last is not None and not 0 < ts - last <= _MAX_GAP)
         ):
