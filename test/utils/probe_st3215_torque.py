@@ -5,6 +5,7 @@ import sys
 import time
 
 from vla_datacenter.configs.gripper import load_gripper_config
+from vla_datacenter.types.st3215 import Register, TorqueSwitch
 from vla_datacenter.utils.communication import SerialConfig, SerialLink
 from vla_datacenter.utils.protocol import ST3215Protocol
 
@@ -18,9 +19,10 @@ def set_torque(protocol: ST3215Protocol, servo_id: int, *, enable: bool) -> None
 
     if word(3) != 2825 or data[5] != servo_id or data[8] != 1:
         raise RuntimeError("型号、ID 或写应答级别不符")
-    target = 1 if enable else 0
+    target = TorqueSwitch.ENABLE if enable else TorqueSwitch.DISABLE
+    address = Register.TORQUE_ENABLE
     print(
-        f"ID {servo_id}，RAM 40={data[40]}，目标 {word(42)}，"
+        f"ID {servo_id}，RAM {address}={data[address]}，目标 {word(42)}，"
         f"实测 {word(56)}，反馈目标 {word(67)}，限矩 {word(48) / 10:g}%"
     )
     if enable:
@@ -32,14 +34,14 @@ def set_torque(protocol: ST3215Protocol, servo_id: int, *, enable: bool) -> None
         if not 0 < word(48) <= 200 or word(60) or (word(69) & 0x7FFF) > 4:
             raise RuntimeError("未确认空载或运行限矩超过 20%，未使能")
 
-    print(f"向 RAM 40 写入 {target}，退出后不自动切换状态。", flush=True)
-    protocol.write_registers(servo_id, 40, bytes((target,)))
+    print(f"向 RAM {address} 写入 {target}，退出后不自动切换状态。", flush=True)
+    protocol.write_registers(servo_id, address, bytes((target,)))
     # 使能位可能滞后一帧。只回读，不重发写指令。
     samples = []
     for _ in range(3):
         time.sleep(0.003)
-        samples.append(protocol.read_registers(servo_id, 40, 1)[0])
-    print(f"RAM 40 回读 {samples}")
+        samples.append(protocol.read_registers(servo_id, address, 1)[0])
+    print(f"RAM {address} 回读 {samples}")
     if samples[-2:] != [target, target]:
         raise RuntimeError("连续两次回读未确认目标状态")
 

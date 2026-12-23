@@ -3,12 +3,13 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import probe_left_mit
 import pytest
 
 from vla_datacenter.drivers.arm import ArmNotReady
 from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.drivers.arm.mit_probe import ModeReport, _ProbeBus
+
+from .. import probe_left_mit
 
 
 def test_probe_requires_explicit_execution(robot):

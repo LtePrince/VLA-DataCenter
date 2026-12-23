@@ -5,10 +5,11 @@ import time
 from contextlib import ExitStack
 
 import pytest
-from test_nero_virtual import _CHANNEL
-from test_nero_virtual import virtual_sdk as virtual_sdk
 
 from vla_datacenter.drivers.arm.nero import NeroArm
+
+from ..arm.test_nero_virtual import _CHANNEL
+from ..arm.test_nero_virtual import virtual_sdk as virtual_sdk
 
 
 def test_right_gripper_v111_shared_virtual_can(virtual_sdk):

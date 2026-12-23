@@ -3,16 +3,13 @@
   "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5AB0179833-if00",
   "servo_id": 1,
   "manage_follower": true,
-  "position_enables_torque": true,
-  "fast_follow": true,
   "open_on_start": true,
-  "grip_on_contact": true,
-  "squeeze": {
-    "full_grip_deg": 19.5,
-    "torque_pct": 40,
-    "min_count": 1931,
-    "pressure_min_count": 1780,
-    "max_contact_lead_mm": 35.0
+  "speed": 200,
+  "acceleration": 10,
+  "trigger": {
+    "press_deg": 19.5,
+    "release_deg": 24.26,
+    "release_delay_s": 3.0
   },
   "master_spring": {
     "command_deg": 63.985,
@@ -24,7 +21,6 @@
     "master_min_deg": 4.1,
     "master_open_deg": 100.0,
     "master_homed": false,
-    "master_travel_offset_mm": 25.0,
     "closed_count": 1921,
     "open_count": 2722,
     "open_mm": 179.0,

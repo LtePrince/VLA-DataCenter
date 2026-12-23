@@ -182,10 +182,10 @@ def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
 def test_explicit_left_mit_only_sends_one_mode_request(
     virtual_sdk, monkeypatch, capsys, accept_mit
 ):
-    import probe_left_mit
-
     from vla_datacenter.configs import ArmConfig
     from vla_datacenter.runtime import arm
+
+    from .. import probe_left_mit
 
     sdk, can, virtual_bus = virtual_sdk
     cfg = ArmConfig(_CHANNEL, "1.23")

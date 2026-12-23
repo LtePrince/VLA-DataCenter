@@ -6,16 +6,17 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 
 import pytest
-from test_nero_virtual import _controller
 
 from vla_datacenter.configs import ArmConfig, get_arms
 from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control, nero
 from vla_datacenter.drivers.arm.home import LIMITS_DEG
 from vla_datacenter.runtime import gripper_manager, motion, resources
 from vla_datacenter.runtime.arm import ArmManager
+
+from ..arm.test_nero_virtual import _controller
 
 CHANNELS = {side: arm.channel for side, arm in get_arms().items()}
 GOAL = [7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -543,7 +544,11 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
     stop = Event()
     pair.home(GOAL, VIA, stop, resume_shadow=True)
     assert not pair.ready and pair.gripper_snapshot is None
-    assert device.method_calls == [call.pause_for_home(), call.resume_after_home()]
+    assert device.method_calls == [
+        call.drain(ANY),
+        call.pause_for_home(),
+        call.resume_after_home(),
+    ]
     for a, b in zip(opening_steps, opening_steps[1:]):
         assert b == (a[0] + 7, a[1] + 7)
     pair._restore_hold.assert_called_once()
@@ -600,7 +605,11 @@ def test_shadow_home_rechecks_after_gripper_release(rig, gripper, fault, message
     device.pause_for_home.side_effect = interrupt
     with pytest.raises(RuntimeError, match=message):
         pair.home(GOAL, VIA, stop, resume_shadow=True)
-    assert device.method_calls == [call.pause_for_home(), call.close()]
+    assert device.method_calls == [
+        call.drain(ANY),
+        call.pause_for_home(),
+        call.close(release=False),
+    ]
     assert not pair.ready and pair.gripper_snapshot is None
     with pytest.raises(ArmNotReady):
         pair.step()

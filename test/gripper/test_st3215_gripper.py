@@ -279,20 +279,113 @@ def test_switch_clears_state_on_io_failure(gripper, switch, read_count):
 
 
 @pytest.mark.parametrize(("opening", "goal"), [(0.0, 1921), (0.5, 2322), (1.0, 2722)])
-def test_move_reads_mode_and_refreshes_feedback_without_waiting(
+def test_move_uses_calibration_and_allows_exactly_five_percent(
     gripper, sample, opening, goal
 ):
     servo = gripper._servo
-    after = replace(sample, goal=goal, goal_speed=100, acceleration=5)
+    after = replace(sample, goal=goal, position=goal, speed=0, moving=False, load=50)
     servo.read.side_effect = [sample, after]
-    assert gripper.move(opening) is None
+    assert gripper.move(opening) is True
     assert servo.mock_calls == [
         call.read(),
         call.move(goal, 100, 5, mode=sample.mode),
         call.read(),
     ]
     assert replace(gripper.state, opening=None) == after
-    assert gripper.state.opening == pytest.approx(1 / 3)
+    assert gripper.state.opening == pytest.approx(opening, abs=1 / 801)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_move_disables_on_load_after_delayed_start(gripper, sample, reverse):
+    servo = gripper._servo
+    start = replace(sample, goal=1921, load=0, moving=False, speed=0)
+    moving = replace(start, position=2100, load=50, moving=True, speed=-100)
+    contact = replace(start, position=1930, load=51, load_reverse=reverse)
+    servo.read.side_effect = [
+        start,
+        start,
+        moving,
+        contact,
+        replace(contact, enabled=False),
+    ]
+    assert gripper.move(0.0) is False
+    assert servo.mock_calls == [
+        call.read(),
+        call.move(1921, 100, 5, mode=sample.mode),
+        call.read(),
+        call.read(),
+        call.read(),
+        call.disable(),
+        call.read(),
+    ]
+    assert gripper.state.enabled is False
+
+
+def test_move_checks_load_even_on_arrival(gripper, sample):
+    servo = gripper._servo
+    contact = replace(sample, position=2722, goal=2722, moving=False, speed=0, load=51)
+    servo.read.side_effect = [sample, contact, replace(contact, enabled=False)]
+    assert gripper.move(1.0) is False
+    servo.disable.assert_called_once_with()
+    assert not gripper.state.enabled
+
+
+def test_move_raises_when_overload_disable_is_unconfirmed(gripper, sample):
+    servo = gripper._servo
+    contact = replace(sample, goal=1921, load=51, enabled=True)
+    servo.read.side_effect = [sample, contact, contact, contact]
+    with pytest.raises(RuntimeError, match="失能"):
+        gripper.move(0.0)
+    servo.disable.assert_called_once_with()
+    assert gripper.state.enabled
+
+
+def test_move_waits_for_settled_position_without_resending(gripper, sample):
+    servo = gripper._servo
+    near = replace(sample, goal=2722, position=2719, speed=0, moving=False, load=20)
+    servo.read.side_effect = [
+        sample,
+        replace(near, position=2718),
+        replace(near, moving=True),
+        replace(near, speed=1),
+        near,
+    ]
+    assert gripper.move(1.0) is True
+    servo.move.assert_called_once_with(2722, 100, 5, mode=sample.mode)
+    servo.disable.assert_not_called()
+    assert servo.read.call_count == 5
+    assert gripper.state.position == 2719
+
+
+def test_reset_after_grip_opens_then_initializes_once(gripper, sample):
+    servo = gripper._servo
+    held = replace(sample, position=1733, goal=1700, load=200, speed=0, moving=False)
+    opened = replace(
+        sample,
+        position=2722,
+        goal=2722,
+        speed=0,
+        moving=False,
+        load=0,
+        goal_speed=100,
+        acceleration=5,
+        torque=300,
+    )
+    servo.read.side_effect = [sample, held, opened, opened, replace(opened, torque=200)]
+    gripper.grip()
+    gripper.reset()
+    assert servo.mock_calls == [
+        call.read(),
+        call.move(1700, 100, 5, mode=sample.mode),
+        call.read(),
+        call.move(2722, 100, 5, mode=sample.mode),
+        call.read(),
+        call.read(),
+        call.set_torque_limit(200),
+        call.read(),
+    ]
+    assert gripper.state.opening == 1.0
+    assert gripper.state.torque == 200
 
 
 def test_move_reuses_snapshot_with_reversed_calibration(gripper, config, sample):
@@ -301,43 +394,44 @@ def test_move_reuses_snapshot_with_reversed_calibration(gripper, config, sample)
     servo = gripper._servo
     servo.read.side_effect = [
         sample,
-        replace(sample, goal=2522, goal_speed=450, acceleration=9),
+        replace(sample, goal=2522, position=2522, load=0, speed=0, moving=False),
     ]
     gripper.read()
-    gripper.move(0.25)
+    assert gripper.move(0.25) is True
     assert servo.mock_calls == [
         call.read(),
         call.move(2522, 450, 9, mode=sample.mode),
         call.read(),
     ]
-    assert gripper.state.opening == pytest.approx(2 / 3)
+    assert gripper.state.opening == pytest.approx(0.25, abs=1 / 801)
 
 
-def test_move_closed_keeps_target_when_contact_stops_motion(config):
-    """模拟薄物体让夹爪停在全闭点前 4 格，检查实际下发的寄存器。"""
+def test_grip_keeps_target_when_contact_stops_motion(config):
+    """重现左爪在 1733 格、负载 20% 时维持 1700 格夹持目标的反馈。"""
     with patch("vla_datacenter.drivers.gripper.st3215servo.ST3215Protocol") as protocol:
         gripper = ST3215Gripper("sim", 7, config)
         registers = bytearray(71)
         registers[40] = 1
         registers[48:50] = (200).to_bytes(2, "little")
-        registers[56:58] = (1925).to_bytes(2, "little")
+        registers[56:58] = (1733).to_bytes(2, "little")
         before = bytes(registers[3:])
-        registers[42:44] = (1921).to_bytes(2, "little")
-        registers[60] = 80
+        registers[42:44] = (1700).to_bytes(2, "little")
+        registers[60] = 200
         bus = protocol.return_value
         bus.read_registers.side_effect = [before, bytes(registers[3:])]
 
-        gripper.move(0.0)
+        gripper.grip()
 
     assert bus.mock_calls == [
         call.read_registers(7, 3, 68),
-        call.write_registers(7, 41, bytes.fromhex("05 81 07 00 00 64 00")),
+        call.write_registers(7, 41, bytes.fromhex("05 a4 06 00 00 64 00")),
         call.read_registers(7, 3, 68),
     ]
     assert gripper.state.enabled and not gripper.state.moving
-    assert gripper.state.goal == 1921
-    assert gripper.state.opening == pytest.approx(4 / 801)
-    assert gripper.state.load == 80
+    assert gripper.state.goal == 1700
+    assert gripper.state.position == 1733
+    assert gripper.state.load == 200
+    assert config.closed_count == 1921
 
 
 @pytest.mark.parametrize("opening", [-0.01, 1.01, float("nan")])

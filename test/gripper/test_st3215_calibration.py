@@ -1,0 +1,173 @@
+"""用机械限位和延迟反馈模拟空爪自动标定。"""
+
+from dataclasses import replace
+from itertools import count
+from unittest.mock import patch
+
+import pytest
+
+from vla_datacenter.configs.st3215gripper import ST3215GripperConfig
+from vla_datacenter.drivers.gripper import st3215gripper as driver
+from vla_datacenter.drivers.gripper.base import ServoState
+
+
+class SimServo:
+    lower, upper = 1921, 2722
+    stall_open = False
+
+    def __init__(self):
+        self.state = ServoState(
+            position=2200,
+            goal=2200,
+            feedback_goal=2200,
+            moving=False,
+            load=0,
+            enabled=True,
+            torque=250,
+            goal_speed=350,
+            acceleration=12,
+            low=0,
+            high=4095,
+            offset=0,
+            voltage=12,
+            temperature=30,
+        )
+        self.pending = []
+
+    def read(self):
+        return self.pending.pop(0) if self.pending else self.state
+
+    def move(self, position, speed, acceleration, *, mode):
+        old = self.state
+        assert 0 < abs(position - old.position) <= 16
+        assert 0 < old.torque <= 100
+        assert 0 < speed <= 100 and 0 < acceleration <= 5
+        command = replace(
+            old,
+            goal=position,
+            feedback_goal=position,
+            enabled=True,
+            goal_speed=speed,
+            acceleration=acceleration,
+        )
+        self.pending = [old]  # 首帧仍是上一条指令的反馈
+        if old.position == 2200:
+            # 起步时短暂带载，中间断一帧，不能累计成连续三帧接触。
+            peak = replace(command, load=old.torque)
+            self.pending.extend([peak, peak, command, peak])
+        if self.stall_open and position > old.position:
+            self.state = replace(command, load=0)
+            return
+        actual = max(self.lower, min(position, self.upper))
+        self.state = replace(
+            command,
+            position=actual,
+            load=old.torque if actual != position else 0,
+            load_reverse=position > actual,
+        )
+
+    def disable(self):
+        self.pending.clear()
+        self.state = replace(self.state, enabled=False, load=0)
+
+    def set_torque_limit(self, limit):
+        self.state = replace(self.state, torque=limit)
+
+    def set_speed(self, speed):
+        self.state = replace(self.state, goal_speed=speed)
+
+    def set_acceleration(self, acceleration):
+        self.state = replace(self.state, acceleration=acceleration)
+
+
+@pytest.fixture
+def rig():
+    servo = SimServo()
+    config = ST3215GripperConfig(1900, 2750, 200, 8, 180)
+    with (
+        patch.object(driver, "ST3215Servo", return_value=servo),
+        patch.object(driver, "time") as clock,
+    ):
+        clock.monotonic.side_effect = count(0, 0.01).__next__
+        yield driver.ST3215Gripper("sim", 1, config), config, servo
+
+
+def assert_restored(servo):
+    state = servo.state
+    assert not state.enabled
+    assert (state.goal_speed, state.acceleration, state.torque) == (350, 12, 250)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_calibrate_finds_both_stops(rig, reverse):
+    gripper, config, servo = rig
+    closed, opened = servo.lower, servo.upper
+    if reverse:
+        config.closed_count, config.open_count = config.open_count, config.closed_count
+        closed, opened = opened, closed
+    expected = replace(config, closed_count=closed, open_count=opened)
+    assert gripper.calibrate() == (closed, opened)
+    assert config == expected
+    assert gripper.state.opening == 1.0
+    assert_restored(servo)
+
+
+@pytest.mark.parametrize("stall, error", [(False, RuntimeError), (True, TimeoutError)])
+def test_calibrate_preserves_config_on_short_travel_or_open_timeout(rig, stall, error):
+    gripper, config, servo = rig
+    before = replace(config)
+    servo.upper = servo.lower + 599
+    servo.stall_open = stall
+    with pytest.raises(error):
+        gripper.calibrate()
+    assert servo.state.position == (servo.lower if stall else servo.upper)
+    assert servo.state.goal > servo.state.position
+    assert config == before
+    assert_restored(servo)
+
+
+def test_calibrate_starting_at_closed_stop(rig):
+    gripper, config, servo = rig
+    servo.state = replace(servo.state, position=servo.lower, enabled=False)
+    config.torque_limit = 80
+    assert gripper.calibrate() == (servo.lower, servo.upper)
+    assert config.torque_limit == 80
+    assert_restored(servo)
+
+
+def test_calibrate_rejects_unloaded_software_limit(rig):
+    gripper, config, servo = rig
+    before = replace(config)
+    servo.state = replace(servo.state, low=2000)
+    with pytest.raises(RuntimeError, match="搜索边界"):
+        gripper.calibrate()
+    assert servo.state.position == 2000
+    assert config == before
+    assert_restored(servo)
+
+
+def test_calibrate_disables_on_lost_motion_reply(rig):
+    gripper, config, servo = rig
+    before = replace(config)
+    move = servo.move
+
+    def lost_reply(*args, **kwargs):
+        move(*args, **kwargs)
+        raise TimeoutError("运动应答超时")
+
+    with patch.object(servo, "move", side_effect=lost_reply) as command:
+        with pytest.raises(TimeoutError, match="运动应答超时"):
+            gripper.calibrate()
+    command.assert_called_once()
+    assert config == before
+    assert_restored(servo)
+
+
+def test_calibrate_only_commits_after_restoration(rig):
+    gripper, config, servo = rig
+    before = replace(config)
+    with patch.object(servo, "set_speed"):
+        with pytest.raises(RuntimeError, match="恢复运动参数"):
+            gripper.calibrate()
+    assert not servo.state.enabled
+    assert config == before

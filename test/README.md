@@ -1,14 +1,34 @@
-# 机械臂反馈、控制权与原位保持测试
+# VLA-DataCenter 离线测试与机械臂现场检查
 
 ## 离线验证
 
-从 VLA-DataCenter 根目录执行。
+从 VLA-DataCenter 根目录运行 `uv run pytest -q -rs` 执行全部离线测试。也可以按目录运行，例如 `uv run pytest -q test/gripper/`。
+
+| 目录 | 覆盖范围 |
+| --- | --- |
+| [arm/](arm/) | 机械臂配置、控制锁、初始化、模式切换与虚拟 CAN |
+| [gripper/](gripper/) | 夹爪驱动、标定、右爪触发与左爪执行 |
+| [cameras/](cameras/) | 相机工厂、预览与采集 |
+| [interfaces/](interfaces/) | CLI 和 HTTP 接口 |
+| [runtime/](runtime/) | 运行环境、采集会话、双臂运动与夹爪联调 |
+| [utils/](utils/) | 串口链路与 ST3215 通信协议 |
+
+### 串口链路与协议
+
+两组测试均使用模拟串口，无需接入夹爪。链路测试检查配置、连接生命周期、短写、分段读取的总时限和事务互斥。协议测试使用固定报文检查编解码、回显、校验失败和丢应答。
 
 ```sh
-uv run pytest -q test/test_cli.py test/test_arm_control.py test/test_arm_hold.py
-uv run pytest -q -rs test/test_nero_virtual.py
-uv run pytest -q -rs test/test_joint_api.py
-uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
+uv run pytest -q test/utils/test_serial_link.py
+uv run pytest -q test/utils/test_st3215_protocol.py
+```
+
+### 机械臂与采集流程
+
+```sh
+uv run pytest -q test/interfaces/test_cli.py test/arm/test_arm_control.py test/arm/test_arm_hold.py
+uv run pytest -q -rs test/arm/test_nero_virtual.py
+uv run pytest -q -rs test/interfaces/test_joint_api.py
+uv run pytest -q -rs test/interfaces/test_parameter_api.py test/arm/test_parameter_driver.py
 ```
 
 第一组验证左右臂配置选择、命令参数互斥、锁冲突、无运动指令检查、七轴目标冻结、故障中断和资源释放。第二组依赖 [项目指定的官方 SDK](../README.md#机械臂依赖)，用 python-can 的 VirtualBus 模拟不同版本的 NERO 控制器，检查各版本的驱动选择、固件应答、模式和七轴实际编码，并模拟发送队列满、网络断开时的停发保护。没有连接物理 CAN。
@@ -17,23 +37,48 @@ uv run pytest -q -rs test/test_parameter_api.py test/test_parameter_driver.py
 
 第四组检查手动读取的路由、按臂限频、控制锁独立性和异常恢复。模拟总线逐字节比对 16 帧与 SDK 打包的查询帧，验证参数单位、时间戳、缺帧、过期帧、超时及套接字关闭。
 
-[运行环境测试](test_runtime.py) 验证 Runtime 实例及其生命周期。[机械臂管理器测试](test_arm_manager.py) 验证左右臂的配置和访问。[夹爪管理器测试](test_gripper_manager.py) 验证配置异常、状态可见性和反馈快照时效。
+[运行环境测试](runtime/test_runtime.py) 验证 Runtime 实例及其生命周期。[机械臂管理器测试](arm/test_arm_manager.py) 验证左右臂的配置和访问。[夹爪管理器测试](gripper/test_gripper_manager.py) 验证配置异常、状态可见性和反馈快照时效。
 
 ```sh
-uv run pytest -q test/test_runtime.py test/test_arm_manager.py test/test_gripper_manager.py
+uv run pytest -q test/runtime/test_runtime.py test/arm/test_arm_manager.py test/gripper/test_gripper_manager.py
 ```
+
+单独验证 [ArmManager 的模式切换](arm/test_arm_manager_transitions.py) 时，使用项目指定的 pyAgxArm 编解码和内存模拟 CAN。无需启动 HTTP 服务或连接设备。
+
+```sh
+.venv/bin/python -m pytest -v -rs test/arm/test_arm_manager_transitions.py
+```
+
+左右臂各从 CAN / WEB 与 MOVE_J / MOVE_MIT 的四种组合出发，分别请求四种目标。每侧检查 12 次有效切换的单次发帧和反馈，4 次同模式请求须拒绝且不发帧。另模拟固件查询期间原模式变化、控制器未执行请求，确认失败后不重发并释放控制锁。未安装 SDK 或 python-can 时这组测试会跳过。
 
 以下测试覆盖双臂独立实例、控制会话、跟随中持锁回 HOME 和重新对位、设备反馈和夹爪故障清理。启动前按通道名顺序取得所需锁，持锁检查一次旧控制程序。锁冲突或初始化失败时应释放已取得的资源。运行期间保留逐轴持锁和反馈检查，跟随中回位和开始录制不重复扫描进程。
 
 ```sh
-uv run pytest -q -rs test/test_arm_factory.py test/test_arm_mode.py
-uv run pytest -q -rs test/test_collection.py test/test_collection_motion.py
-uv run pytest -q test/test_gripper_shadow.py test/test_arm_gripper_integration.py
+uv run pytest -q -rs test/arm/test_arm_factory.py test/arm/test_arm_mode.py
+uv run pytest -q -rs test/runtime/test_collection.py test/runtime/test_collection_motion.py
+uv run pytest -q test/gripper/ test/runtime/test_arm_gripper_integration.py
 ```
+
+### 2080 夹爪离线检查
+
+[触发配置测试](gripper/test_trigger_config.py) 和[探测入口测试](gripper/test_probe_st3215_gripper.py) 检查配置兼容性、角度范围、文件权限及 `observe` 只读限制。[夹爪驱动测试](gripper/test_st3215_gripper.py) 和[标定测试](gripper/test_st3215_calibration.py) 使用模拟反馈，不连接设备。
+
+```sh
+uv run pytest -q test/gripper/test_trigger_config.py test/gripper/test_probe_st3215_gripper.py
+uv run pytest -q test/gripper/test_st3215_gripper.py test/gripper/test_st3215_calibration.py
+```
+
+核对[跟随流程](../docs/implement/architecture.md#夹爪触发与执行)时，启动、重连和回 HOME 后恢复都应等待 5 秒和右爪回到 56.49° ± 1°，随后左爪初始化并张开。启动、回 HOME 和人工停止不额外等待松开计时。**这套控制流程尚未经过真机联调。**
+
+用模拟手柄和单调时钟检查 `trigger.release_delay_s=3.0` 的边界。
+
+- 抓取后首次收到 ≥ 24.26° 的新帧开始计时。恰好 3 秒时仍应保持原目标，双臂继续跟随，样本中 `grip_requested=false`、`release_pending=true`。
+- 中间角度延续原状态，≤ 19.5° 取消计时。再次松开须重新计时。仅当时间严格超过 3 秒且收到新鲜帧时才允许卸力、张开。重复帧及断连不能触发松开。
+- 张开中只保留最新意图。若此时正常停止，双臂持位等待已下发的张开动作完成。
 
 ## ST3215 左爪驱动检查
 
-从项目根目录运行 [夹爪驱动测试](gripper/probe_st3215_gripper.py)。先退出占用左爪串口的程序，核对站点配置。以下命令中只有 `read` 连接真机，只做通信检查和状态读取。
+从项目根目录运行[夹爪驱动探测脚本](gripper/probe_st3215_gripper.py)。先退出占用左爪串口的程序，对照[新版站点配置](../configs/gripper_2080.json) 核对设备和标定。旧连续跟随配置会被拒绝。文件须归当前用户或 root 所有，组和其他用户不可写，建议权限 `0600`。`observe` 仅允许 `read`，未标定时显示原始计数，开度为 `None`。以下命令中只有 `read` 连接真机，只做通信检查和状态读取。
 
 ```sh
 export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
@@ -45,7 +90,7 @@ export VLA_GRIPPER_CONFIG="$HOME/.config/vla-datacenter/gripper.json"
 
 使能沿用舵机已有的目标位置，即使目标、实测位置和反馈目标不同也允许使能，夹爪可能向原目标运动。失能可能松开物品。确认夹爪空载、人员离开夹持区后，按现场指令为单个动作追加 `--execute`。使能前检查位置模式、静止空载、故障、待执行指令和配置限矩。脚本只调用所选开关一次，退出时保留扭矩状态。若通信超时，先用 `read --execute` 核实状态。
 
-`move-closed` 默认只预览。按现场指令加 `--execute` 后，脚本打开串口并调用一次 `gripper.move(0.0)`。本次实验将全闭目标从站点标定的 1921 格调整为 1700 格，速度上限为 100，加速度为 5。动作沿用舵机当前运行限矩，可能自动使能。脚本打印下发后的即时快照，随后关闭串口，不等待到位、不追加加压或失能指令。需要观察稳定后的反馈时单独执行 `read --execute`。
+`move-closed` 默认只预览。按现场指令加 `--execute` 后，脚本打开串口并调用一次 `gripper.grip()`。夹持目标为 1700 格，原标定全闭点保持 1921 格，速度上限和加速度取自配置（2080 为 200 和 10）。脚本跳过 `initialize()`，沿用舵机当前运行限矩，可能自动使能。脚本打印下发后的即时快照，随后关闭串口，不等待到位、不按 5% 负载阈值失能。即时快照不能证明已抓稳。需要观察稳定后的反馈时单独执行 `read --execute`。
 
 ## ST3215 左爪协议检查
 
@@ -94,7 +139,7 @@ uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
 
 ```sh
 .venv/bin/python test/probe_left_mit.py
-.venv/bin/python -m pytest -q test/test_mit_probe.py test/test_nero_virtual.py
+.venv/bin/python -m pytest -q test/arm/test_mit_probe.py test/arm/test_nero_virtual.py
 ```
 
 **以下命令会改变左臂控制模式，可能导致下坠。** 事先可靠支撑左臂，清空运动范围，确认急停可用，退出其他运动控制程序。仅在起始状态为 `MOVE_J` 时单次请求，不发送关节目标，不自动恢复模式。操作结束后继续支撑并核对实际状态。

@@ -1,0 +1,188 @@
+"""左爪串口执行线程。运动循环只提交最新意图并读取不可变快照。"""
+
+import time
+from collections.abc import Callable
+from threading import Event, Thread
+from typing import NamedTuple
+
+from vla_datacenter.configs.gripper import GripperConfig
+from vla_datacenter.drivers.gripper.base import ServoState
+from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
+from vla_datacenter.types.st3215 import ServoMode
+
+_POLL = 0.02
+_OPEN_TIMEOUT = 12.0
+_RELEASE_LOAD = 50  # move() 超过 5% 会失能，卸力后的首帧可能仍是夹持负载。
+
+
+class FollowerSample(NamedTuple):
+    state: ServoState
+    timestamp: float
+    applied: bool | None  # None 等待接管或正在张开，False 已张开，True 已下发夹持
+
+
+def create_follower(config: GripperConfig) -> ST3215Gripper:
+    return ST3215Gripper(config.port, config.servo_id, config.servo_config())
+
+
+def _validate(state: ServoState, config: GripperConfig) -> None:
+    if state.model != 2825 or state.servo_id != config.servo_id:
+        raise RuntimeError("左夹爪型号或 ID 与配置不符")
+    if state.fault or state.pending:
+        raise RuntimeError(f"左夹爪故障 0x{state.fault:02X} 或有待执行指令")
+    if not config.manage_follower:
+        return
+    cal = config.calibration
+    if state.mode != ServoMode.POSITION:
+        raise RuntimeError("左夹爪需要位置模式")
+    if not cal.min_voltage_v <= state.voltage <= cal.max_voltage_v:
+        raise RuntimeError(f"左夹爪电压异常，实测 {state.voltage} V")
+    if state.offset != cal.offset_raw or not (
+        state.low <= cal.closed_count < cal.open_count <= state.high
+    ):
+        raise RuntimeError("左夹爪零点偏移或舵机限位与标定不符")
+
+
+class GripperWorker:
+    """一个连接只有一个串口执行者。None 只采样，False 张开，True 抓取。"""
+
+    def __init__(
+        self,
+        follower: ST3215Gripper,
+        config: GripperConfig,
+        check: Callable[[], None],
+    ):
+        self.follower = follower
+        self._config = config
+        self._check = check
+        self._target: tuple[bool | None, float] = (None, 0.0)
+        self._wake = Event()
+        self._stop = Event()
+        self._thread = Thread(target=self._run, name="left-gripper", daemon=True)
+        self._error: Exception | None = None
+        self._opening_since: float | None = None
+        self._during_move: FollowerSample | None = None
+        self._applied: bool | None = None
+        self._owned = False
+
+    def start(self) -> None:
+        # 启动时先取得一帧，保证第一轮双臂控制已有真实的左爪数据。
+        self._read()
+        self._thread.start()
+
+    def request(self, pressed: bool | None, valid_for: float) -> None:
+        if not self._config.manage_follower:
+            raise RuntimeError("观察模式禁止写入左夹爪")
+        previous = self._target[0]
+        self._target = (pressed, time.monotonic() + valid_for)
+        if pressed != previous:
+            self._wake.set()
+
+    def check(self) -> None:
+        if self._error:
+            raise RuntimeError(f"左夹爪执行失败，{self._error}") from self._error
+        start = self._opening_since
+        if start is not None and time.monotonic() - start > _OPEN_TIMEOUT:
+            raise RuntimeError("左夹爪张开超时")
+
+    def sample(self) -> FollowerSample:
+        self.check()
+        if self._opening_since is None:
+            self._during_move = None
+            return self._latest
+        # move 在内部反复 read。只取驱动缓存，新对象首次被看到时才记录时间。
+        state = self.follower.state
+        old = self._during_move or self._latest
+        if state is not None and state is not old.state:
+            self._during_move = FollowerSample(state, time.time(), None)
+        return self._during_move or self._latest
+
+    def _read(self) -> ServoState:
+        state = self.follower.read()
+        _validate(state, self._config)
+        if self._owned:
+            if state.torque != self._config.calibration.max_torque_pct * 10:
+                raise RuntimeError(f"左夹爪运行限矩发生变化，实测 {state.torque}")
+            if not state.enabled:
+                raise RuntimeError("左夹爪意外失能")
+        self._latest = FollowerSample(state, time.time(), self._applied)
+        return state
+
+    def _permitted(self) -> bool:
+        if self._stop.is_set():
+            return False
+        if self._check() is False:
+            raise RuntimeError("双臂控制权丢失")
+        if time.monotonic() > self._target[1]:
+            raise RuntimeError("左夹爪动作请求已过期")
+        return not self._stop.is_set()
+
+    def _open(self, state: ServoState) -> None:
+        initial = self._applied is None
+        self._applied = None
+        self._opening_since = time.monotonic()
+        if state.enabled:
+            self.follower.disable()
+            self._owned = False
+            state = self._read()
+        while state.load > _RELEASE_LOAD:
+            if self._stop.wait(_POLL):
+                return
+            self.check()
+            state = self._read()
+        if initial:
+            if not self._permitted():
+                return
+            self.follower.initialize()
+        if not self._permitted():
+            return
+        self._owned = True
+        if not self.follower.move(1.0):
+            # 驱动已经确认失能，不重复下发。
+            self._owned = False
+            raise RuntimeError("左夹爪张开负载超过 5%，已失能")
+        self._applied = False
+        self._read()
+        self._opening_since = None
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                self._wake.wait(_POLL)
+                self._wake.clear()
+                if self._stop.is_set():
+                    break
+                state = self._read()
+                target = self._target[0]
+                if target is None or target == self._applied or not self._permitted():
+                    continue
+                # 核对控制权期间手柄可能已松开，取最新意图。
+                if target != self._target[0]:
+                    continue
+                if target:
+                    self.follower.grip()
+                    self._applied = True
+                    self._read()
+                else:
+                    self._open(state)
+        except Exception as exc:
+            self._error = exc
+
+    def stopping(self) -> bool:
+        """取消尚未执行的意图，让调用方在 move 返回前继续给双臂发持位目标。"""
+        self._stop.set()
+        self._wake.set()
+        self._thread.join(timeout=0.001)
+        self.check()
+        return self._thread.is_alive()
+
+    def stop(self, *, release: bool) -> None:
+        self._stop.set()
+        self._wake.set()
+        self._thread.join(timeout=0.1)
+        if self._thread.is_alive():
+            # 连接由外层上下文关闭，使阻塞的 move 在下次回读时退出。
+            raise RuntimeError("左夹爪仍在张开，未确认卸力")
+        if release and self._owned:
+            self._owned = False
+            self.follower.disable()

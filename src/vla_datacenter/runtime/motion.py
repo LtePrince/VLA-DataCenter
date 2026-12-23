@@ -113,7 +113,25 @@ class MotionPair:
         self._gripper_sample = None
         if self._grippers_active:
             self._grippers_active = False
-            self._grippers.close()
+            self._grippers.close(release=not self._fault)
+
+    def _drain_grippers(self, stop: Event | None = None) -> None:
+        """已发出的张开指令不可抢占，等待时按原周期维持双臂目标。"""
+
+        def hold():
+            now = time.monotonic()
+            if now - self._tick >= _TIMEOUT:
+                raise ArmNotReady("等待左夹爪期间双臂控制周期超时")
+            self._drive(
+                self._last,
+                kp=10 - 8.5 * self._soft,
+                kd=0.8 - 0.5 * self._soft,
+                stop=stop,
+            )
+            self._tick = now
+            self._pause(now)
+
+        self._grippers.drain(hold)
 
     @property
     def ready(self) -> bool:
@@ -452,6 +470,7 @@ class MotionPair:
                 self._shadow = False
                 if self._grippers_active:
                     self._gripper_sample = None
+                    self._drain_grippers(stop)
                     reset = self._grippers.pause_for_home()
                     self._check_home(stop, self._tick)
                 # 沿用最后一轮的双臂目标和右臂重力前馈，逐步恢复持位刚度。
@@ -597,6 +616,8 @@ class MotionPair:
             if not self._shadow:
                 return
             self._shadow = False
+            if self._grippers_active:
+                self._drain_grippers()
             self._close_grippers()
             self._restore_hold(self._measure())
 

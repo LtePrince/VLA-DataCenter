@@ -2,9 +2,9 @@
 
 import argparse
 import sys
+from dataclasses import replace
 
 from vla_datacenter.configs.gripper import load_gripper_config
-from vla_datacenter.configs.st3215gripper import ST3215GripperConfig
 from vla_datacenter.drivers.gripper.base import ServoState
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
 from vla_datacenter.types.st3215 import ServoMode
@@ -12,8 +12,8 @@ from vla_datacenter.types.st3215 import ServoMode
 
 def move_closed(gripper: ST3215Gripper) -> None:
     """向已连接的夹爪发送一次全闭目标，沿用当前运行限矩。"""
-    gripper.move(0.0)
-    print(f"move(0.0) 下发后回读 {gripper.state}", flush=True)
+    gripper.grip()
+    print(f"grip() 下发后回读 {gripper.state}", flush=True)
 
 
 def check_enable(state: ServoState, limit: int) -> None:
@@ -28,30 +28,23 @@ def check_enable(state: ServoState, limit: int) -> None:
 
 def probe(action: str) -> None:
     config = load_gripper_config()
-    if config is None or config.calibration is None:
-        raise RuntimeError("请用 VLA_GRIPPER_CONFIG 指定带标定的夹爪配置")
+    if config is None:
+        raise RuntimeError("请用 VLA_GRIPPER_CONFIG 指定夹爪配置")
     if action != "read" and not config.manage_follower:
         raise RuntimeError("配置未允许控制左爪")
 
-    cal = config.calibration
-    # 全闭实验使用以下速度和加速度，限矩沿用舵机当前值。
-    params = ST3215GripperConfig(
-        closed_count=cal.closed_count,
-        open_count=cal.open_count,
-        speed=100,
-        acceleration=5,
-        torque_limit=cal.max_torque_pct * 10,
-    )
+    params = config.servo_config()
     gripper = ST3215Gripper(config.port, config.servo_id, params)
     gripper.open()
     try:
         if action == "move-closed":
-            params.closed_count = 1700
             move_closed(gripper)
             return
 
         gripper.ping()
         before = gripper.read()
+        if config.calibration is None:
+            before = replace(before, opening=None)
         print(f"当前状态 {before}", flush=True)
         if before.model != 2825 or before.servo_id != config.servo_id:
             raise RuntimeError("左爪型号或 ID 不符")

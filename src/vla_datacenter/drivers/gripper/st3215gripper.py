@@ -1,6 +1,7 @@
 """基于 ST3215 舵机的夹爪驱动。"""
 
 import time
+from collections import deque
 from dataclasses import replace
 
 from vla_datacenter.configs.st3215gripper import ST3215GripperConfig
@@ -12,6 +13,13 @@ from .st3215servo import ST3215Servo
 
 class ST3215Gripper:
     """管理单个夹爪的舵机连接、配置和状态快照。"""
+
+    _GRIP_COUNT = 1700  # 2080 左爪夹持目标，独立于普通全闭标定点
+    _LOAD_LIMIT = 50  # 每格 0.1%，超过 5% 时失能
+    _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
+    _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
+    _CALIBRATION_SPAN = (600, 1300)  # 2080 夹爪的有效行程
+    _CALIBRATION_TIMEOUT = 30.0  # 每个方向的最长寻端时间，单位为秒
 
     def __init__(
         self,
@@ -60,8 +68,11 @@ class ST3215Gripper:
     def read(self) -> ServoState:
         """读取一次舵机反馈，换算夹爪开度并更新状态快照。"""
         self._state = None
-        sample = self._servo.read()
+        self._state = self._with_opening(self._servo.read())
+        return self._state
 
+    def _with_opening(self, sample: ServoState) -> ServoState:
+        """用当前标定换算已有反馈的开度，不重新读取串口。"""
         closed = self._config.closed_count
         span = self._config.open_count - closed
         opening = None
@@ -70,8 +81,7 @@ class ST3215Gripper:
             opening = (sample.position - closed) / span
             opening = min(1.0, max(0.0, opening))
 
-        self._state = replace(sample, opening=opening)
-        return self._state
+        return replace(sample, opening=opening)
 
     @property
     def state(self) -> ServoState | None:
@@ -105,10 +115,19 @@ class ST3215Gripper:
             raise RuntimeError(f"运行限矩应为 {limit}，回读 {actual}")
         self._config.torque_limit = limit
 
-    def move(self, opening: float) -> None:
-        """下发目标开度并回读一次，不等待到位。
+    def _move_to(self, position: int) -> ServoState:
+        """下发一次编码器目标，返回指令后的首帧反馈。"""
+        state = self._state or self.read()
+        config = self._config
+        self._state = None
+        self._servo.move(position, config.speed, config.acceleration, mode=state.mode)
+        return self.read()
+
+    def move(self, opening: float) -> bool:
+        """按标定开度运动，持续回读直到到位或负载超过 5% 后失能。
 
         opening: 归一化开度，0.0 全闭，1.0 全开。写入位置可能使舵机上力。
+        正常到位返回 True，超载并确认失能后返回 False。
         """
         if not 0.0 <= opening <= 1.0:
             raise ValueError("目标开度须在 0.0～1.0 之间")
@@ -119,10 +138,136 @@ class ST3215Gripper:
             raise ValueError("夹爪全闭与全开标定位置重合")
         position = round(config.closed_count + opening * span)
 
-        state = self._state or self.read()
-        self._state = None
-        self._servo.move(position, config.speed, config.acceleration, mode=state.mode)
-        self.read()
+        state = self._move_to(position)
+        while True:
+            if state.load > self._LOAD_LIMIT:
+                self.disable()
+                return False
+            # 起步前的首帧可能仍显示静止，需要结合实测位置判断到位。
+            at_target = abs(state.position - position) <= self._POSITION_TOLERANCE
+            if at_target and not state.moving and not state.speed:
+                return True
+            time.sleep(0.01)
+            state = self.read()
+
+    def grip(self) -> None:
+        """直接向 1700 格夹持，沿用运行限矩，回读一次后返回。"""
+        self._move_to(self._GRIP_COUNT)
+
+    def reset(self) -> None:
+        """张开夹爪，然后按配置同步一次运动参数。"""
+        self.move(1.0)
+        self.initialize()
+
+    def calibrate(self) -> tuple[int, int]:
+        """空爪自动寻找全闭、全开端点，返回两个编码器计数并保持失能。
+
+        只更新传入的内存配置。调用前须确保整个开合行程无遮挡。
+        """
+        before = self.read()
+        if before.mode != ServoMode.POSITION or before.fault:
+            raise RuntimeError("标定需要舵机处于无故障的位置模式")
+
+        config = self._config
+        direction = 1 if config.open_count >= config.closed_count else -1
+        limit = min(before.torque, config.torque_limit, 100)  # 最高 10%
+        if limit <= 0:
+            raise ValueError("标定需要非零运行限矩")
+
+        # 临时参数只写舵机 RAM，不改变调用方配置的运动参数。
+        if before.enabled:
+            self.disable()
+        try:
+            if before.torque != limit:
+                self._servo.set_torque_limit(limit)
+            closed = self._seek_endpoint(-direction, limit)
+            self.disable()
+            opened = self._seek_endpoint(direction, limit)
+        finally:
+            self.disable()
+            restored = self._restore_motion_settings(before)
+
+        minimum, maximum = self._CALIBRATION_SPAN
+        span = direction * (opened - closed)
+        if not minimum <= span <= maximum:
+            raise RuntimeError(f"标定行程 {span} 格超出 {minimum}～{maximum} 格")
+
+        config.closed_count, config.open_count = closed, opened
+        self._state = self._with_opening(restored)
+        return closed, opened
+
+    def _seek_endpoint(self, direction: int, limit: int) -> int:
+        """小步推进，连续三帧带载且静止时记录实测位置。"""
+        state = self.read()
+        speed = min(self._config.speed or 100, 100)
+        acceleration = min(self._config.acceleration or 5, 5)
+        travel = self._CALIBRATION_SPAN[1] + self._CALIBRATION_STEP
+        low = max(0, state.low, state.position - travel)
+        high = min(4095, state.high, state.position + travel)
+        target = None
+        contact = deque(maxlen=3)
+        deadline = time.monotonic() + self._CALIBRATION_TIMEOUT
+        while time.monotonic() < deadline:
+            if state.mode != ServoMode.POSITION or state.fault or state.torque != limit:
+                raise RuntimeError("标定期间舵机模式、故障状态或限矩异常")
+            if not low <= state.position <= high:
+                raise RuntimeError("标定位置超出搜索范围")
+
+            if target is not None and (not state.enabled or state.goal != target):
+                # 首帧可能仍是上一步的反馈。
+                contact.clear()
+            elif (
+                target is None
+                or abs(target - state.position) <= self._POSITION_TOLERANCE
+            ):
+                step = state.position + direction * self._CALIBRATION_STEP
+                next_target = max(low, min(step, high))
+                if next_target == target or next_target == state.position:
+                    raise RuntimeError("已到搜索边界，未检测到夹爪端点")
+                target = next_target
+                self._servo.move(target, speed, acceleration, mode=state.mode)
+                contact.clear()
+            elif (
+                direction * (target - state.position) > 0
+                and not state.moving
+                and not state.speed
+                and state.load * 2 >= limit
+            ):
+                # 只在目标仍领先实测位置时采集带载静止帧，排除起步尖峰。
+                contact.append(state.position)
+                if (
+                    len(contact) == 3
+                    and max(contact) - min(contact) <= self._POSITION_TOLERANCE
+                ):
+                    return state.position
+            else:
+                contact.clear()
+
+            time.sleep(0.01)
+            state = self.read()
+        raise TimeoutError("夹爪自动寻端超时")
+
+    def _restore_motion_settings(self, before: ServoState) -> ServoState:
+        """失能后恢复标定前的速度、加速度和运行限矩。"""
+        state = self.read()
+        if state.enabled or state.mode != ServoMode.POSITION:
+            raise RuntimeError("未确认位置模式下已失能，停止恢复运动参数")
+        if state.goal_speed != before.goal_speed:
+            self._servo.set_speed(before.goal_speed)
+        if state.acceleration != before.acceleration:
+            self._servo.set_acceleration(before.acceleration)
+        if state.torque != before.torque:
+            self._servo.set_torque_limit(before.torque)
+        restored = self.read()
+        if (
+            restored.enabled
+            or restored.fault
+            or restored.goal_speed != before.goal_speed
+            or restored.acceleration != before.acceleration
+            or restored.torque != before.torque
+        ):
+            raise RuntimeError("未确认标定后已失能并恢复运动参数")
+        return restored
 
     def enable(self) -> None:
         """使能夹爪并回读确认，沿用舵机已有的目标位置和运行限矩。"""
