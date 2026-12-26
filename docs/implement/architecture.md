@@ -305,6 +305,12 @@ def read_once(kind, builders):
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
 
+### 单臂 SDK 模式矩阵诊断
+
+[真机测试入口](../../test/arm/probe_sdk_modes.py) 和 [NeroModeProbe](../../src/vla_datacenter/drivers/arm/sdk_mode_probe.py) 独立于运行服务，操作方式见[现场步骤](../../test/README.md#单臂-sdk-模式切换矩阵)。每次独占一条通道，复核固件、禁用 SDK 自动模式切换并复用单帧发送白名单。所固定的 SDK 没有公开 WEB 来源选择器，因此只在此次连接的 `_msg_mode` 缓存中填写 `ctrl_mode` 和 `move_spd_rate_ctrl`。每步调用一次 `robot.set_motion_mode("j")` 或 `robot.set_motion_mode("mit")`，官方驱动决定运动模式编码及 MIT 标志。发送前核对最终帧，不调用会另发一帧的速度设置接口。
+
+确认后重新检查起点、七轴使能和静止反馈。每次切换只观察 2 秒，期间不发保持目标。分别保留最初 150 ms 内末帧和 2 秒末帧，前者用于对照面板的时间窗口。模式判定取末段连续至少三帧、跨度至少 40 ms 的状态，首帧、末帧及相邻反馈间隔均不得超过 50 ms。反馈未变、回退、异常组合、反馈不稳定和模式匹配分别记录，到位位单独保存。当前测试只验证模式反馈，无法证明控制器内部如何处理下一个目标。离线测试使用真实 SDK 与内存 CAN。
+
 ### 左臂显式 MIT 请求诊断
 
 [独立入口](../../test/probe_left_mit.py) 调用 `runtime.arm.probe_left_mit()`。仅为左臂创建 [NeroMITProbe](../../src/vla_datacenter/drivers/arm/mit_probe.py)，持锁连接后只允许一次 `0x4AF` 固件查询与一次 `0x151` 模式请求。每次发送前复核持锁状态。实测固件必须和配置一致，七轴已使能且静止，起始模式须为 `MOVE_J`。脚本对当前实例关闭并回读 SDK 自动模式开关，再调用一次 `set_motion_mode("mit")`。退出时断开并释放锁，不切回、不重试。

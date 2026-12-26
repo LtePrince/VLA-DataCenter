@@ -133,6 +133,35 @@ uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
 
 成功时输出 `control_checked` 和 `angles_rad`。程序退出时锁已经释放。失败时先检查占用和设备状态，不删除锁文件或绕过故障。
 
+## 单臂 SDK 模式切换矩阵
+
+[现场脚本](arm/probe_sdk_modes.py) 直接调用 NERO SDK 的 `set_motion_mode`，独立于 HTTP 和面板。默认左臂、速度比例 10%。下面的预览只打印配置和示例路线，既不连接 CAN，也不发送固件查询。
+
+```sh
+cd /home/chang/alvin/umall/VLA-DataCenter
+.venv/bin/python test/arm/probe_sdk_modes.py
+```
+
+**现场执行会切换控制来源和运动模式，机械臂可能突然移动或下坠。** 先停止影子、回 HOME、录制以及其他 CAN 或 WEB 控制，确认七轴已使能且静止，可靠支撑机械臂，清空运动范围并备好急停。脚本不使能、不失能、不发关节目标、不控制夹爪。已有 DataCenter 服务可保持空闲。
+
+```sh
+.venv/bin/python test/arm/probe_sdk_modes.py --execute
+```
+
+脚本独占所选通道并查询一次固件，按实测起点安排路线。每步核对屏幕上的起点和目标，输入 `y` 再回车才发送该步。直接回车停止，Ctrl+C 中断。停止后不补发、不恢复模式，不等同于急停。结束后继续支撑，查看现场状态。速度比例随模式指令写入，控制器状态帧没有对应回读字段。
+
+| 参数 | 范围 |
+| --- | --- |
+| 默认 | 4 种组合之间全部 12 个有向切换，成功走完会自然回到起点 |
+| `--basic` | CAN 和 WEB 下分别 J ↔ MIT，J 和 MIT 下分别 CAN ↔ WEB，共 8 项 |
+| `--case can-mit can-j` | 只从 CAN + MIT 请求 CAN + J，起点不符就退出。可换成任意两个不同状态，另两个为 `web-j`、`web-mit` |
+| `--side right` | 仅选右臂作对照，默认只测左臂 |
+| `--speed 50` | 指定 1 到 100 的整数百分比，50 与当前面板默认值一致 |
+
+所有选项都需要加 `--execute` 才会连接设备。终端显示每步的 TX、状态帧数、首次匹配延迟、150 ms 内末帧和 2 秒末帧。模式已经变成 J 但仍未到位时，记录模式匹配并停止后续测试。稳定保持原模式时，可逐步确认其他未测方向。异常、意外组合、反馈中断或回退时中止。
+
+运行记录按行写入 `~/.local/state/vla-datacenter/mode-probe/<时间>-<侧别>.jsonl`，启动时打印具体位置。每条 `transition` 的 `tx` 为 SDK 发送的 0x151 载荷，`before_rx` 为请求前的 0x2A1，`frames` 为请求后各帧的相对毫秒数和十六进制载荷。可将该文件用于离线排查。中断时保留已完成项和可获取的部分帧。未测项单独列出，不会记成通过。
+
 ## 左臂显式请求 MIT
 
 直接运行只显示目标配置。测试用内存总线验证 `MOVE_J` 保持不变和切换至 `MOVE_MIT` 两种情况。

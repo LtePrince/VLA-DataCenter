@@ -279,3 +279,109 @@ def test_initialize_real_sdk_virtual_can(virtual_sdk, minor, web, enabled, push,
         assert ref == pytest.approx(math.radians(_DEGREES[cid - 0x15A]), abs=25 / 65535)
         assert payload[2:] == bytes.fromhex("7f f0 51 94 77 ff")
     assert control.observe_control_lock(_CHANNEL) == (False, None)
+
+
+def _mode_controller(can, peer, stop, minor, states):
+    """Replay specified 0x2A1 states independently of the SDK's outgoing bytes."""
+    feedback = [
+        can.Message(arbitration_id=i, data=payload, is_extended_id=False)
+        for i, payload in _feedback()
+    ]
+    for i, angle in enumerate(_DEGREES):
+        feedback.append(
+            can.Message(
+                arbitration_id=0x251 + i,
+                data=struct.pack(">hhi", 0, 0, round(math.radians(angle) * 1000)),
+                is_extended_id=False,
+            )
+        )
+    version = can.Message(
+        arbitration_id=0x4AF,
+        data=bytes(6) + bytes((1, minor)),
+        is_extended_id=False,
+    )
+    statuses = iter(bytes.fromhex(state) for state in states)
+    feedback[0].data[:] = next(statuses)
+    commands = []
+    while True:
+        done = stop.is_set()
+        while (msg := peer.recv(timeout=0)) is not None:
+            commands.append((msg.arbitration_id, bytes(msg.data)))
+            if msg.arbitration_id == 0x4AF:
+                peer.send(version)
+            elif msg.arbitration_id == 0x151:
+                feedback[0].data[:] = next(statuses, feedback[0].data)
+        if done:
+            return commands
+        for frame in feedback:
+            peer.send(frame)
+        stop.wait(0.01)
+
+
+_MODE_FRAMES = {
+    # 预期的 0x151 和模拟的 0x2A1，独立于被测 SDK 编码。
+    "can-j": ("01010a0000000000", "0100010000000000"),
+    "can-mit": ("01060aad00000000", "0100060001000000"),
+    "web-j": ("03010a0000000000", "0300010000000000"),
+    "web-mit": ("03060aad00000000", "0300060001000000"),
+}
+
+
+@pytest.mark.parametrize(
+    "minor,initial,targets,ignored",
+    [
+        (23, "can-mit", None, False),
+        (11, "can-mit", ["web-mit", "can-mit", "can-j"], False),
+        (23, "can-j", ["can-mit"], True),
+    ],
+)
+def test_sdk_mode_probe_only_sends_requested_modes(
+    virtual_sdk, monkeypatch, minor, initial, targets, ignored
+):
+    from vla_datacenter.drivers.arm import sdk_mode_probe
+
+    _, can, virtual_bus = virtual_sdk
+    monkeypatch.setattr(sdk_mode_probe, "_WINDOW", 0.24)
+    monkeypatch.setattr(sdk_mode_probe, "_STILL_TIME", 0.05)
+    profile = "v111" if minor == 11 else "v121"
+    arm = sdk_mode_probe.NeroModeProbe(_CHANNEL, firmware=profile)
+    from .probe_sdk_modes import plan
+
+    if targets is None:
+        targets = [target for _, target in plan(initial, basic=False)]
+    steps = []
+    for target in targets:
+        actual = initial if ignored else target
+        tx, rx = _MODE_FRAMES[target][0], _MODE_FRAMES[actual][1]
+        if minor == 11 and actual == "can-j":
+            rx = "0100010001000000"  # 模式已切换，但目标未到位。
+        steps.append((target, tx, rx, actual))
+    states = [_MODE_FRAMES[initial][1], *(rx for _, _, rx, _ in steps)]
+    stop = Event()
+    with virtual_bus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
+        controller = pool.submit(_mode_controller, can, peer, stop, minor, states)
+        try:
+            arm.open(manual_mode=False)
+            arm.prepare(f"1.{minor}")
+            assert arm.stationary() == initial
+            switch = Mock(wraps=arm._robot.set_motion_mode)
+            monkeypatch.setattr(arm._robot, "set_motion_mode", switch)
+            before = initial
+            for target, tx, rx, actual in steps:
+                report = arm.transition(before, target, 10)
+                switch.assert_called_once_with(target.split("-")[1])
+                switch.reset_mock()
+                assert report["tx"] == tx
+                assert report["frames"]
+                assert report["actual"] == actual
+                assert report["arrived"] == (bytes.fromhex(rx)[4] == 0)
+                expected = "matched" if actual == target else "unchanged"
+                assert report["result"] == expected
+                before = actual
+        finally:
+            stop.set()
+            arm.close()
+        assert controller.result() == [(0x4AF, b"\x01")] + [
+            (0x151, bytes.fromhex(tx)) for _, tx, _, _ in steps
+        ]
+    assert control.observe_control_lock(_CHANNEL) == (False, None)
