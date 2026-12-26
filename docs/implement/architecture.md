@@ -114,7 +114,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 ### 通用串口链路
 
-[SerialConfig 和 SerialLink](../../src/vla_datacenter/utils/communication/serial_link.py) 提供字节收发接口。构造配置时校验参数，显式调用 `open()` 或进入 `with SerialLink(config) as link` 时才加载 pySerial 并打开设备。默认使用 1 Mbps、8N1，单次读取超时为 6 ms，写入超时为 10 ms，在 POSIX 上请求独占。重复打开会报错，重复关闭无副作用。
+[SerialConfig 和 SerialLink](../../src/vla_datacenter/utils/communication/serial_link.py) 提供字节收发接口。构造配置时校验参数，显式调用 `open()` 或进入 `with SerialLink(config) as link` 时才加载 pySerial 并打开设备。默认使用 1 Mbps、8N1，单次读取和写入超时均为 10 ms，在 POSIX 上请求独占。重复打开会报错，重复关闭无副作用。
 
 `read(size)` 允许短读。`read_exactly(size, deadline)` 接受按 `time.monotonic()` 计算的绝对截止时间，等待锁和分段读取共用同一时限。未读满时抛出 `TimeoutError`，此前已经读取的字节不会放回缓冲区。操作结束后恢复原读取超时。`write(data)` 短写时抛出 `OSError`，不会自动重发。
 
@@ -125,7 +125,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 [`load_gripper_config()`](../../src/vla_datacenter/configs/gripper.py) 读取 `VLA_GRIPPER_CONFIG` 指向的普通文件。文件不得为符号链接，大小不超过 16 KiB，须归 root 或当前有效用户所有，组和其他用户不可写。未设置时跳过夹爪，配置校验失败时 `gripper_mode` 为 `invalid`，阻止启动。端口使用 `/dev/serial/by-id/usb-...`，舵机 ID 为 1～253。
 
 - `observe` 允许省略标定，只读取两爪。禁止托管、启动张开、回弹和触发配置。无标定时 `servo_config()` 用 0～4095 格与零限矩构造读取参数，采样层隐藏开度。
-- `follow` 保留对外模式名，要求 `manage_follower`、`open_on_start` 均为 `true`，并提供 `calibration`、`master_spring` 和 `trigger`。角度须满足 `master_closed_deg ≤ press_deg < release_deg ≤ rest_deg − 1°`。`trigger.release_delay_s` 指定松开等待秒数，须为非负数，2080 配置和默认值均为 `3.0`。旧版 `squeeze`、`fast_follow`、`grip_on_contact`、`position_enables_torque` 和标定中的 `master_travel_offset_mm` 都会被拒绝。迁移时请按 [2080 配置](../../configs/gripper_2080.json) 更新服务实际读取的文件。
+- `follow` 保留对外模式名，要求 `manage_follower`、`open_on_start` 均为 `true`，并提供 `calibration`、`master_spring` 和 `trigger`。角度须满足 `master_closed_deg ≤ press_deg < release_deg ≤ rest_deg − 1°`。`trigger.release_delay_s` 指定松开等待秒数，须为非负数，2080 配置和默认值均为 `1.0`。旧版 `squeeze`、`fast_follow`、`grip_on_contact`、`position_enables_torque` 和标定中的 `master_travel_offset_mm` 都会被拒绝。迁移时请按 [2080 配置](../../configs/gripper_2080.json) 更新服务实际读取的文件。
 - `GripperConfig.servo_config()` 每次构造独立配置。2080 的闭合与全开标定为 1921 和 2722 格，顶层 `speed=200`、`acceleration=10`，`calibration.max_torque_pct=20` 转换成限矩原值 200。影子模式、重连和回 HOME 均不会调用 `calibrate()`。
 
 [`ST3215GripperConfig`](../../src/vla_datacenter/configs/st3215gripper.py) 保存全闭和全开的编码器位置（`closed_count`、`open_count`），以及速度上限、加速度和运行限矩的寄存器原值（`speed`、`acceleration`、`torque_limit`）。五项均由调用方提供，可在运行时更新。更新配置只改变内存中的值。
@@ -146,7 +146,9 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 `move(opening)` 接受 0～1 的目标开度，按 `round(closed_count + opening * (open_count - closed_count))` 换算为目标位置。开度超出范围或两个标定点重合时抛出 `ValueError`。驱动使用最近快照的运行模式，缺少快照时先读一次，再用配置的速度上限和加速度调用 `ST3215Servo.move()`。写入位置可能自动使能，调用方可先用 `initialize()` 同步限矩。
 
-`move()` 下发一次后持续回读，每次采样先检查负载幅值。任一方向的 `load > 50`（超过 5%）均调用 `disable()`，确认失能后返回 `False`。恰好 50 时继续判断是否到位。静止、速度为零且实测位置距目标不超过 3 格时返回 `True`，避免将起步前的静止反馈误判为到位。通信失败或无法确认失能时抛出异常。两次采样之间等待 10 ms，调用期间没有运动总超时，返回后没有后台监测。
+`move()` 只下发一次目标，从下发后的首帧开始统计负载幅值。连续 3 帧 `load > 50`（超过 5%，方向不限）才调用 `disable()`。确认失能后记录触发帧的负载、电流、速度、实测位置和目标位置，返回 `False`。任一帧 `load ≤ 50` 即清零计数，此时若夹爪静止、速度为零且实测位置距目标不超过 3 格，返回 `True`。到位时遇到一两帧超限仍继续回读。
+
+下发目标后立即回读首帧，之后每两次回读之间等待 10 ms。从首帧超限到第 3 帧确认，至少要多等 20 ms，另加两次串口事务和线程调度耗时。通信失败或无法确认失能时直接抛出异常。驱动本身没有运动总超时，返回后没有后台监测。
 
 `grip()` 直接下发 2080 左爪的夹持目标 1700 格，回读一次后返回，不等待到位，不按 5% 阈值失能。夹持指令不修改标定或限矩，`opening` 仍按实测位置和原标定计算。需要观察后续夹持状态时调用 `read()`。
 
@@ -182,7 +184,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 [ST3215Protocol](../../src/vla_datacenter/utils/protocol/st3215_protocol.py) 使用已打开的 `SerialLink`。协议层提供单播 `ping(servo_id)`、`read_registers(servo_id, address, size)` 和 `write_registers(servo_id, address, data)`。读操作返回原始字节，查询和写操作收到有效应答后返回 `None`。写操作要求寄存器 8 的应答级别为 1，写应答仅表示通信成功。地址范围按字节计算，每次最多读 253 字节或写 252 字节。
 
-每次收发共用一把事务锁。协议先检查残留输入，再调用可选的 `before_write`，发送后用同一个截止时间接收回显与应答。只有完整匹配请求的回显才会被剥离。帧头、ID、长度、校验和或状态码异常时抛出 `RuntimeError`，未读满时抛出 `TimeoutError`。失败不重发。见[固定帧测试](../../test/utils/test_st3215_protocol.py)。
+每次收发共用一把事务锁。协议先检查残留输入，再调用可选的 `before_write`。请求写完后开始计时，回显与应答共用默认 10 ms 的接收时限，分次读取不会重新计时。只有完整匹配请求的回显才会被剥离。帧头、ID、长度、校验和或状态码异常时抛出 `RuntimeError`，未读满时抛出 `TimeoutError`。失败不重发。见[固定帧测试](../../test/utils/test_st3215_protocol.py)。
 
 [只读测试](../../test/utils/probe_st3215_read.py)和[扭矩开关测试](../../test/utils/probe_st3215_torque.py)直接调用协议，独立于现有夹爪驱动。两者只在带 `--execute` 运行时连接设备，使用 `VLA_GRIPPER_CONFIG` 中的端口和 ID。扭矩开关测试只写 RAM 40，随后读取三次，以最后两次核实结果。操作步骤见[现场测试说明](../../test/README.md#st3215-左爪协议检查)。
 
@@ -349,8 +351,8 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 1. **启动。** `follow` 在首次启动、重连、回 HOME 后恢复时清空上次意图。双臂保持起始目标，前 5 秒只采样夹爪。之后每个新的右爪反馈触发回弹指令（2080 为 63.985°、0.3 N）。右爪实测进入 56.49° ± 1° 时请求张开左爪。左爪已全开且新的右爪反馈仍在回弹区，才置 `ready`。期间按压不会被记为下一次抓取。
 2. **按压。** 右爪角度 ≤ 19.5° 选择抓取并取消松开计时。首次切到抓取调用一次 `grip()`，目标为驱动内的 1700 格，限矩保持 20%。持续按压或在等待卸力期间重新按下，已下发的抓取目标保持不变。
-3. **松开计时。** 按下后首次收到 ≥ 24.26° 的新鲜反馈时，记录 `time.monotonic()` 并清除尚未执行的抓取。两阈值之间延续手柄状态，正在进行的计时继续。等待期间左爪保持已有目标并继续采样，双臂继续跟随。每次收到新鲜反馈才检查经过时间，严格超过 `trigger.release_delay_s` 才允许卸力并张开。恰好 3 秒仍等待。启动、重连、回 HOME 和人工停止均不额外等待这 3 秒。
-4. **张开。** 左爪已使能时先 `disable()` 并回读，等待 `load ≤ 50`。每次启动工作线程后的首次张开先 `initialize()` 对齐限矩、加速度和速度上限。张开只调用 `move(1.0)`，目标 2722 格。运动期间若 `load > 50`，驱动失能，工作线程报告失败。运行层从开始卸力起计时，张开超时上限为 12 秒。正式跟随期间双臂继续跟随，已下发的张开动作执行完后才处理最新有效意图。
+3. **松开计时。** 按下后首次收到 ≥ 24.26° 的新鲜反馈时，记录 `time.monotonic()` 并清除尚未执行的抓取。两阈值之间延续手柄状态，正在进行的计时继续。等待期间左爪保持已有目标并继续采样，双臂继续跟随。每次收到新鲜反馈才检查经过时间，严格超过 `trigger.release_delay_s` 才允许卸力并张开。恰好 1 秒仍等待。启动、重连、回 HOME 和人工停止均不额外等待这 1 秒。
+4. **张开。** 左爪已使能时先 `disable()` 并回读，等待 `load ≤ 50`。每次启动工作线程后的首次张开先 `initialize()` 对齐限矩、加速度和速度上限。张开只调用 `move(1.0)`，目标 2722 格。运动期间若连续 3 帧 `load > 50`，驱动失能，工作线程报告失败。运行层从开始卸力起计时，张开超时上限为 12 秒。正式跟随期间双臂继续跟随，已下发的张开动作执行完后才处理最新有效意图。
 5. **退出。** 正常停止时取消未执行的意图。`MotionPair._drain_grippers()` 在已下发的张开动作返回前维持双臂目标，再给已接管的左爪卸力并关闭连接。影子模式发生反馈异常或断连时按 `release=False` 关闭，不把异常当作松手指令。关闭串口本身不改变扭矩状态，无法据此判断夹爪已松开或仍能保持物体。
 
 工作线程只保存最新意图，有效期从右爪采样时算起 100 ms。相同意图只更新有效期。常规采样轮次之间等待 20 ms，动作变化可提前唤醒。`_read()` 检查型号 2825、ID、故障和待执行指令。托管时还检查位置模式、供电、零点偏移和舵机限位是否覆盖标定区间。接管后检查运行限矩和使能位。温度只读。**这套主从控制流程尚未经过真机联调。**

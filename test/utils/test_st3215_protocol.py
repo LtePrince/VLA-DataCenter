@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.utils.communication import SerialLink
-from vla_datacenter.utils.protocol import ST3215Protocol
+from vla_datacenter.utils.protocol import ST3215Protocol, st3215_protocol
 
 _PING = bytes.fromhex("ff ff 07 02 01 f5")
 _READ_LIMIT = bytes.fromhex("ff ff 07 04 02 30 02 c0")
@@ -77,6 +77,24 @@ def test_exchange(method, args, packet, reply, expected, echo):
     link.write.assert_called_once_with(packet)
     assert result == expected
     assert len(set(link.deadlines)) == 1  # 回显和应答共用截止时间
+
+
+@pytest.mark.parametrize(
+    ("options", "timeout"), [({}, 0.010), ({"timeout": 0.025}, 0.025)]
+)
+def test_response_deadline_starts_after_write(monkeypatch, options, timeout):
+    clock = Mock()
+    clock.monotonic.return_value = 10.0
+    monkeypatch.setattr(st3215_protocol, "time", clock)
+    link = _link(_READ_LIMIT + _LIMIT_REPLY)
+
+    def write(packet):
+        clock.monotonic.return_value += 0.004
+        return len(packet)
+
+    link.write.side_effect = write
+    assert ST3215Protocol(link, **options).read_registers(7, 48, 2) == b"\xc8\x00"
+    assert link.deadlines == pytest.approx([10.004 + timeout] * 2)
 
 
 def test_largest_frames_reaching_last_register():

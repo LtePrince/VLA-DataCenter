@@ -19,7 +19,7 @@ def settings():
 def test_2080_trigger_and_independent_servo_settings(settings):
     config = GripperConfig.model_validate(settings)
     assert (config.trigger.press_deg, config.trigger.release_deg) == (19.5, 24.26)
-    assert config.trigger.release_delay_s == 3.0
+    assert config.trigger.release_delay_s == 1.0
     assert config.calibration.width(1921) == 0
     assert config.calibration.width(2722) == 179
     params = config.servo_config()
@@ -46,6 +46,11 @@ def test_reject_invalid_thresholds(settings, press, release):
     settings["trigger"] = {"press_deg": press, "release_deg": release}
     with pytest.raises(ValidationError):
         GripperConfig.model_validate(settings)
+
+
+def test_release_delay_defaults_to_one_second(settings):
+    del settings["trigger"]["release_delay_s"]
+    assert GripperConfig.model_validate(settings).trigger.release_delay_s == 1.0
 
 
 @pytest.mark.parametrize("delay", [-1, float("inf"), float("nan")])

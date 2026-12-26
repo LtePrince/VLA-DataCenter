@@ -25,7 +25,7 @@ class MemoryPort:
         self.reg = bytearray(_REGISTERS)
         self.writes = []
         self.pending = b""
-        self.timeout = 0.006
+        self.timeout = 0.010
         self.is_open = False
         self.unload_reads = 0
         self.reject_grip = False

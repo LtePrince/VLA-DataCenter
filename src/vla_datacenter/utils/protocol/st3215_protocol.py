@@ -26,13 +26,13 @@ class ST3215Protocol:
     def __init__(
         self,
         link: SerialLink,
-        timeout: float = 0.006,
+        timeout: float = 0.010,
     ):
         """
         初始化协议对象。
 
         link: 串口通信链路对象。
-        timeout: 单次请求的应答接收超时时间，单位为秒。
+        timeout: 请求写完后接收回显和应答的总时限，单位为秒，默认 10 毫秒。
         """
         self._link = link
         self._timeout = timeout

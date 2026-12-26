@@ -76,19 +76,19 @@ def test_newer_release_supersedes_press_before_worker_writes(station):
     assert _GRIP not in station.port.writes
 
 
-def test_hold_until_strictly_over_three_seconds_and_cancel_on_press(station):
+def test_hold_until_strictly_over_one_second_and_cancel_on_press(station):
     pair = station.connect()
     _until(pair, lambda _: pair.ready)
     station.msg.value = 18
     _until(pair, lambda s: s["follower_load"] == 200)
     writes = station.port.writes.copy()
-    # 用整数个 1/16 秒验证恰好 3 秒的边界，期间保持手柄反馈。
+    # 用整数个 1/16 秒验证恰好 1 秒的边界，期间保持手柄反馈。
     clock = station.clock
     clock.period = 0
     for attempt in range(2):
         station.msg.value = 24.26
         start = clock.now
-        for tick in range(49):
+        for tick in range(17):
             clock.now = start + tick / 16
             sample = pair.step()
             assert pair.ready and sample["release_pending"]
@@ -133,7 +133,7 @@ def test_duplicate_release_frame_cannot_fire_timer(station):
     clock = station.clock
     clock.period = 0
     start = clock.now
-    for tick in range(49):
+    for tick in range(17):
         clock.now = start + tick / 16
         sample = pair.step()
     assert sample["release_pending"]

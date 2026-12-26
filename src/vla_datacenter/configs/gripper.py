@@ -66,7 +66,7 @@ class Trigger(BaseModel):
     model_config = _CALIBRATION_CONFIG
     press_deg: float
     release_deg: float
-    release_delay_s: float = Field(default=3.0, ge=0)
+    release_delay_s: float = Field(default=1.0, ge=0)
 
 
 class GripperConfig(BaseModel):

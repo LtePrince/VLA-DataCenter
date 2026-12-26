@@ -18,7 +18,7 @@ class SerialConfig:
     bytesize: int = 8  # 每个字符的数据位数，不含起始位、校验位和停止位
     parity: str = "N"  # 校验方式，N 为无校验，E 为偶校验，O 为奇校验
     stopbits: int = 1  # 每个字符末尾的停止位数
-    timeout: float = 0.006  # 单次读取超时，单位为秒，默认 6 毫秒
+    timeout: float = 0.010  # 单次读取超时，单位为秒，默认 10 毫秒
     write_timeout: float = 0.010  # 单次写入超时，单位为秒，默认 10 毫秒
     exclusive: bool = True  # 是否请求独占打开串口（仅 POSIX 平台）
 
@@ -140,8 +140,8 @@ class SerialLink:
         """在截止时间前读满 size 个字节并返回，未读满则抛出超时异常。
 
         size 是本次需要的总字节数。deadline 是与 time.monotonic() 使用
-        同一时钟的绝对截止时间，单位为秒。例如，允许总共等待 6 毫秒时，
-        传入 time.monotonic() + 0.006。分次读取时共用同一个截止时间。
+        同一时钟的绝对截止时间，单位为秒。例如，允许总共等待 10 毫秒时，
+        传入 time.monotonic() + 0.010。分次读取时共用同一个截止时间。
         """
         _check_size(size)
         if type(deadline) not in (int, float) or not math.isfinite(deadline):

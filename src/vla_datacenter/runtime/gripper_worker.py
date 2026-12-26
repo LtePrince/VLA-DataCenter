@@ -12,7 +12,7 @@ from vla_datacenter.types.st3215 import ServoMode
 
 _POLL = 0.02
 _OPEN_TIMEOUT = 12.0
-_RELEASE_LOAD = 50  # move() 超过 5% 会失能，卸力后的首帧可能仍是夹持负载。
+_RELEASE_LOAD = 50  # 卸力后的首帧可能仍是夹持负载，等负载降至 5% 再张开。
 
 
 class FollowerSample(NamedTuple):
@@ -140,7 +140,7 @@ class GripperWorker:
         if not self.follower.move(1.0):
             # 驱动已经确认失能，不重复下发。
             self._owned = False
-            raise RuntimeError("左夹爪张开负载超过 5%，已失能")
+            raise RuntimeError("左夹爪张开时负载持续超过 5%，已失能")
         self._applied = False
         self._read()
         self._opening_since = None

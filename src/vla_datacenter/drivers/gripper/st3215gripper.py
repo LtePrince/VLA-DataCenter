@@ -1,5 +1,6 @@
 """基于 ST3215 舵机的夹爪驱动。"""
 
+import logging
 import time
 from collections import deque
 from dataclasses import replace
@@ -10,12 +11,15 @@ from vla_datacenter.types.st3215 import ServoMode
 from .base import ServoState
 from .st3215servo import ST3215Servo
 
+_log = logging.getLogger(__name__)
+
 
 class ST3215Gripper:
     """管理单个夹爪的舵机连接、配置和状态快照。"""
 
     _GRIP_COUNT = 1700  # 2080 左爪夹持目标，独立于普通全闭标定点
-    _LOAD_LIMIT = 50  # 每格 0.1%，超过 5% 时失能
+    _LOAD_LIMIT = 50  # 每格 0.1%，负载阈值为 5%
+    _OVERLOAD_FRAMES = 3  # 连续超过阈值的反馈帧数
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
     _CALIBRATION_SPAN = (600, 1300)  # 2080 夹爪的有效行程
@@ -124,7 +128,7 @@ class ST3215Gripper:
         return self.read()
 
     def move(self, opening: float) -> bool:
-        """按标定开度运动，持续回读直到到位或负载超过 5% 后失能。
+        """按标定开度运动，持续回读直到到位或连续 3 帧负载超过 5% 后失能。
 
         opening: 归一化开度，0.0 全闭，1.0 全开。写入位置可能使舵机上力。
         正常到位返回 True，超载并确认失能后返回 False。
@@ -138,14 +142,33 @@ class ST3215Gripper:
             raise ValueError("夹爪全闭与全开标定位置重合")
         position = round(config.closed_count + opening * span)
 
+        overload_frames = 0
         state = self._move_to(position)
         while True:
-            if state.load > self._LOAD_LIMIT:
+            overload_frames = (
+                overload_frames + 1 if state.load > self._LOAD_LIMIT else 0
+            )
+            if overload_frames >= self._OVERLOAD_FRAMES:
                 self.disable()
+                _log.warning(
+                    "夹爪连续 %d 帧超载，已失能，触发帧 load=%d current=%d "
+                    "speed=%d position=%d goal=%d",
+                    overload_frames,
+                    state.load,
+                    state.current,
+                    state.speed,
+                    state.position,
+                    state.goal,
+                )
                 return False
-            # 起步前的首帧可能仍显示静止，需要结合实测位置判断到位。
+            # 到位帧负载偏高时继续采样，等负载恢复或确认超载。
             at_target = abs(state.position - position) <= self._POSITION_TOLERANCE
-            if at_target and not state.moving and not state.speed:
+            if (
+                not overload_frames
+                and at_target
+                and not state.moving
+                and not state.speed
+            ):
                 return True
             time.sleep(0.01)
             state = self.read()
