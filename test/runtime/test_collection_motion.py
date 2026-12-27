@@ -191,6 +191,79 @@ def test_validate_both_waypoints_before_commands(rig, target):
     assert not left.sent and not right.sent
 
 
+def _j4(degrees):
+    return [0.0, 0.0, 0.0, degrees, 0.0, 0.0, 0.0]
+
+
+@pytest.fixture
+def margin_rig(rig):
+    pair, left, right = rig
+    for device in (left, right):
+        config = device.get_config()
+        # 放宽虚拟 SDK 的 ±1.5 rad，令 J4 由现场原始限位和工作余量约束。
+        config["joint_limits"]["joint4"] = (-3.0, 3.0)
+        device.get_config = Mock(return_value=config)
+    left.status.mode_feedback = left.status.motion_status = 1
+    left.angles[3] = math.radians(122.161)
+    right.angles[3] = math.radians(121)
+    return pair, left, right
+
+
+@pytest.mark.parametrize(
+    "start,goal,via",
+    [(122.161, 120, False), (122.161, 110.23, True), (121.05, 121, False)],
+)
+def test_standalone_home_retreats_smoothly_from_j4_margin(margin_rig, start, goal, via):
+    pair, left, _ = margin_rig
+    left.angles[3] = math.radians(start)
+    pair.open()
+    pair.home(_j4(goal), _j4(109.45), Event())
+    targets = [msg["p_des"] for msg in left.sent[3::7]]
+    assert targets[0] == targets[1] == math.radians(start)
+    boundary = math.radians(121)
+    first_inside = next(i for i, target in enumerate(targets) if target <= boundary)
+    assert any(boundary < q < targets[0] for q in targets[:first_inside])
+    assert all(a >= b for a, b in zip(targets[:first_inside], targets[1:]))
+    assert max(targets[first_inside:]) <= boundary
+    assert (
+        max(abs(a - b) for a, b in zip(targets, targets[1:]))
+        <= math.radians(0.3) + 1e-12
+    )
+    assert min(targets) == pytest.approx(math.radians(109.45 if via else goal))
+    assert targets[-1] == left.angles[3] == pytest.approx(math.radians(goal))
+
+
+@pytest.mark.parametrize("action", ["shadow", "goal", "via", "outside"])
+def test_j4_margin_exception_only_allows_standalone_home_start(margin_rig, action):
+    pair, left, right = margin_rig
+    if action == "outside":
+        left.angles[3] = math.radians(123.01)
+        with pytest.raises(ArmNotReady, match="越界"):
+            pair.open()
+    else:
+        pair.open()
+        with pytest.raises(ArmNotReady, match="限位"):
+            if action == "shadow":
+                pair.prepare_shadow()
+            else:
+                goal = 121.1 if action == "goal" else 120
+                via = 121.1 if action == "via" else 110
+                pair.home(_j4(goal), _j4(via), Event())
+    assert not left.sent and not right.sent
+
+
+def test_home_rejects_actual_j4_stuck_in_margin_despite_small_tracking_error(
+    margin_rig,
+):
+    pair, left, _ = margin_rig
+    left.move_mit = type(left).move_mit.__get__(left)
+    pair.open()
+    with pytest.raises(ArmNotReady):
+        pair.home(_j4(120), _j4(110), Event())
+    assert left.sent[-4]["p_des"] == pytest.approx(math.radians(120))
+    assert left.angles[3] == math.radians(122.161)
+
+
 def test_stuck_and_tracking_failures(rig):
     pair, left, right = rig
     right.move_mit = type(right).move_mit.__get__(right)

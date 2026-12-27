@@ -139,7 +139,9 @@ class MotionManager:
             home = self.get_home()
             if home.revision != revision:
                 raise Conflict("HOME 已更改，请重新确认")
-            self._arms.require_ready(stationary=resume_shadow)
+            self._arms.require_ready(
+                stationary=resume_shadow, standalone_home=not resume_shadow
+            )
             if resume_shadow:
                 # 采样时运动线程仍在运行，交付回位请求前再核对一次。
                 if not self.following:

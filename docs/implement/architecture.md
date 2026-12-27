@@ -306,7 +306,7 @@ def read_once(kind, builders):
 
 ## 人工模式切换与启动检查
 
-关节 GET 保留 `control_mode` 和 `mode_feedback` 的 SDK 枚举。新增 `startup_issue` 和 `mode_issue`，各自为当前单臂阻塞原因或 null。二者基于同一个被动快照，不包含任务互斥、控制锁、固件查询或双臂对位。采集动作在提交时重新读取两臂并检查锁。条件冲突返回 409，无需启动运动线程。启动检查和持锁后的运动循环共用 `motion_mode_issue()`。两臂必须保持 CAN 控制，左臂允许 MOVE_J 或 MOVE_MIT，右臂仅允许 MOVE_MIT。开始影子时再次核对七轴差。
+关节 GET 保留 `control_mode` 和 `mode_feedback` 的 SDK 枚举。`startup_issue`、`home_issue` 和 `mode_issue` 分别表示常规启动、独立回 HOME、人工切换模式的阻塞原因，无阻塞时为 null。三者基于同一个被动快照，不包含任务互斥、控制锁、固件查询或双臂对位。采集动作在提交时重新读取两臂并检查锁。条件冲突返回 409，无需启动运动线程。启动检查和持锁后的运动循环共用 `motion_mode_issue()`。两臂必须保持 CAN 控制，左臂允许 MOVE_J 或 MOVE_MIT，右臂仅允许 MOVE_MIT。开始影子时再次核对七轴差。
 
 [人工切换接口](../../src/vla_datacenter/api/arm_mode.py) 使用同源 JSON `POST /api/arms/{side}/mode`。仅允许以下六个字段，路径侧别限 left、right。
 
@@ -406,6 +406,8 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 ### 双臂回 HOME
 
 跟随中提交 `return_home` 须额外传 `resume_shadow: true`，独立回位省略该字段。请求与影子状态不匹配、正在录制或保存、影子启停中或已有回位任务均返回 409。跟随中回位还须确认当前线程存活、双锁归本服务、两侧七轴速度反馈均在 ±0.02 rad/s 以内。受理后 `state=homing`、`shadow.state=on`、`shadow.busy=true`。
+
+独立回位时，`ArmManager.require_ready(standalone_home=True)` 允许起点进入驱动限位内侧的 2° 余量区。途经点与 HOME 始终按工作限位检查。若接管时的静止实测角处于余量区，`MotionPair` 仅对原位持位和首段单调插值使用驱动原始限位。即使剩余角度不足 0.1°，该段也须执行，实测重新进入工作区并满足到位要求后才能继续。后续各段和影子内回位使用原有 2° 余量。
 
 两种回位都沿原关节轨迹执行，不增加抬升段。回程中不发左爪位置或右爪回弹指令。需要卸力时须确认成功才能继续。
 

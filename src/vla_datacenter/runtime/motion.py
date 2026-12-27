@@ -16,6 +16,7 @@ from vla_datacenter.drivers.arm import (
     ArmSample,
 )
 from vla_datacenter.drivers.arm.control import ControlLease, control_session
+from vla_datacenter.drivers.arm.home import LIMITS_DEG as WORK_LIMITS_DEG
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.gripper_manager import GripperManager
 from vla_datacenter.runtime.grippers import GripperPair
@@ -72,6 +73,14 @@ def _angles(values: list[float]) -> _Position:
     ):
         raise ArmNotReady("HOME 和途经点必须各有七个有效角度")
     return tuple(map(math.radians, values))
+
+
+def _in_work_area(poses: _Poses) -> bool:
+    return all(
+        math.radians(lo) <= angle <= math.radians(hi)
+        for q in poses.values()
+        for angle, (lo, hi) in zip(q, WORK_LIMITS_DEG, strict=True)
+    )
 
 
 def _gravity():
@@ -342,6 +351,7 @@ class MotionPair:
         kd: float = 0.8,
         stop: Event | None = None,
         before_send: Callable[[], None] | None = None,
+        retreat: bool = False,
     ) -> _Poses:
         started = time.monotonic()
         effort = _ZERO
@@ -350,7 +360,7 @@ class MotionPair:
         measured = self._measure()
         oldest = self._measurement[0]
         for side, arm in self._arms.items():
-            arm.validate_target(targets[side], _MARGIN)
+            arm.validate_target(targets[side], 0.0 if retreat else _MARGIN)
             if _distance(measured[side], targets[side]) > _TRACKING:
                 raise ArmNotReady(f"{arm.channel} 跟踪偏差超过 5°")
 
@@ -390,7 +400,9 @@ class MotionPair:
             raise ArmNotReady("双臂控制周期超时")
         time.sleep(max(0.0, _PERIOD - elapsed))
 
-    def _establish(self, q: _Poses, stop: Event | None = None):
+    def _establish(
+        self, q: _Poses, stop: Event | None = None, *, retreat: bool = False
+    ):
         self._first = None
         self._pending.clear()
         self._confirmed = False
@@ -399,13 +411,13 @@ class MotionPair:
             start = time.monotonic()
             if start >= deadline:
                 raise self._confirmation_timeout()
-            self._drive(q, stop=stop)
+            self._drive(q, stop=stop, retreat=retreat)
             self._pause(start)
 
-    def _segment(self, goal: _Position, stop: Event):
+    def _segment(self, goal: _Position, stop: Event, *, retreat: bool = False):
         origin = self._last
         distance = max(_distance(q, goal) for q in origin.values())
-        if distance <= math.radians(0.1):
+        if not retreat and distance <= math.radians(0.1):
             return
         for scale in _home_progress(distance):
             start = time.monotonic()
@@ -415,6 +427,7 @@ class MotionPair:
                     for k, q in origin.items()
                 },
                 stop=stop,
+                retreat=retreat,
             )
             self._pause(start)
         deadline = time.monotonic() + 1.5
@@ -422,7 +435,9 @@ class MotionPair:
         while time.monotonic() < deadline:
             start = time.monotonic()
             actual = self._drive(self._last, stop=stop)
-            if all(_distance(q, goal) <= _MATCH for q in actual.values()):
+            if all(_distance(q, goal) <= _MATCH for q in actual.values()) and (
+                not retreat or _in_work_area(actual)
+            ):
                 if stable is None:
                     stable = start
                 elif start - stable >= 0.16:
@@ -496,18 +511,25 @@ class MotionPair:
                 self._check_home(stop)
             current = self._stationary(hold_stop=stop if resuming else None)
             self._check_home(stop)
+            # 仅独立回位的原位持位和首段插值可从 2° 余量区起步。
+            # 途经点和 HOME 均已校验，首段各轴从实测角单调移向工作区内。
+            retreat = not resuming and not _in_work_area(current)
             near = all(_distance(q, goal) <= _MATCH for q in current.values())
             if (
                 reset is not None
                 or resuming
+                or retreat
                 or not all(
                     _distance(q, goal) <= math.radians(0.1) for q in current.values()
                 )
             ):
-                self._establish(self._last if resuming else current, stop)
+                self._establish(
+                    self._last if resuming else current, stop, retreat=retreat
+                )
                 if not near:
-                    self._segment(via, stop)
-                self._segment(goal, stop)
+                    self._segment(via, stop, retreat=retreat)
+                    retreat = False
+                self._segment(goal, stop, retreat=retreat)
             if reset is not None or resuming:
                 current = self._stationary(hold_stop=stop)
                 if any(_distance(q, goal) > _MATCH for q in current.values()):

@@ -437,6 +437,42 @@ def test_left_unreached_j_allows_home_shadow_and_recording(rig, monkeypatch):
     until(client, lambda s: s["session"] is None)
 
 
+@pytest.mark.parametrize(
+    "angle,allowed", [(122.161, True), (-57, True), (123.01, False)]
+)
+def test_only_standalone_home_accepts_start_in_margin(rig, monkeypatch, angle, allowed):
+    client, pair, _, _ = rig
+
+    def feedback(channel, profile):
+        sample = _feedback(channel, profile)
+        if channel != CHANNELS["left"]:
+            return sample
+        axes = list(sample.joints)
+        axes[3] = replace(axes[3], position_rad=math.radians(angle))
+        return replace(sample, joints=tuple(axes), mode_feedback="MOVE_J")
+
+    revision = client.get(URL + "home").json()["revision"]
+    with monkeypatch.context() as patch:
+        patch.setattr(joints, "read_feedback", feedback)
+        status = client.get("/api/arms/left/joints").json()
+        assert status["startup_issue"] == status["mode_issue"] == "J4 角度超出工作限位"
+        assert (status["home_issue"] is None) == allowed
+        assert action(client, "shadow_on") == 409
+        assert action(client, "return_home", revision=revision) == (
+            202 if allowed else 409
+        )
+        until(client, lambda s: s["state"] == "idle")
+        assert pair.steps == (
+            ["open", (CAMDOWN.home_deg, CAMDOWN.via_deg), "close"] if allowed else []
+        )
+
+    shadow(client)
+    monkeypatch.setattr(joints, "read_feedback", feedback)
+    assert action(client, "return_home", revision=revision, resume_shadow=True) == 409
+    assert action(client, "shadow_off") == 202
+    until(client, lambda s: s["shadow"]["state"] == "off")
+
+
 def test_alignment_required_only_for_shadow(rig, monkeypatch):
     client, pair, _, _ = rig
 

@@ -18,6 +18,7 @@ router = APIRouter(tags=["机械臂状态"])
 @dataclass(frozen=True)
 class JointStatus(JointSnapshot):
     startup_issue: str | None
+    home_issue: str | None
     mode_issue: str | None
 
 
@@ -37,6 +38,7 @@ def joints(
     驱动与电机温度（摄氏度）及驱动保护标志，缺失的反馈为 null。
     末端法兰在基座坐标系中的位置以米表示，姿态按 Rx、Ry、Rz 返回弧度。
     startup_issue 是该臂当前未满足的启动条件。为 null 时仍需复核双臂锁与任务条件。
+    home_issue 只用于独立回 HOME，允许从驱动限位内的工作余量区回位。
     mode_issue 是人工切换控制来源与运动模式的单臂限制原因。
     三组位姿反馈不完整或无效时，位置和姿态同时返回 null。
     """
@@ -46,6 +48,7 @@ def joints(
         return JointStatus(
             **vars(snapshot),
             startup_issue=startup_issue(snapshot),
+            home_issue=startup_issue(snapshot, standalone_home=True),
             mode_issue=mode_issue(snapshot),
         )
     except FeedbackUnavailable as exc:

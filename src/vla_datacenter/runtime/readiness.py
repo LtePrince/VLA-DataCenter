@@ -4,7 +4,8 @@ import math
 import time
 
 from vla_datacenter.configs import Side
-from vla_datacenter.drivers.arm.home import LIMITS_DEG
+from vla_datacenter.drivers.arm.home import LIMITS_DEG as WORK_LIMITS_DEG
+from vla_datacenter.drivers.arm.nero import LIMITS_DEG as DRIVER_LIMITS_DEG
 from vla_datacenter.runtime.joints import JointSnapshot
 
 
@@ -17,7 +18,9 @@ def motion_mode_issue(side: Side, mode: str | None) -> str | None:
     return "请切换至 MOVE_MIT"
 
 
-def device_issue(snapshot: JointSnapshot) -> str | None:
+def device_issue(
+    snapshot: JointSnapshot, *, standalone_home: bool = False
+) -> str | None:
     """检查机械臂反馈、使能与故障状态，不要求指定的控制来源或运动模式。"""
     if (
         not 0 <= snapshot.age_ms <= 150
@@ -37,6 +40,7 @@ def device_issue(snapshot: JointSnapshot) -> str | None:
         return "请退出示教模式" if snapshot.teach_status else "缺少示教状态"
     if len(snapshot.joints) != 7:
         return "七轴反馈不完整"
+    limits = DRIVER_LIMITS_DEG if standalone_home else WORK_LIMITS_DEG
     for i, joint in enumerate(snapshot.joints, 1):
         if joint.index != i or joint.flags is None or joint.enabled is None:
             return f"缺少 J{i} 驱动反馈"
@@ -44,15 +48,17 @@ def device_issue(snapshot: JointSnapshot) -> str | None:
             return f"J{i} 驱动器异常"
         if joint.enabled is not True:
             return f"J{i} 未使能"
-        low, high = LIMITS_DEG[i - 1]
+        low, high = limits[i - 1]
         if not math.radians(low) <= joint.position_rad <= math.radians(high):
             return f"J{i} 角度超出工作限位"
     return None
 
 
-def startup_issue(snapshot: JointSnapshot) -> str | None:
+def startup_issue(
+    snapshot: JointSnapshot, *, standalone_home: bool = False
+) -> str | None:
     """只判断传入的被动反馈，不打开设备，不切换模式。"""
-    if issue := device_issue(snapshot):
+    if issue := device_issue(snapshot, standalone_home=standalone_home):
         return issue
     if snapshot.control_mode != "CAN_CTRL":
         return "请切换至 CAN"

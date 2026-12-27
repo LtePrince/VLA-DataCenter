@@ -115,7 +115,13 @@ class ArmManager:
             finally:
                 arm.close()
 
-    def require_ready(self, *, align: bool = False, stationary: bool = False) -> None:
+    def require_ready(
+        self,
+        *,
+        align: bool = False,
+        stationary: bool = False,
+        standalone_home: bool = False,
+    ) -> None:
         """启动动作前重新采样双臂，复核控制锁和反馈时效。"""
         snapshots = {}
         labels = {"left": "左臂", "right": "右臂"}
@@ -130,7 +136,7 @@ class ArmManager:
         self.resources.check_locks()
         # 等两臂都返回后再判定时效，以免等待另一臂期间首个快照已过期。
         for side, sample in snapshots.items():
-            if issue := startup_issue(sample):
+            if issue := startup_issue(sample, standalone_home=standalone_home):
                 raise Conflict(f"{labels[side]}{issue}")
             if stationary and not sample.stationary:
                 raise Conflict(f"请等待{labels[side]}静止且速度反馈正常再回 HOME")
