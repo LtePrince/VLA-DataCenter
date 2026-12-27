@@ -55,7 +55,7 @@ def _follower():
 
     def grip():
         # 模拟夹到物体，负载上升且实测位置没有达到目标。
-        update(position=2100, goal=1700, enabled=True, load=180, opening=179 / 801)
+        update(position=2100, goal=1821, enabled=True, load=180, opening=179 / 801)
 
     follower.read.side_effect = lambda: follower.state
     follower.move.side_effect = move

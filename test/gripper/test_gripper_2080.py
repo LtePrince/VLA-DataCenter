@@ -16,6 +16,7 @@ from vla_datacenter.runtime import grippers
 from .test_st3215_feedback import _REGISTERS
 
 _CONFIG = Path(__file__).resolve().parents[2] / "configs/gripper_2080.json"
+_GRIP_GOAL = 1921 - 100
 
 
 class MemoryPort:
@@ -65,7 +66,7 @@ class MemoryPort:
                 _, goal, _, _ = struct.unpack("<BHHH", payload)
                 self.reg[40] = 1
                 struct.pack_into("<H", self.reg, 67, goal)
-                if goal == 1700:
+                if goal == _GRIP_GOAL:
                     struct.pack_into("<HHH", self.reg, 56, 1928, 0, 200)
                     struct.pack_into("<H", self.reg, 69, 0x8000 | 47)
                     if self.reject_grip:
@@ -147,7 +148,7 @@ def _until(pair, done):
 
 
 _OPEN = struct.pack("<BBHHH", 41, 10, 2722, 0, 200)
-_GRIP = struct.pack("<BBHHH", 41, 10, 1700, 0, 200)
+_GRIP = struct.pack("<BBHHH", 41, 10, _GRIP_GOAL, 0, 200)
 _DISABLE = bytes((40, 0))
 
 
@@ -171,7 +172,7 @@ def test_trigger_on_real_driver_and_protocol(station):
     rig.msg.value = 19.5
     sample = _until(pair, lambda s: s["follower_count"] == 1928)
     assert sample["master_deg"] == 19.5 and sample["grip_requested"] is True
-    assert sample["follower_goal"] == 1700 and sample["follower_load"] == 200
+    assert sample["follower_goal"] == _GRIP_GOAL and sample["follower_load"] == 200
     assert sample["follower_opening"] == pytest.approx(7 / 801)
     assert sample["follower_current_raw"] == -47
 

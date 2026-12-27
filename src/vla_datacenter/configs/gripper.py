@@ -1,7 +1,11 @@
 """独立夹爪配置及标定。未配置时不接入任一夹爪。"""
 
+import hashlib
+import json
 import os
 import stat
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Self
 
@@ -10,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .st3215gripper import ST3215GripperConfig
 
 REST_TOLERANCE_DEG = 1.0
+_MAX_CONFIG_BYTES = 16384
 _CALIBRATION_CONFIG = ConfigDict(
     frozen=True, strict=True, extra="forbid", allow_inf_nan=False
 )
@@ -119,20 +124,132 @@ class GripperConfig(BaseModel):
         )
 
 
-def load_gripper_config() -> GripperConfig | None:
+class GripperConfigChanged(RuntimeError):
+    """标定期间现场配置发生变化，禁止套用旧结果。"""
+
+
+@dataclass(frozen=True, slots=True)
+class GripperConfigSnapshot:
+    path: Path
+    config: GripperConfig
+    revision: str
+
+
+def _config_path() -> Path | None:
     name = os.getenv("VLA_GRIPPER_CONFIG")
-    if not name:
+    return Path(name).expanduser().absolute() if name else None
+
+
+def _read_file(path: Path) -> tuple[bytes, os.stat_result]:
+    # 检查和读取同一个文件描述符，拒绝符号链接和可能阻塞的管道。
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=opener) as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid not in (0, os.geteuid())
+            or info.st_mode & 0o022
+            or info.st_size > _MAX_CONFIG_BYTES
+        ):
+            raise RuntimeError("夹爪配置文件或权限异常")
+        raw = stream.read(_MAX_CONFIG_BYTES + 1)
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise RuntimeError("夹爪配置文件过大")
+    return raw, info
+
+
+def _revision(path: Path, raw: bytes) -> str:
+    return hashlib.sha256(os.fsencode(path) + b"\0" + raw).hexdigest()
+
+
+def _snapshot(path: Path, raw: bytes) -> GripperConfigSnapshot:
+    return GripperConfigSnapshot(
+        path, GripperConfig.model_validate_json(raw), _revision(path, raw)
+    )
+
+
+def read_gripper_config_snapshot() -> GripperConfigSnapshot | None:
+    """读取标定所用的现场配置，版本同时绑定文件路径和原始内容。"""
+    path = _config_path()
+    if path is None:
         return None
-    path = Path(name).expanduser()
-    info = path.lstat()
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid not in (0, os.geteuid())
-        or info.st_mode & 0o022
-        or info.st_size > 16384
-    ):
-        raise RuntimeError("夹爪配置文件或权限异常")
-    return GripperConfig.model_validate_json(path.read_bytes())
+    raw, _ = _read_file(path)
+    return _snapshot(path, raw)
+
+
+def load_gripper_config() -> GripperConfig | None:
+    snapshot = read_gripper_config_snapshot()
+    return snapshot.config if snapshot else None
+
+
+def _unchanged(snapshot: GripperConfigSnapshot) -> tuple[bytes, os.stat_result]:
+    if _config_path() != snapshot.path:
+        raise GripperConfigChanged("夹爪配置路径已变更，请重新标定")
+    try:
+        raw, info = _read_file(snapshot.path)
+    except FileNotFoundError as exc:
+        raise GripperConfigChanged("夹爪配置文件已移除，请重新标定") from exc
+    if _revision(snapshot.path, raw) != snapshot.revision:
+        raise GripperConfigChanged("夹爪配置已变更，请重新标定")
+    return raw, info
+
+
+def save_gripper_calibration(
+    snapshot: GripperConfigSnapshot,
+    *,
+    closed_count: int,
+    open_count: int,
+    offset_raw: int,
+) -> GripperConfigSnapshot:
+    """只写回左爪两端和零点偏移，现场文件省略的默认项仍然省略。"""
+    import fcntl
+
+    path = snapshot.path
+    # 与 HOME 配置一样锁住目录，原子替换文件后仍能维持写入互斥。
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise GripperConfigChanged("配置正在保存，请稍后重试") from exc
+        raw, info = _unchanged(snapshot)
+        if not os.access(path, os.W_OK):
+            raise PermissionError("夹爪配置文件不可写")
+        data = json.loads(raw)
+        if not data.get("calibration"):
+            raise ValueError("未配置夹爪标定参数")
+        data["calibration"].update(
+            closed_count=closed_count, open_count=open_count, offset_raw=offset_raw
+        )
+        encoded = (
+            json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        ).encode()
+        if len(encoded) > _MAX_CONFIG_BYTES:
+            raise ValueError("夹爪配置文件过大")
+        saved = _snapshot(path, encoded)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+            try:
+                os.fchown(tmp.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(tmp.fileno(), info.st_mode & 0o777)
+                tmp.write(encoded)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                _, latest = _unchanged(snapshot)
+                if (
+                    not os.path.samestat(info, latest)
+                    or info.st_ctime_ns != latest.st_ctime_ns
+                ):
+                    raise GripperConfigChanged("写入期间夹爪配置已变更，请重新标定")
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+        os.fsync(directory)
+        return saved
+    finally:
+        os.close(directory)
 
 
 def gripper_status() -> dict:

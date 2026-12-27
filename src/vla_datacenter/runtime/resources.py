@@ -32,6 +32,7 @@ class ResourceManager:
         self._commands = Lock()
         self.lock = RLock()
         self.closed = False
+        self.calibrating = False
         self._motion: MotionOwner | None = None
         self._session: str | None = None
 
@@ -58,10 +59,20 @@ class ResourceManager:
     def manual_arm(self) -> Iterator[None]:
         with self.command():
             with self.lock:
-                if self._session is not None or self._motion is not None:
-                    raise Conflict("请先停止采集、影子模式和回 HOME")
+                if issue := self.manual_issue():
+                    raise Conflict(issue)
             # 单臂操作期间保留命令互斥，允许状态轮询。
             yield
+
+    def manual_issue(self) -> str | None:
+        """在状态锁内判断人工操作与后台任务是否冲突。"""
+        if self.closed:
+            return "采集服务正在关闭"
+        if self.calibrating:
+            return "左夹爪正在标定"
+        if self._session is not None or self._motion is not None:
+            return "请先停止采集、影子模式和回 HOME"
+        return None
 
     def check_session(self, session: str | None, *, stopping: bool = False) -> None:
         if session != self._session:
@@ -88,7 +99,7 @@ class ResourceManager:
             raise Conflict(_BUSY)
 
     def claim_motion(self, owner: MotionOwner) -> None:
-        if self._motion is not None or self._session is not None:
+        if self.calibrating or self._motion is not None or self._session is not None:
             raise Conflict(_BUSY)
         self._motion = owner
 
@@ -120,6 +131,8 @@ class ResourceManager:
                 raise Conflict(f"{config.channel} 控制锁被占用或状态未知")
 
     def check_locks(self) -> None:
+        if self.calibrating:
+            raise Conflict("左夹爪正在标定")
         if self._motion is not None:
             self.require_owned()
         else:

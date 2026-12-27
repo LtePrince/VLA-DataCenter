@@ -413,7 +413,7 @@ def test_move_waits_for_settled_position_without_resending(gripper, sample):
 
 def test_reset_after_grip_opens_then_initializes_once(gripper, sample):
     servo = gripper._servo
-    held = replace(sample, position=1733, goal=1700, load=200, speed=0, moving=False)
+    held = replace(sample, position=1928, goal=1821, load=200, speed=0, moving=False)
     opened = replace(
         sample,
         position=2722,
@@ -430,7 +430,7 @@ def test_reset_after_grip_opens_then_initializes_once(gripper, sample):
     gripper.reset()
     assert servo.mock_calls == [
         call.read(),
-        call.move(1700, 100, 5, mode=sample.mode),
+        call.move(1821, 100, 5, mode=sample.mode),
         call.read(),
         call.move(2722, 100, 5, mode=sample.mode),
         call.read(),
@@ -461,15 +461,15 @@ def test_move_reuses_snapshot_with_reversed_calibration(gripper, config, sample)
 
 
 def test_grip_keeps_target_when_contact_stops_motion(config):
-    """重现左爪在 1733 格、负载 20% 时维持 1700 格夹持目标的反馈。"""
+    """夹到薄物体时维持相对全闭点的夹持目标。"""
     with patch("vla_datacenter.drivers.gripper.st3215servo.ST3215Protocol") as protocol:
         gripper = ST3215Gripper("sim", 7, config)
         registers = bytearray(71)
         registers[40] = 1
         registers[48:50] = (200).to_bytes(2, "little")
-        registers[56:58] = (1733).to_bytes(2, "little")
+        registers[56:58] = (1928).to_bytes(2, "little")
         before = bytes(registers[3:])
-        registers[42:44] = (1700).to_bytes(2, "little")
+        registers[42:44] = (1821).to_bytes(2, "little")
         registers[60] = 200
         bus = protocol.return_value
         bus.read_registers.side_effect = [before, bytes(registers[3:])]
@@ -478,14 +478,25 @@ def test_grip_keeps_target_when_contact_stops_motion(config):
 
     assert bus.mock_calls == [
         call.read_registers(7, 3, 68),
-        call.write_registers(7, 41, bytes.fromhex("05 a4 06 00 00 64 00")),
+        call.write_registers(7, 41, bytes.fromhex("05 1d 07 00 00 64 00")),
         call.read_registers(7, 3, 68),
     ]
     assert gripper.state.enabled and not gripper.state.moving
-    assert gripper.state.goal == 1700
-    assert gripper.state.position == 1733
+    assert gripper.state.goal == 1821
+    assert gripper.state.position == 1928
     assert gripper.state.load == 200
     assert config.closed_count == 1921
+
+
+def test_grip_does_not_wrap_negative_target(config):
+    config.closed_count = 99
+    with patch("vla_datacenter.drivers.gripper.st3215servo.ST3215Protocol") as protocol:
+        gripper = ST3215Gripper("sim", 7, config)
+        bus = protocol.return_value
+        bus.read_registers.return_value = bytes(68)
+        with pytest.raises(ValueError, match="单圈位置"):
+            gripper.grip()
+        bus.write_registers.assert_not_called()
 
 
 @pytest.mark.parametrize("opening", [-0.01, 1.01, float("nan")])

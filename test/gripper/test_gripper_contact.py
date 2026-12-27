@@ -4,13 +4,13 @@ import struct
 
 import pytest
 
-from .test_gripper_2080 import _GRIP, _until
+from .test_gripper_2080 import _GRIP, _GRIP_GOAL, _until
 from .test_gripper_2080 import station as station
 
 
 @pytest.mark.parametrize(
     "position, load, current",
-    [(1700, 0, 0), (1928, 200, 47), (2260, 85, 21)],
+    [(_GRIP_GOAL, 0, 0), (1928, 200, 47), (2260, 85, 21)],
     ids=["empty", "thin", "thick"],
 )
 def test_grip_intent_does_not_predict_contact(station, position, load, current):
@@ -28,7 +28,7 @@ def test_grip_intent_does_not_predict_contact(station, position, load, current):
     pair = station.connect()
     _until(pair, lambda s: pair.ready)
     station.msg.value = 18
-    sample = _until(pair, lambda s: s["follower_goal"] == 1700)
+    sample = _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     assert sample["grip_requested"] is True
     assert sample["follower_count"] == position
     assert sample["follower_load"] == load

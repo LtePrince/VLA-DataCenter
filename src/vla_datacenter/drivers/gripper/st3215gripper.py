@@ -3,6 +3,7 @@
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import replace
 
 from vla_datacenter.configs.st3215gripper import ST3215GripperConfig
@@ -17,7 +18,6 @@ _log = logging.getLogger(__name__)
 class ST3215Gripper:
     """管理单个夹爪的舵机连接、配置和状态快照。"""
 
-    _GRIP_COUNT = 1700  # 2080 左爪夹持目标，独立于普通全闭标定点
     _LOAD_LIMIT = 50  # 每格 0.1%，负载阈值为 5%
     _OVERLOAD_FRAMES = 3  # 连续超过阈值的反馈帧数
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
@@ -174,18 +174,25 @@ class ST3215Gripper:
             state = self.read()
 
     def grip(self) -> None:
-        """直接向 1700 格夹持，沿用运行限矩，回读一次后返回。"""
-        self._move_to(self._GRIP_COUNT)
+        """按当前全闭标定点减 100 格夹持，沿用运行限矩，回读一次后返回。"""
+        self._move_to(self._config.grip_count)
 
     def reset(self) -> None:
         """张开夹爪，然后按配置同步一次运动参数。"""
         self.move(1.0)
         self.initialize()
 
-    def calibrate(self) -> tuple[int, int]:
+    def calibrate(
+        self,
+        *,
+        on_phase: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[int, int]:
         """空爪自动寻找全闭、全开端点，返回两个编码器计数并保持失能。
 
         只更新传入的内存配置。调用前须确保整个开合行程无遮挡。
+        on_phase 在开始寻找全闭、全开端点前分别收到 closing、opening。
+        cancelled 返回真时中断寻端，仍执行失能和运动参数恢复。
         """
         before = self.read()
         if before.mode != ServoMode.POSITION or before.fault:
@@ -203,9 +210,13 @@ class ST3215Gripper:
         try:
             if before.torque != limit:
                 self._servo.set_torque_limit(limit)
-            closed = self._seek_endpoint(-direction, limit)
+            if on_phase is not None:
+                on_phase("closing")
+            closed = self._seek_endpoint(-direction, limit, cancelled)
             self.disable()
-            opened = self._seek_endpoint(direction, limit)
+            if on_phase is not None:
+                on_phase("opening")
+            opened = self._seek_endpoint(direction, limit, cancelled)
         finally:
             self.disable()
             restored = self._restore_motion_settings(before)
@@ -219,7 +230,9 @@ class ST3215Gripper:
         self._state = self._with_opening(restored)
         return closed, opened
 
-    def _seek_endpoint(self, direction: int, limit: int) -> int:
+    def _seek_endpoint(
+        self, direction: int, limit: int, cancelled: Callable[[], bool] | None
+    ) -> int:
         """小步推进，连续三帧带载且静止时记录实测位置。"""
         state = self.read()
         speed = min(self._config.speed or 100, 100)
@@ -231,6 +244,8 @@ class ST3215Gripper:
         contact = deque(maxlen=3)
         deadline = time.monotonic() + self._CALIBRATION_TIMEOUT
         while time.monotonic() < deadline:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("标定已停止")
             if state.mode != ServoMode.POSITION or state.fault or state.torque != limit:
                 raise RuntimeError("标定期间舵机模式、故障状态或限矩异常")
             if not low <= state.position <= high:

@@ -8,6 +8,7 @@ from vla_datacenter.runtime import Runtime
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.cameras import CameraManager
 from vla_datacenter.runtime.collection import CollectionManager
+from vla_datacenter.runtime.gripper_manager import GripperManager
 from vla_datacenter.runtime.motion_manager import MotionManager
 from vla_datacenter.runtime.resources import ResourceManager
 
@@ -27,6 +28,10 @@ async def get_camera_manager(runtime: _Runtime) -> CameraManager:
     return runtime.camera_manager
 
 
+async def get_gripper_manager(runtime: _Runtime) -> GripperManager:
+    return runtime.gripper_manager
+
+
 async def get_collection_manager(runtime: _Runtime) -> CollectionManager:
     return runtime.collection_manager
 
@@ -40,6 +45,7 @@ async def get_resource_manager(runtime: _Runtime) -> ResourceManager:
 
 
 ArmDep = Annotated[ArmManager, Depends(get_arm_manager)]
+GripperDep = Annotated[GripperManager, Depends(get_gripper_manager)]
 CameraDep = Annotated[CameraManager, Depends(get_camera_manager)]
 CollectionDep = Annotated[CollectionManager, Depends(get_collection_manager)]
 MotionDep = Annotated[MotionManager, Depends(get_motion_manager)]

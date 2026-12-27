@@ -25,7 +25,10 @@ def create_follower(config: GripperConfig) -> ST3215Gripper:
     return ST3215Gripper(config.port, config.servo_id, config.servo_config())
 
 
-def _validate(state: ServoState, config: GripperConfig) -> None:
+def validate_follower(
+    state: ServoState, config: GripperConfig, *, check_calibration: bool = True
+) -> None:
+    """寻端前允许旧标定已失效，接管和校验新结果时必须匹配。"""
     if state.model != 2825 or state.servo_id != config.servo_id:
         raise RuntimeError("左夹爪型号或 ID 与配置不符")
     if state.fault or state.pending:
@@ -37,10 +40,13 @@ def _validate(state: ServoState, config: GripperConfig) -> None:
         raise RuntimeError("左夹爪需要位置模式")
     if not cal.min_voltage_v <= state.voltage <= cal.max_voltage_v:
         raise RuntimeError(f"左夹爪电压异常，实测 {state.voltage} V")
-    if state.offset != cal.offset_raw or not (
-        state.low <= cal.closed_count < cal.open_count <= state.high
-    ):
-        raise RuntimeError("左夹爪零点偏移或舵机限位与标定不符")
+    if check_calibration:
+        if state.offset != cal.offset_raw or not (
+            state.low <= cal.closed_count < cal.open_count <= state.high
+        ):
+            raise RuntimeError("左夹爪零点偏移或舵机限位与标定不符")
+        if config.servo_config().grip_count < state.low:
+            raise RuntimeError("全闭位置减 100 格的夹持目标低于舵机限位")
 
 
 class GripperWorker:
@@ -99,7 +105,7 @@ class GripperWorker:
 
     def _read(self) -> ServoState:
         state = self.follower.read()
-        _validate(state, self._config)
+        validate_follower(state, self._config)
         if self._owned:
             if state.torque != self._config.calibration.max_torque_pct * 10:
                 raise RuntimeError(f"左夹爪运行限矩发生变化，实测 {state.torque}")

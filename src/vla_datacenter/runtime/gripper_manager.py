@@ -1,4 +1,4 @@
-"""夹爪设备创建、配置检查与只读状态。设备由运动线程按任务打开和关闭。"""
+"""夹爪设备创建、自动标定、配置检查与只读状态。"""
 
 import math
 import time
@@ -7,15 +7,17 @@ from contextlib import AbstractContextManager
 
 from vla_datacenter.configs.gripper import gripper_status
 from vla_datacenter.drivers.arm import Arm
+from vla_datacenter.runtime.gripper_calibration import GripperCalibration
 from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
 from vla_datacenter.runtime.home_gripper import HomeGripper, open_home_release
-from vla_datacenter.runtime.resources import Conflict
+from vla_datacenter.runtime.resources import Conflict, ResourceManager
 
 _GRIP_MAX_AGE_S = 0.1
 
 
 class GripperManager:
-    def __init__(self) -> None:
+    def __init__(self, resources: ResourceManager | None = None) -> None:
+        self.calibration = GripperCalibration(resources or ResourceManager())
         self._sample: dict | None = None
 
     def require_configured(self) -> None:

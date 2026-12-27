@@ -8,7 +8,7 @@ import pytest
 
 from vla_datacenter.runtime import grippers
 
-from .test_gripper_2080 import _DISABLE, _GRIP, _OPEN, _until
+from .test_gripper_2080 import _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _until
 from .test_gripper_2080 import station as station
 
 
@@ -20,7 +20,7 @@ def test_duplicate_frame_never_replays_an_action(station):
     station.msg.value = 18
     assert pair.step()["grip_requested"]
     springs = station.sdk.move_gripper_deg.call_count
-    _until(pair, lambda s: s["follower_goal"] == 1700)
+    _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     assert station.sdk.move_gripper_deg.call_count == springs
     assert station.port.writes.count(_GRIP) == 1
     station.msg.value = 50
@@ -114,7 +114,7 @@ def test_stalled_hand_feedback_cannot_finish_delay(station):
     pair = station.connect()
     _until(pair, lambda _: pair.ready)
     station.msg.value = 18
-    _until(pair, lambda s: s["follower_goal"] == 1700)
+    _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     station.msg.value = 30
     assert pair.step()["release_pending"]
     before = station.port.writes.copy()
@@ -128,7 +128,7 @@ def test_duplicate_release_frame_cannot_fire_timer(station):
     pair = station.connect()
     _until(pair, lambda _: pair.ready)
     station.msg.value = 18
-    _until(pair, lambda s: s["follower_goal"] == 1700)
+    _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     station.msg.value = 30
     clock = station.clock
     clock.period = 0

@@ -112,6 +112,42 @@ def test_calibrate_finds_both_stops(rig, reverse):
     assert_restored(servo)
 
 
+def test_calibration_updates_grip_goal_and_reports_each_phase(rig):
+    gripper, config, servo = rig
+    servo.lower, servo.upper = 2000, 2800
+    phases = []
+
+    def report(phase):
+        phases.append((phase, servo.state.position))
+
+    assert config.grip_count == 1800
+    assert gripper.calibrate(on_phase=report) == (2000, 2800)
+    assert phases == [("closing", 2200), ("opening", 2000)]
+    assert config.grip_count == 1900
+    with patch.object(servo, "move") as command:
+        gripper.grip()
+    command.assert_called_once_with(1900, 200, 8, mode=servo.state.mode)
+
+
+@pytest.mark.parametrize("phase", ["closing", "opening"])
+def test_calibration_cancel_stops_mid_motion_and_restores(rig, phase):
+    gripper, config, servo = rig
+    before = replace(config)
+    phases = []
+
+    def cancelled():
+        return phases[-1] == phase and servo.state.enabled
+
+    with pytest.raises(InterruptedError, match="标定已停止"):
+        gripper.calibrate(on_phase=phases.append, cancelled=cancelled)
+    assert phases == (["closing"] if phase == "closing" else ["closing", "opening"])
+    assert servo.state.position == (
+        2200 - 16 if phase == "closing" else servo.lower + 16
+    )
+    assert config == before
+    assert_restored(servo)
+
+
 @pytest.mark.parametrize("stall, error", [(False, RuntimeError), (True, TimeoutError)])
 def test_calibrate_preserves_config_on_short_travel_or_open_timeout(rig, stall, error):
     gripper, config, servo = rig

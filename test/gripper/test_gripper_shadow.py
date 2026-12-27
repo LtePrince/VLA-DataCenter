@@ -7,7 +7,7 @@ import pytest
 
 from vla_datacenter.runtime.grippers import create_gripper_pair
 
-from .test_gripper_2080 import _GRIP, _until
+from .test_gripper_2080 import _GRIP, _GRIP_GOAL, _until
 from .test_gripper_2080 import station as station
 
 
@@ -50,7 +50,7 @@ def test_reconnect_waits_for_a_new_release(station):
     pair = station.connect()
     _until(pair, lambda s: pair.ready)
     station.msg.value = 16
-    _until(pair, lambda s: s["follower_goal"] == 1700)
+    _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     station.sdk.is_connected.return_value = False
     with pytest.raises(RuntimeError, match="CAN"):
         pair.step()

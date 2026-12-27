@@ -21,7 +21,7 @@ class Runtime:
     ):
         self.resource_manager = ResourceManager()
         self.arm_manager = ArmManager(self.resource_manager)
-        self.gripper_manager = GripperManager()
+        self.gripper_manager = GripperManager(self.resource_manager)
         self.camera_manager = CameraManager(self.resource_manager, cameras)
         self.collection_manager = CollectionManager(
             self.resource_manager, self.arm_manager, self.camera_manager
@@ -38,6 +38,7 @@ class Runtime:
         with self.resource_manager.shutdown():
             self.motion_manager.request_stop()
             self.collection_manager.interrupt("服务退出，采集中断")
+        self.gripper_manager.calibration.close()
         self.motion_manager.join()
         self.collection_manager.join()
         self.camera_manager.close()

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from .test_gripper_2080 import _GRIP, _OPEN, _until
+from .test_gripper_2080 import _GRIP, _GRIP_GOAL, _OPEN, _until
 from .test_gripper_2080 import station as station
 
 
@@ -15,7 +15,7 @@ def test_deep_squeeze_keeps_configured_limit(station):
     pair = station.connect()
     _until(pair, lambda s: pair.ready)
     station.msg.value = 4.1
-    sample = _until(pair, lambda s: s["follower_goal"] == 1700)
+    sample = _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     assert sample["follower_torque_limit"] == 150
     station.msg.value = 56.49
     _until(pair, lambda s: s["follower_count"] == 2722)
@@ -49,7 +49,7 @@ def test_external_limit_change_interrupts_without_rewriting(station):
     pair = station.connect()
     _until(pair, lambda s: pair.ready)
     station.msg.value = 17
-    _until(pair, lambda s: s["follower_goal"] == 1700)
+    _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     station.port.reg[48] = 100
     with pytest.raises(RuntimeError, match="限矩"):
         _until(pair, lambda s: False)
