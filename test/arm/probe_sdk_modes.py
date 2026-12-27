@@ -10,6 +10,7 @@ from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady
 from vla_datacenter.drivers.arm.sdk_mode_probe import (
     MODES,
+    STILL_SPEED_RAD_S,
     NeroModeProbe,
     validate_hold_case,
 )
@@ -182,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.side} / {config.channel} / 固件 {config.firmware_version}"
             f" / SDK {config.sdk_profile} / {label}"
         )
+        print(f"诊断静止速度阈值 ±{STILL_SPEED_RAD_S} rad/s")
         if args.j1_mit:
             print(_J1_ACTION[args.j1_mit] + "。其他关节也可能移动或下坠。")
         elif args.hold_once:
@@ -221,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
                 firmware=config.firmware_version,
                 sdk=config.sdk_profile,
                 speed_percent=speed,
+                still_speed_rad_s=STILL_SPEED_RAD_S,
                 hold_once=args.hold_once,
                 j1_mit=args.j1_mit,
             )

@@ -12,6 +12,7 @@ from .nero import NeroArm, _drift, _State
 
 _WINDOW = 2.0
 _STILL_TIME = 0.3
+STILL_SPEED_RAD_S = 0.05  # 仅用于模式诊断，容纳静置时的短时速度波动。
 _SOURCES = {1: "can", 3: "web"}
 _MOVES = {1: "j", 6: "mit"}
 MODES = {
@@ -174,8 +175,12 @@ class NeroModeProbe(NeroArm):
                 return None
             if motor is None or not 0 <= time.time() - motor.timestamp <= 0.15:
                 raise ArmNotReady(f"J{index} 速度反馈缺失或过期")
-            if not abs(motor.msg.velocity) <= 0.02:
-                raise ArmNotReady(f"J{index} 未静止，停止后续切换")
+            velocity = motor.msg.velocity
+            if not abs(velocity) <= STILL_SPEED_RAD_S:
+                raise ArmNotReady(
+                    f"J{index} 未静止，速度 {velocity:.3f} rad/s，"
+                    f"阈值 ±{STILL_SPEED_RAD_S} rad/s，停止后续切换"
+                )
         return state
 
     def _stationary(self) -> tuple[str, _State]:

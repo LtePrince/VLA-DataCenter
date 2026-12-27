@@ -281,7 +281,7 @@ def test_initialize_real_sdk_virtual_can(virtual_sdk, minor, web, enabled, push,
     assert control.observe_control_lock(_CHANNEL) == (False, None)
 
 
-def _mode_controller(can, peer, stop, minor, states, *, switch_on=0x151):
+def _mode_controller(can, peer, stop, minor, states, *, switch_on=0x151, j5_speed=0):
     """Advance the simulated 0x2A1 on a mode request or the last target frame."""
     feedback = [
         can.Message(arbitration_id=i, data=payload, is_extended_id=False)
@@ -291,7 +291,12 @@ def _mode_controller(can, peer, stop, minor, states, *, switch_on=0x151):
         feedback.append(
             can.Message(
                 arbitration_id=0x251 + i,
-                data=struct.pack(">hhi", 0, 0, round(math.radians(angle) * 1000)),
+                data=struct.pack(
+                    ">hhi",
+                    j5_speed if i == 4 else 0,
+                    0,
+                    round(math.radians(angle) * 1000),
+                ),
                 is_extended_id=False,
             )
         )
@@ -325,6 +330,37 @@ _MODE_FRAMES = {
     "web-j": ("03010a0000000000", "0300010000000000"),
     "web-mit": ("03060aad00000000", "0300060001000000"),
 }
+
+
+@pytest.mark.parametrize("speed", [-137, -51, -50, 49, 50, 51])
+def test_mode_probe_speed_threshold(virtual_sdk, speed):
+    from vla_datacenter.drivers.arm import ArmNotReady, sdk_mode_probe
+
+    _, can, virtual_bus = virtual_sdk
+    arm = sdk_mode_probe.NeroModeProbe(_CHANNEL, firmware="v121")
+    stop = Event()
+    with virtual_bus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
+        controller = pool.submit(
+            _mode_controller,
+            can,
+            peer,
+            stop,
+            23,
+            [_MODE_FRAMES["can-j"][1]],
+            j5_speed=speed,
+        )
+        try:
+            arm.open(manual_mode=False)
+            arm.prepare("1.23")
+            if abs(speed) <= 50:
+                assert arm.stationary() == "can-j"
+            else:
+                with pytest.raises(ArmNotReady, match="J5 未静止"):
+                    arm.transition("can-j", "can-mit", 10, j1_mit="direct")
+        finally:
+            stop.set()
+            arm.close()
+        assert controller.result() == [(0x4AF, b"\x01")]
 
 
 @pytest.mark.parametrize(
