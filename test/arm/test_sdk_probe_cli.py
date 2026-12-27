@@ -163,6 +163,27 @@ def test_single_j1_case_is_left_only_and_requires_can_j(probe, variant):
     )
 
 
+def test_web_j1_direct_requires_web_j_and_never_switches_source(probe):
+    args = ["--execute", "--j1-source", "web"]
+    for extra in (
+        [],
+        ["--j1-mit", "explicit"],
+        ["--j1-mit", "direct", "--side", "right"],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main([*args, *extra])
+        probe.open.assert_not_called()
+    args += ["--j1-mit", "direct"]
+    probe.mode = "can-j"
+    assert cli.main(args) == 1
+    probe.transition.assert_not_called()
+    probe.mode = "web-j"
+    assert cli.main(args) == 0
+    probe.transition.assert_called_once_with(
+        "web-j", "web-mit", 10, hold_once=False, j1_mit="direct"
+    )
+
+
 @pytest.mark.parametrize(
     "change_ms, end_ms, result, early",
     [

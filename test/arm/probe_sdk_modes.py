@@ -68,7 +68,7 @@ def _run(arm, args, log) -> int:
     current = arm.stationary()
     if args.case and args.case[0] != current:
         raise ArmNotReady(
-            f"实测 {current} 与指定起点 {args.case[0]} 不符，未发送模式帧"
+            f"实测 {current} 与指定起点 {args.case[0]} 不符，未发送控制指令"
         )
     remaining = [tuple(args.case)] if args.case else plan(current, args.basic)
     total = len(remaining)
@@ -141,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--j1-mit",
         choices=_J1_ACTION,
-        help="左臂从 CAN + J 发送一次 J1 原位 MIT。direct 直发，explicit 先发模式帧",
+        help="左臂从已到位的 J 发送一次 J1 原位 MIT。direct 直发，explicit 先发模式帧",
     )
     group.add_argument(
         "--case",
@@ -149,6 +149,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=MODES,
         metavar=("FROM", "TO"),
         help="只测指定方向，可用 can-j、can-mit、web-j、web-mit",
+    )
+    parser.add_argument(
+        "--j1-source",
+        choices=("can", "web"),
+        help="J1 直发所需的起始控制来源，默认 can。web 仍经 CAN 发送，不操作网页",
     )
     parser.add_argument(
         "--speed", type=int, default=10, help="随模式写入的速度比例，默认 10%%"
@@ -160,10 +165,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--execute", action="store_true", help="连接真机并逐步确认")
     args = parser.parse_args(argv)
+    if args.j1_source and args.j1_mit != "direct":
+        parser.error("--j1-source 仅与 --j1-mit direct 搭配")
     if args.j1_mit:
         if args.side != "left" or args.hold_once:
             parser.error("--j1-mit 仅用于左臂单关节，不能搭配 --hold-once")
-        args.case = ["can-j", "can-mit"]
+        source = args.j1_source or "can"
+        args.case = [f"{source}-j", f"{source}-mit"]
     if args.case and args.case[0] == args.case[1]:
         parser.error("起点和目标不能相同")
     if args.hold_once:
@@ -184,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
             f" / SDK {config.sdk_profile} / {label}"
         )
         print(f"诊断静止速度阈值 ±{STILL_SPEED_RAD_S} rad/s")
+        if args.j1_source == "web":
+            print("要求 WEB + J 已到位。外部 CAN 直发，不操作网页或切换来源。")
         if args.j1_mit:
             print(_J1_ACTION[args.j1_mit] + "。其他关节也可能移动或下坠。")
         elif args.hold_once:

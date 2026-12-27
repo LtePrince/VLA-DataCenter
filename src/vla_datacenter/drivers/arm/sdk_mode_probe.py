@@ -228,12 +228,13 @@ class NeroModeProbe(NeroArm):
             raise ValueError("速度百分比应为 1 到 100")
         if hold_once:
             validate_hold_case(before, target)
-        if j1_mit is not None and (
-            j1_mit not in ("direct", "explicit")
-            or hold_once
-            or (before, target) != ("can-j", "can-mit")
-        ):
-            raise ValueError("J1 对照仅允许 CAN + J 到 CAN + MIT，不能同时发送七轴目标")
+        if j1_mit is not None:
+            if hold_once or (before, target, j1_mit) not in {
+                ("can-j", "can-mit", "direct"),
+                ("can-j", "can-mit", "explicit"),
+                ("web-j", "web-mit", "direct"),
+            }:
+                raise ValueError("J1 对照须保持来源且仅发单轴目标，WEB 只允许直发")
         send_mode = j1_mit != "direct"
         actual, origin = self._stationary()
         if actual != before:
@@ -252,6 +253,8 @@ class NeroModeProbe(NeroArm):
         timestamp, raw = self._frames[-1]
         if not 0 <= time.time() - timestamp <= 0.05 or _name(raw[0], raw[2]) != before:
             raise ArmNotReady("发送前 0x2A1 过期或起点已变化")
+        if j1_mit and raw[4] != 0:
+            raise ArmNotReady("发送前 MOVE_J 未到位，未发送 J1 目标")
         report = self.partial_report = {
             "before": before,
             "target": target,

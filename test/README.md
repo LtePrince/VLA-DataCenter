@@ -176,12 +176,15 @@ cd /home/chang/alvin/umall/VLA-DataCenter
 
 ### 左臂 J1 单关节 MIT 对照
 
-以下两条命令仅预览。每次实际执行需另加 `--execute` 并在现场确认。两组都必须从已到位的 CAN + J 开始，七轴已使能且静止，控制范围内无人，可靠支撑机械臂并备好急停。只发 J1 也可能影响其他关节。每条命令只进行一次试验，不自动准备起点、补发或恢复模式。若有异常，停止后续试验。
+以下命令仅预览。每次实际执行需另加 `--execute` 并在现场确认。前两条要求 CAN + J，第三条要求 WEB + J。均须已到位，七轴已使能且静止，停止网页和其他控制，控制范围内无人，可靠支撑机械臂并备好急停。只发 J1 也可能影响其他关节。每条命令只进行一次试验，不自动准备起点、补发或恢复模式。若有异常，停止后续试验。
 
 ```sh
 .venv/bin/python test/arm/probe_sdk_modes.py --j1-mit direct
 .venv/bin/python test/arm/probe_sdk_modes.py --j1-mit explicit
+.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit direct --j1-source web
 ```
+
+`--j1-source web` 只改变起点和预期反馈，仍由外部 CAN 发送目标。核对 `0x2A1` 中的来源和运动模式，结果仅反映外部 CAN 直发，不能推断网页接口的执行过程。
 
 均关闭 SDK 自动模式切换，确认后重新读取 J1 实测弧度。两组均只发一帧 J1 目标 `0x15A`，采用 `kp=10`、`kd=0.8`、零目标速度和零前馈。仅 explicit 在目标前调用一次 `set_motion_mode("mit")`。直发组的 `tx` 为空，`sent_at` 从 J1 目标提交算起，显式组从模式帧提交算起。日志的 `before_angles_rad` 保存七轴起点，`hold_angles_rad` 仅含 J1。
 

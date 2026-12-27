@@ -492,16 +492,20 @@ def test_sdk_mode_probe_holds_measured_pose_once(
 
 
 @pytest.mark.parametrize(
-    "variant,outcome",
+    "source,variant,outcome",
     [
-        ("direct", "can-mit"),
-        ("direct", "can-j"),
-        ("explicit", "can-mit"),
-        ("explicit", "can-j"),
-        ("direct", "unexpected-mode-frame"),
+        ("can", "direct", "can-mit"),
+        ("can", "direct", "can-j"),
+        ("can", "explicit", "can-mit"),
+        ("can", "explicit", "can-j"),
+        ("can", "direct", "unexpected-mode-frame"),
+        ("web", "direct", "web-mit"),
+        ("web", "direct", "web-j"),
+        ("web", "direct", "can-mit"),
+        ("web", "direct", "unexpected-mode-frame"),
     ],
 )
-def test_sdk_j1_mit_probe(virtual_sdk, monkeypatch, variant, outcome):
+def test_sdk_j1_mit_probe(virtual_sdk, monkeypatch, source, variant, outcome):
     from vla_datacenter.drivers.arm import sdk_mode_probe
 
     _, can, virtual_bus = virtual_sdk
@@ -512,7 +516,8 @@ def test_sdk_j1_mit_probe(virtual_sdk, monkeypatch, variant, outcome):
     j1 = struct.pack(">H", pos) + bytes.fromhex("7ff0519477ff")
     mode_tx = _MODE_FRAMES["can-mit"][0] if variant == "explicit" else None
     expected = [(0x4AF, b"\x01")]
-    states = [_MODE_FRAMES["can-j"][1]]
+    before, target = f"{source}-j", f"{source}-mit"
+    states = [_MODE_FRAMES[before][1]]
     if outcome != "unexpected-mode-frame":
         states.append(_MODE_FRAMES[outcome][1])
         if mode_tx:
@@ -528,16 +533,19 @@ def test_sdk_j1_mit_probe(virtual_sdk, monkeypatch, variant, outcome):
             arm.open(manual_mode=False)
             arm.prepare("1.23")
             assert arm._robot.get_auto_set_motion_mode_enabled() is False
+            if source == "web":
+                with pytest.raises(ValueError, match="WEB 只允许直发"):
+                    arm.transition(before, target, 10, j1_mit="explicit")
             switch = Mock(wraps=arm._robot.set_motion_mode)
             monkeypatch.setattr(arm._robot, "set_motion_mode", switch)
             if outcome == "unexpected-mode-frame":
                 # 模拟 SDK 无视自动切换开关，在 move_mit 内先尝试发送 0x151。
                 monkeypatch.setattr(arm._robot, "_maybe_set_motion_mode", switch)
                 with pytest.raises(RuntimeError, match="拒绝意外或重复的 CAN 报文"):
-                    arm.transition("can-j", "can-mit", 10, j1_mit="direct")
+                    arm.transition(before, target, 10, j1_mit="direct")
                 switch.assert_called_once_with("mit")
             else:
-                report = arm.transition("can-j", "can-mit", 10, j1_mit=variant)
+                report = arm.transition(before, target, 10, j1_mit=variant)
                 if mode_tx:
                     switch.assert_called_once_with("mit")
                 else:
@@ -547,8 +555,9 @@ def test_sdk_j1_mit_probe(virtual_sdk, monkeypatch, variant, outcome):
                 assert int(sent["id"], 16) == 0x15A
                 assert sent["data"] == j1.hex()
                 assert report["actual"] == outcome
-                result = "matched" if outcome == "can-mit" else "unchanged"
-                assert report["result"] == result
+                assert report["result"] == {target: "matched", before: "unchanged"}.get(
+                    outcome, "partial"
+                )
                 frames = report["frames"]
                 assert 0 < frames[0][0] <= 50
                 assert 190 <= frames[-1][0] <= 240
