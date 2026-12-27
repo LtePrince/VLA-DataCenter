@@ -23,10 +23,10 @@ def initialize_arm(
     response: Response,
     arms: ArmDep,
 ):
-    """核验反馈，按需使能并执行一秒 MIT 原位保持。结束时停止发送并释放锁。"""
+    """按需使能并发送一秒 MIT 原位目标，返回持位结束时的实际模式。"""
     response.headers.update(NO_STORE)
     try:
-        arms.initialize_arm(side, body)
+        sample = arms.initialize_arm(side, body)
     except (Conflict, ArmBusy, ArmNotReady) as exc:
         raise HTTPException(409, str(exc), headers=NO_STORE) from exc
     except (RuntimeError, OSError) as exc:
@@ -37,7 +37,7 @@ def initialize_arm(
         "side": side,
         "initialized": True,
         "control_mode": "CAN_CTRL",
-        "mode_feedback": "MOVE_MIT",
+        "mode_feedback": sample.mode_feedback,
     }
 
 

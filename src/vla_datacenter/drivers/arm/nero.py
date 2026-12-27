@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, get_args
 
-from vla_datacenter.configs import SDKProfile, sdk_profile_for
+from vla_datacenter.configs import SDKProfile, Side, sdk_profile_for
 
 from .base import ArmNotReady, ArmSample
 from .control import ControlLease, control_session
@@ -155,7 +155,9 @@ class NeroArm:
             raise ArmNotReady("CAN 通信异常")
         return robot
 
-    def initialize(self, expected_version: str) -> None:
+    def initialize(
+        self, expected_version: str, *, side: Side | None = None
+    ) -> ArmSample:
         from .bringup import initialize
 
         robot = self._connected()
@@ -163,7 +165,7 @@ class NeroArm:
         if self._lease is None or sender._manual_mode:
             raise ArmNotReady("初始化需要独立持锁的人工控制会话")
         sender.verify = self._lease.verify
-        initialize(self, robot, self._lease, expected_version)
+        return initialize(self, robot, self._lease, expected_version, side=side)
 
     def _read_state(self) -> _State | None:
         """共享的反馈校验。控制来源、到位与使能要求由具体阶段决定。"""

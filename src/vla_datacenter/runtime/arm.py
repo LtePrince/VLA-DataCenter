@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from vla_datacenter.configs import ArmConfig, SDKProfile, Side, get_arms
-from vla_datacenter.drivers.arm import Arm, ArmBusy, ArmNotReady, create_arm
+from vla_datacenter.drivers.arm import Arm, ArmBusy, ArmNotReady, ArmSample, create_arm
 from vla_datacenter.drivers.arm.control import control_session
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.mit_probe import ModeReport, NeroMITProbe
@@ -92,7 +92,7 @@ class ArmManager:
         with self.resources.manual_arm():
             change_mode(self._arms[side], command)
 
-    def initialize_arm(self, side: Side, command: ArmInitialization) -> None:
+    def initialize_arm(self, side: Side, command: ArmInitialization) -> ArmSample:
         """只在人工确认后初始化所选臂，连接关闭后再释放锁。"""
         if command.confirmed is not True or command.enable_hold_confirmed is not True:
             raise ArmNotReady("初始化需要人工确认使能和原位保持")
@@ -102,8 +102,9 @@ class ArmManager:
             arm = endpoint.create_driver()
             try:
                 arm.open(lease=lease, manual_mode=False)
-                arm.initialize(config.firmware_version)
+                sample = arm.initialize(config.firmware_version, side=side)
                 lease.verify()
+                return sample
             except (ArmNotReady, ArmBusy):
                 raise
             except Exception as exc:

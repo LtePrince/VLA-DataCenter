@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from vla_datacenter.configs import Side
 from vla_datacenter.drivers.base import DeviceDriver
 
 from .control import ControlLease
@@ -42,8 +43,10 @@ class Arm(DeviceDriver, Protocol):
         """借用的锁由调用方释放。manual_mode 禁止驱动自动切换运动模式。"""
         ...
 
-    def initialize(self, expected_version: str) -> None:
-        """在单独的初始化会话中按需使能并短时保持实测姿态。"""
+    def initialize(
+        self, expected_version: str, *, side: Side | None = None
+    ) -> ArmSample:
+        """按需使能并短时持位，返回最后一帧实测反馈。未指定侧别时执行严格检查。"""
         ...
 
     def verify_firmware(self) -> str: ...

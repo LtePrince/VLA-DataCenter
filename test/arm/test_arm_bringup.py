@@ -105,20 +105,83 @@ def test_reject_motion_before_enable(arm, robot):
     robot.foc[1] = 0
     robot.clear_joint_error.side_effect = lambda: robot.angles.__setitem__(1, 0.5)
     with pytest.raises(ArmNotReady, match="移动超过"):
-        arm.initialize("1.11")
+        arm.initialize("1.11", side="right")
     robot._send_msg.assert_not_called()
     assert not robot.sent
 
 
-def test_reject_moving_axis_with_same_angle(arm, robot, monkeypatch):
-    parser = robot._parser
-    parser.motor_state_3 = SimpleNamespace(
-        timestamp=robot.clock.time(), msg=SimpleNamespace(velocity=-0.04)
-    )
-    monkeypatch.setattr(type(robot), "_parser", property(lambda _: parser))
+@pytest.fixture
+def moving_axis(robot, monkeypatch):
+    # 每次读取都返回新鲜角度和非零速度，避免误测为时间戳过期。
+    get_parser = type(robot)._parser.fget
+
+    def parser(device):
+        data = get_parser(device)
+        data.motor_state_3 = SimpleNamespace(
+            timestamp=device.clock.time(), msg=SimpleNamespace(velocity=-0.04)
+        )
+        return data
+
+    monkeypatch.setattr(type(robot), "_parser", property(parser))
+
+
+def test_reject_moving_axis_with_same_angle(arm, robot, moving_axis):
     with pytest.raises(ArmNotReady, match="关节 3 尚未静止"):
-        arm.initialize("1.11")
+        arm.initialize("1.11", side="right")
     robot.clear_joint_error.assert_not_called()
+
+
+def test_left_unreached_j_holds_latest_pose_after_enable(arm, robot, moving_axis):
+    robot.status.motion_status = 1
+    robot.set_motion_mode.side_effect = None  # 持位时控制器持续反馈 J。
+    robot.foc[1] = 0
+
+    def clear():
+        robot.status.mode_feedback = 6
+        robot.angles[1] += math.radians(0.3)
+
+    def enable(_message):
+        robot.foc[1] = 0x40
+        robot.status.mode_feedback = 1
+        robot.angles[1] += math.radians(0.4)
+
+    robot.clear_joint_error.side_effect = clear
+    robot._send_msg.side_effect = enable
+    sample = arm.initialize("1.11", side="left")
+    robot.clear_joint_error.assert_called_once_with()
+    robot._send_msg.assert_called_once()
+    robot.set_motion_mode.assert_called_once_with("mit")
+    assert not robot.auto_mit
+    assert sample.mode_feedback == "MOVE_J" and sample.angles == tuple(robot.angles)
+    assert len(robot.sent) in (350, 357)
+    assert all(
+        msg["p_des"] == robot.angles[msg["joint_index"] - 1] for msg in robot.sent
+    )
+
+
+@pytest.mark.parametrize(
+    "initial,final,expected", [(1, 6, "MOVE_MIT"), (6, 1, "MOVE_J")]
+)
+def test_left_returns_last_feedback_after_mode_change(
+    arm, robot, initial, final, expected
+):
+    robot.status.mode_feedback = initial
+    robot.status.motion_status = 1
+    robot.set_motion_mode.side_effect = None
+    sleep = robot.clock.sleep
+
+    def switch(seconds):
+        sleep(seconds)
+        if len(robot.sent) == 14:
+            robot.status.mode_feedback = final
+            robot.angles[0] += math.radians(1)
+
+    robot.clock.sleep = switch
+    sample = arm.initialize("1.11", side="left")
+    assert sample.mode_feedback == expected
+    assert sample.angles == tuple(robot.angles)
+    assert sample.status_time == robot.clock.time()
+    assert robot.sent[-7]["p_des"] == robot.sent[0]["p_des"] != sample.angles[0]
 
 
 def test_partial_enable_never_enters_mit(arm, robot):
@@ -133,15 +196,28 @@ def test_partial_enable_never_enters_mit(arm, robot):
     assert not robot.sent
 
 
-def test_unconfirmed_mode_never_repeats_first_target(arm, robot):
+@pytest.mark.parametrize("options", [{}, {"side": "right"}, {"side": "left"}])
+def test_unconfirmed_mode_never_repeats_first_target(arm, robot, options):
     robot.set_motion_mode.side_effect = None
+    if options.get("side") == "left":
+        robot.status.ctrl_mode = 3  # 左臂可接受 J 反馈，仍须切到 CAN。
     with pytest.raises(ArmNotReady, match="未收到新的 CAN"):
-        arm.initialize("1.11")
+        arm.initialize("1.11", **options)
     assert len(robot.sent) == 7
 
 
-@pytest.mark.parametrize("event", ["mode", "gap", "position", "lost_lock"])
-def test_interrupted_hold_stops_immediately(arm, robot, monkeypatch, event):
+@pytest.mark.parametrize(
+    "side,event",
+    [
+        ("right", "mode"),
+        ("right", "gap"),
+        ("right", "position"),
+        ("right", "lost_lock"),
+        ("left", "source"),
+        ("left", "position"),
+    ],
+)
+def test_interrupted_hold_stops_immediately(arm, robot, monkeypatch, side, event):
     sleep = robot.clock.sleep
 
     def interrupt(seconds):
@@ -150,6 +226,8 @@ def test_interrupted_hold_stops_immediately(arm, robot, monkeypatch, event):
             return
         if event == "mode":
             robot.status.mode_feedback = 1
+        elif event == "source":
+            robot.status.ctrl_mode = 3
         elif event == "gap":
             sleep(0.25)
         elif event == "position":
@@ -159,7 +237,7 @@ def test_interrupted_hold_stops_immediately(arm, robot, monkeypatch, event):
 
     robot.clock.sleep = interrupt
     with pytest.raises(ArmBusy if event == "lost_lock" else ArmNotReady):
-        arm.initialize("1.11")
+        arm.initialize("1.11", side=side)
     assert len(robot.sent) == 14
 
 

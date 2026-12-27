@@ -927,23 +927,27 @@ def initialization_rig(mode_rig, monkeypatch):
     # 旧版请求仅用于检验拒绝路径，禁止任何真实 CAN 访问。
     monkeypatch.setitem(sys.modules, "can", None)
     device = Mock(spec_set=["open", "initialize", "close"])
+    device.initialize.return_value = pair.feedback_snapshot()["right"]
     factory = Mock(return_value=device)
     monkeypatch.setattr(arm, "create_arm", factory)
     return client, pair, modes, factory
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-def test_initialize_opens_only_selected_arm_under_lock(initialization_rig, side):
+@pytest.mark.parametrize(
+    "side,mode", [("left", "MOVE_J"), ("left", "MOVE_MIT"), ("right", "MOVE_MIT")]
+)
+def test_initialize_opens_only_selected_arm_under_lock(initialization_rig, side, mode):
     from unittest.mock import ANY, call
 
     client, pair, modes, factory = initialization_rig
     device = factory.return_value
     config = get_arms()[side]
 
-    def verify_lock(*_):
+    def verify_lock(*_, **kwargs):
         lease = device.open.call_args.kwargs["lease"]
         assert lease.channel == config.channel
         lease.verify()
+        return replace(pair.feedback_snapshot()[side], mode_feedback=mode)
 
     device.initialize.side_effect = verify_lock
     device.close.side_effect = verify_lock
@@ -954,12 +958,12 @@ def test_initialize_opens_only_selected_arm_under_lock(initialization_rig, side)
         "side": side,
         "initialized": True,
         "control_mode": "CAN_CTRL",
-        "mode_feedback": "MOVE_MIT",
+        "mode_feedback": mode,
     }
     factory.assert_called_once_with(config.channel, firmware=config.sdk_profile)
     assert device.method_calls == [
         call.open(lease=ANY, manual_mode=False),
-        call.initialize(config.firmware_version),
+        call.initialize(config.firmware_version, side=side),
         call.close(),
     ]
     assert modes == pair.steps == []
@@ -1027,7 +1031,7 @@ def test_stationary_unreached_move_j_allows_manual_switch_and_initialization(
     assert client.post("/api/arms/right/mode", json=command).status_code == 200
     assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 200
     factory.return_value.initialize.assert_called_once_with(
-        get_arms()["right"].firmware_version
+        get_arms()["right"].firmware_version, side="right"
     )
     assert modes == [
         (
@@ -1069,7 +1073,7 @@ def test_initialize_rejects_lost_lease_before_reporting_success(
     client, _, _, factory = initialization_rig
     device = factory.return_value
     lock_path = tmp_path / "locks" / f"{CHANNELS['right']}.lock"
-    device.initialize.side_effect = lambda _version: lock_path.unlink()
+    device.initialize.side_effect = lambda _version, *, side: lock_path.unlink()
     assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
     device.initialize.assert_called_once()
     device.close.assert_called_once()
@@ -1081,9 +1085,10 @@ def test_initialize_excludes_motion_and_mode_changes(initialization_rig):
     client, pair, modes, factory = initialization_rig
     checking, release = Event(), Event()
 
-    def wait_for_feedback(version):
+    def wait_for_feedback(version, *, side):
         checking.set()
         assert release.wait(2)
+        return pair.feedback_snapshot()[side]
 
     factory.return_value.initialize.side_effect = wait_for_feedback
     with ThreadPoolExecutor(1) as worker:

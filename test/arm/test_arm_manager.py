@@ -91,6 +91,7 @@ def test_arm_routes_need_only_the_injected_arm_manager():
     app.include_router(arm_mode.router)
     app.include_router(joint_api.router)
     arms = Mock(spec=ArmManager)
+    arms.initialize_arm.return_value.mode_feedback = "MOVE_MIT"
     arms.read_joints.side_effect = FeedbackUnavailable("offline")
     arms.query_parameters.side_effect = ParameterUnavailable("offline")
     app.dependency_overrides[get_arm_manager] = lambda: arms
