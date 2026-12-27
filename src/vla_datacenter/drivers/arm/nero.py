@@ -223,7 +223,7 @@ class NeroArm:
         )
         return _State(sample, source, motion, tuple(enabled))
 
-    def poll(self) -> ArmSample | None:
+    def poll(self, *, allow_unreached_j: bool = False) -> ArmSample | None:
         state = self._read_state()
         if state is None:
             return None
@@ -232,6 +232,7 @@ class NeroArm:
             raise ArmNotReady(f"{self.channel} 未切换至 CAN 控制")
         if (
             not state.sample.mit
+            and not (allow_unreached_j and state.sample.mode_feedback == "MOVE_J")
             and state.motion != enums.MotionStatus.REACH_TARGET_POS_SUCCESSFULLY
         ):
             raise ArmNotReady("控制器上一个运动目标尚未到位")
@@ -285,8 +286,8 @@ class NeroArm:
         check()
         return AgxGripper(self._connected(), check)
 
-    def sample(self) -> ArmSample:
-        sample = self.poll()
+    def sample(self, *, allow_unreached_j: bool = False) -> ArmSample:
+        sample = self.poll(allow_unreached_j=allow_unreached_j)
         if sample is None:
             raise ArmNotReady(f"{self.channel} 七轴反馈中断")
         return sample

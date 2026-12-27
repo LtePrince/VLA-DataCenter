@@ -197,8 +197,7 @@ def test_mode_request_failure_never_retried(line):
     line.__exit__.assert_called_once()
 
 
-def test_move_j_requires_arrival(line):
+def test_move_j_confirms_mode_without_arrival(line):
     line.responses = [bytes.fromhex("01 00 01 00 01 00 00 00")] * 20
-    with pytest.raises(ArmNotReady, match="尚未到位"):
-        _send(line, motion="MOVE_J")
-    assert len(line.sent) == 2
+    _send(line, motion="MOVE_J")
+    assert [identifier for identifier, _ in line.sent] == [0x4AF, 0x151]

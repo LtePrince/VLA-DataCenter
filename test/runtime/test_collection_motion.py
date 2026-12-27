@@ -247,14 +247,17 @@ def test_loss_of_either_lock_stops_both(rig, fault):
 
 
 @pytest.mark.parametrize("phase", ["open", "home", "shadow"])
-@pytest.mark.parametrize("label", ["左臂", "右臂"])
-def test_manual_mit_required_before_targets(rig, phase, label):
+@pytest.mark.parametrize("side,reason", [("left", "CAN"), ("right", "右臂反馈 MOVE_J")])
+def test_reject_web_left_or_move_j_right_before_targets(rig, phase, side, reason):
     pair, left, right = rig
     if phase != "open":
         pair.open()
-    device = left if label == "左臂" else right
-    device.status.mode_feedback = 1
-    with pytest.raises(ArmNotReady, match=f"{label}反馈 MOVE_J"):
+    left.status.mode_feedback = 1
+    if side == "left":
+        left.status.ctrl_mode = 3
+    else:
+        right.status.mode_feedback = 1
+    with pytest.raises(ArmNotReady, match=reason):
         if phase == "open":
             pair.open()
         elif phase == "home":
@@ -266,16 +269,17 @@ def test_manual_mit_required_before_targets(rig, phase, label):
 
 def test_mode_loss_during_initial_confirmation_stops_both(rig):
     pair, left, right = rig
+    left.status.mode_feedback = 1
     pair.open()
     send = right.move_mit
 
     def drop(**command):
         send(**command)
         if command["joint_index"] == 7:
-            left.status.mode_feedback = 1
+            right.status.mode_feedback = 1
 
     right.move_mit = drop
-    with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_J"):
+    with pytest.raises(ArmNotReady, match="右臂反馈 MOVE_J"):
         pair.prepare_shadow()
     assert not left.auto_mit and not right.auto_mit
     assert len(left.sent) == len(right.sent) == 7
@@ -283,24 +287,32 @@ def test_mode_loss_during_initial_confirmation_stops_both(rig):
     assert not pair.ready
 
 
-def test_old_mit_sample_does_not_count_as_confirmation(rig, monkeypatch):
+@pytest.mark.parametrize(
+    "side,reason",
+    [
+        ("left", "左臂无新状态（上次 MOVE_J），右臂已确认"),
+        ("right", "左臂已确认，右臂无新状态（上次 MOVE_MIT）"),
+    ],
+)
+def test_old_sample_does_not_count_as_confirmation(rig, monkeypatch, side, reason):
     pair, left, right = rig
-    right.status.mode_feedback = 6
-    read = right.get_arm_status
+    left.status.mode_feedback = 1
+    device = left if side == "left" else right
+    read = device.get_arm_status
     frozen = None
 
     def old_status():
         nonlocal frozen
-        if not right.sent:
+        if not device.sent:
             return read()
         if frozen is None:
             frozen = read()
             frozen.timestamp -= 0.02
         return frozen
 
-    monkeypatch.setattr(right, "get_arm_status", old_status)
+    monkeypatch.setattr(device, "get_arm_status", old_status)
     pair.open()
-    with pytest.raises(ArmNotReady, match="左臂已确认，右臂无新状态（上次 MOVE_MIT）"):
+    with pytest.raises(ArmNotReady, match=reason):
         pair.prepare_shadow()
     assert not pair.ready
     assert not any(c["t_ff"] for c in right.sent)
@@ -359,7 +371,7 @@ def test_stop_without_fault_recovery_commands(rig, failure):
     elif failure == "overspeed":
         right.angles[0] += 0.1
     elif failure == "mit":
-        left.status.mode_feedback = 1
+        right.status.mode_feedback = 1
     else:
         right.foc[1] = 0
     with pytest.raises(ArmNotReady):
@@ -490,6 +502,32 @@ def _ready_shadow(pair, clock):
         clock.sleep(0.1)
         pair.step()
     assert pair.ready
+
+
+def test_left_move_j_can_home_and_follow_without_mode_change(rig):
+    pair, left, right = rig
+    # 左臂即使持续上报 J 和未到位，也要由实测角度验证回位、跟随和恢复。
+    left.status.mode_feedback = 1
+    left.status.motion_status = 1
+    pair.open()
+    pair.home(GOAL, VIA, Event())
+    assert left.angles == pytest.approx(tuple(map(math.radians, GOAL)))
+    assert left.sent == right.sent
+    pair.prepare_shadow()
+    for _ in range(51):
+        left.clock.sleep(0.1)
+        pair.step()
+    assert pair.ready
+    right.angles[0] += 0.01
+    left.clock.sleep(0.02)
+    pair.step()
+    assert left.angles[0] == pytest.approx(math.radians(GOAL[0]) + 0.01)
+    pair.home(GOAL, VIA, Event(), resume_shadow=True)
+    assert left.angles == pytest.approx(tuple(map(math.radians, GOAL)))
+    pair.step()
+    assert pair.feedback_snapshot()["left"].mode_feedback == "MOVE_J"
+    assert not left.auto_mit and not right.auto_mit
+    pair.finish_shadow()
 
 
 @pytest.mark.parametrize("auto_open", [False, True])
@@ -691,10 +729,8 @@ def test_gripper_closed_on_failure(rig, failure, gripper):
     device.close.assert_called_once()
 
 
-@pytest.mark.parametrize("left_in_mit", [True, False])
-def test_dual_firmware_virtual_can(
-    monkeypatch, tmp_path, left_in_mit, make_motion_pair
-):
+@pytest.mark.parametrize("left_mode", [6, 1, 2], ids=["mit", "j", "unsupported-l"])
+def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_mode, make_motion_pair):
     """真实 SDK 编解码，仅连接两个进程内虚拟总线。"""
     can = pytest.importorskip("can")
     from can.interfaces.virtual import VirtualBus
@@ -732,13 +768,19 @@ def test_dual_firmware_virtual_can(
         ]
         pool = stack.enter_context(ThreadPoolExecutor(2))
         jobs = [
-            pool.submit(_controller, can, peer, stop, minor, initial_mode=mode)
-            for peer, minor, mode in zip(
-                peers, [23, 11], [6 if left_in_mit else 1, 6], strict=True
+            pool.submit(
+                _controller,
+                can,
+                peer,
+                stop,
+                minor,
+                initial_mode=mode,
+                motion_status=int(mode == 1),
             )
+            for peer, minor, mode in zip(peers, [23, 11], [left_mode, 6], strict=True)
         ]
         try:
-            if left_in_mit:
+            if left_mode in (1, 6):
                 pair.open()
                 for arm in pair._arms.values():
                     for bound in zip(*LIMITS_DEG, strict=True):
@@ -747,8 +789,10 @@ def test_dual_firmware_virtual_can(
                         )
                 pair.prepare_shadow()
                 pair.step()
+                expected = "MOVE_J" if left_mode == 1 else "MOVE_MIT"
+                assert pair.feedback_snapshot()["left"].mode_feedback == expected
             else:
-                with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_J"):
+                with pytest.raises(ArmNotReady, match="左臂反馈 MOVE_L"):
                     pair.open()
                 assert not pair.ready
         finally:
@@ -760,7 +804,7 @@ def test_dual_firmware_virtual_can(
             assert ids.count(0x4AF) == 1
             assert 0x151 not in ids
             assert set(ids) == (
-                {0x4AF, *range(0x15A, 0x161)} if left_in_mit else {0x4AF}
+                {0x4AF, *range(0x15A, 0x161)} if left_mode in (1, 6) else {0x4AF}
             )
 
 

@@ -23,6 +23,7 @@ from vla_datacenter.runtime.home_gripper import HomeGripper
 from vla_datacenter.runtime.joints import ALIGNMENT_HINT, aligned
 from vla_datacenter.runtime.joints import MATCH_RAD as _MATCH
 from vla_datacenter.runtime.joints import max_joint_distance as _distance
+from vla_datacenter.runtime.readiness import motion_mode_issue
 
 _PERIOD = 1 / 50
 _TIMEOUT = 0.15
@@ -34,11 +35,11 @@ _Position = tuple[float, ...]
 _Poses = dict[str, _Position]
 
 
-def _require_mit(samples: dict[Side, ArmSample]) -> None:
+def _require_motion_modes(samples: dict[Side, ArmSample]) -> None:
     for side, sample in samples.items():
-        if not sample.mit:
+        if issue := motion_mode_issue(side, sample.mode_feedback):
             label = "左臂" if side == "left" else "右臂"
-            raise ArmNotReady(f"{label}反馈 {sample.mode_feedback}，需要 MOVE_MIT")
+            raise ArmNotReady(f"{label}反馈 {sample.mode_feedback}，{issue}")
 
 
 def _smooth(fraction: float) -> float:
@@ -225,13 +226,16 @@ class MotionPair:
         while time.monotonic() < deadline:
             tick = time.monotonic()
             self._verify()
-            samples = {side: arm.poll() for side, arm in self._arms.items()}
+            samples = {
+                side: arm.poll(allow_unreached_j=side == "left")
+                for side, arm in self._arms.items()
+            }
             if any(s is None for s in samples.values()):
                 if first or hold_stop is not None:
                     raise ArmNotReady("接管前反馈中断")
                 time.sleep(_PERIOD)
                 continue
-            _require_mit(samples)
+            _require_motion_modes(samples)
             if first is None:
                 first = samples
                 start = time.monotonic()
@@ -272,7 +276,7 @@ class MotionPair:
                 details.append(f"{label}已确认")
             notes.append(f"{arm.channel} {mode} {delay * 1000:+.1f} ms")
         error = ArmNotReady(
-            f"MOVE_MIT 确认超时（{_TIMEOUT * 1000:.0f} ms），" + "，".join(details)
+            f"双臂反馈确认超时（{_TIMEOUT * 1000:.0f} ms），" + "，".join(details)
         )
         if notes:
             error.add_note(
@@ -283,8 +287,11 @@ class MotionPair:
 
     def _measure_samples(self) -> dict[Side, ArmSample]:
         self._verify()
-        samples = {k: arm.sample() for k, arm in self._arms.items()}
-        _require_mit(samples)
+        samples = {
+            side: arm.sample(allow_unreached_j=side == "left")
+            for side, arm in self._arms.items()
+        }
+        _require_motion_modes(samples)
         if self._first is not None and not self._confirmed:
             if all(s.status_time > self._first for s in samples.values()):
                 self._confirmed = True

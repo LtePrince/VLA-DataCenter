@@ -415,6 +415,28 @@ def test_startup_conditions_reject_before_launch(rig, monkeypatch, fault, reason
     assert action(client, "preview_off") == 202
 
 
+def test_left_unreached_j_allows_home_shadow_and_recording(rig, monkeypatch):
+    client, pair, _, _ = rig
+
+    def feedback(channel, profile):
+        data = _feedback(channel, profile)
+        if channel == CHANNELS["left"]:
+            return replace(data, mode_feedback="MOVE_J")
+        return data
+
+    monkeypatch.setattr(joints, "read_feedback", feedback)
+    revision = client.get(URL + "home").json()["revision"]
+    assert action(client, "return_home", revision=revision) == 202
+    until(client, lambda s: s["state"] == "idle")
+    assert pair.steps == ["open", (CAMDOWN.home_deg, CAMDOWN.via_deg), "close"]
+    shadow(client)
+    assert action(client, "preview_on") == 202
+    assert action(client, "start") == 202
+    session = until(client, lambda s: s["ep"] >= 1)["session"]
+    assert action(client, "stop", session=session) == 202
+    until(client, lambda s: s["session"] is None)
+
+
 def test_alignment_required_only_for_shadow(rig, monkeypatch):
     client, pair, _, _ = rig
 
@@ -841,7 +863,16 @@ def test_mode_rechecks_before_send_and_rejects_concurrent_start(mode_rig, monkey
 
 @pytest.mark.parametrize(
     "condition",
-    ["fault", "teach", "old", "moving", "drift", "missing_speed", "stalled", "offline"],
+    [
+        "fault",
+        "teach",
+        "old",
+        "moving",
+        "drift",
+        "missing_speed",
+        "moving_j",
+        "offline",
+    ],
 )
 def test_mode_requires_fresh_stationary_feedback(mode_rig, monkeypatch, condition):
     client, _, sent = mode_rig
@@ -859,18 +890,22 @@ def test_mode_requires_fresh_stationary_feedback(mode_rig, monkeypatch, conditio
             return replace(data, teach_status="ACTIVE")
         if condition == "old":
             return replace(data, timestamp=time.time() - 0.3)
-        if condition == "stalled":
-            return replace(data, mode_feedback="MOVE_J")
+        if condition == "moving_j":
+            data = replace(data, mode_feedback="MOVE_J")
         joint = replace(
             data.joints[0],
-            velocity_rad_s={"moving": 0.04, "missing_speed": None}.get(condition, 0),
+            velocity_rad_s={
+                "moving": 0.04,
+                "moving_j": 0.04,
+                "missing_speed": None,
+            }.get(condition, 0),
             position_rad=0.02 if count > 1 else 0,
         )
         return replace(data, joints=(joint, *data.joints[1:]))
 
     monkeypatch.setattr(joints, "read_feedback", feedback)
     cmd = dict(_SWITCH)
-    if condition == "stalled":
+    if condition == "moving_j":
         cmd["expected_mode_feedback"] = "MOVE_J"
     assert client.post(_MODE_URL, json=cmd).status_code == (
         503 if condition == "offline" else 409
@@ -971,7 +1006,7 @@ def test_initialize_rejects_conflicts_before_open(initialization_rig, monkeypatc
     assert client.get(URL + "state").json()["control"]["right"]["held"] is False
 
 
-def test_initialize_stalled_move_j_preserves_normal_mode_guard(
+def test_stationary_unreached_move_j_allows_manual_switch_and_initialization(
     initialization_rig, monkeypatch
 ):
     client, _, modes, factory = initialization_rig
@@ -989,12 +1024,17 @@ def test_initialize_stalled_move_j_preserves_normal_mode_guard(
         "control_mode": "CAN_CTRL",
         "mode_feedback": "MOVE_MIT",
     }
-    assert client.post("/api/arms/right/mode", json=command).status_code == 409
+    assert client.post("/api/arms/right/mode", json=command).status_code == 200
     assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 200
     factory.return_value.initialize.assert_called_once_with(
         get_arms()["right"].firmware_version
     )
-    assert modes == []
+    assert modes == [
+        (
+            CHANNELS["right"],
+            dict(control_mode="CAN_CTRL", mode_feedback="MOVE_MIT", speed_percent=30),
+        )
+    ]
 
 
 @pytest.mark.parametrize(

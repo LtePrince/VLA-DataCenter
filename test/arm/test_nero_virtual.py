@@ -34,6 +34,7 @@ def _controller(
     accept_mit=True,
     *,
     initial_mode=1,
+    motion_status=0,
     web=False,
     enabled=True,
     push=True,
@@ -44,6 +45,7 @@ def _controller(
         for i, payload in _feedback()
     ]
     feedback[0].data[2] = initial_mode
+    feedback[0].data[4] = motion_status
     if web:  # 2080 右臂曾经停在 WEB + MOVE_J 未到位。
         feedback[0].data[0] = 3
         feedback[0].data[4] = 1

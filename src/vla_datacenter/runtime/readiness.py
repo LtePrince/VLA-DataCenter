@@ -3,8 +3,18 @@
 import math
 import time
 
+from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.home import LIMITS_DEG
 from vla_datacenter.runtime.joints import JointSnapshot
+
+
+def motion_mode_issue(side: Side, mode: str | None) -> str | None:
+    """左臂执行 MIT 指令时可能持续上报 MOVE_J。保留实际反馈值。"""
+    if mode == "MOVE_MIT":
+        return None
+    if side == "left":
+        return None if mode == "MOVE_J" else "请切换至 MOVE_J 或 MOVE_MIT"
+    return "请切换至 MOVE_MIT"
 
 
 def device_issue(snapshot: JointSnapshot) -> str | None:
@@ -46,6 +56,4 @@ def startup_issue(snapshot: JointSnapshot) -> str | None:
         return issue
     if snapshot.control_mode != "CAN_CTRL":
         return "请切换至 CAN"
-    if snapshot.mode_feedback != "MOVE_MIT":
-        return "请切换至 MOVE_MIT"
-    return None
+    return motion_mode_issue(snapshot.side, snapshot.mode_feedback)

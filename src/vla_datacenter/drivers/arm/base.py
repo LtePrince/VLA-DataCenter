@@ -48,11 +48,11 @@ class Arm(DeviceDriver, Protocol):
 
     def verify_firmware(self) -> str: ...
 
-    def poll(self) -> ArmSample | None:
-        """反馈尚未到齐时返回 None，反馈异常时抛出错误。"""
+    def poll(self, *, allow_unreached_j: bool = False) -> ArmSample | None:
+        """反馈未到齐时返回 None。可按任务允许 MOVE_J 上报未到位。"""
         ...
 
-    def sample(self) -> ArmSample:
+    def sample(self, *, allow_unreached_j: bool = False) -> ArmSample:
         """要求本轮七轴反馈完整有效。"""
         ...
 

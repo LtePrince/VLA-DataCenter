@@ -107,21 +107,27 @@ def test_read_joints_during_control(reader, side, sdk_profile, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("source", "mode", "control", "issue"),
+    ("side", "source", "mode", "control", "issue"),
     [
-        (3, 6, "ETHERNET_CONTROL_MODE", "CAN"),
-        (1, 1, "CAN_CTRL", "MOVE_MIT"),
-        (1, 6, "CAN_CTRL", None),
+        ("left", 3, 6, "ETHERNET_CONTROL_MODE", "CAN"),
+        ("left", 3, 1, "ETHERNET_CONTROL_MODE", "CAN"),
+        ("left", 1, 1, "CAN_CTRL", None),
+        ("left", 1, 6, "CAN_CTRL", None),
+        ("left", 1, 2, "CAN_CTRL", "MOVE_J 或 MOVE_MIT"),
+        ("right", 1, 1, "CAN_CTRL", "MOVE_MIT"),
+        ("right", 1, 6, "CAN_CTRL", None),
     ],
 )
-def test_startup_issue_keeps_raw_feedback(reader, source, mode, control, issue):
+def test_startup_issue_keeps_raw_feedback(reader, side, source, mode, control, issue):
     client, _, emit = reader
     emit(0x2A1, bytes([source, 0, mode, 0, 1, 0, 0, 0]))
     for i in range(1, 8):
         emit(0x260 + i, bytes([0, 0, 0, 0, 0, 0x40, 0, 0]))
     _angles(emit)
-    data = client.get("/api/arms/left/joints").json()
+    data = client.get(f"/api/arms/{side}/joints").json()
     assert data["control_mode"] == control
+    assert data["mode_feedback"] == {1: "MOVE_J", 2: "MOVE_L", 6: "MOVE_MIT"}[mode]
+    assert data["motion_status"] == "REACH_TARGET_POS_FAILED"
     if issue is None:
         assert data["startup_issue"] is None
     else:
