@@ -63,6 +63,9 @@ class _ModeProbeBus(_ProbeBus):
             return super().send(msg, timeout)
         if not 0 <= time.time() - self.sample_time <= 0.15:
             raise ArmNotReady("原位反馈已过期，停止发送目标")
+        if self.allowed is not None:
+            # auto 在 move_mit 内先发模式帧，匹配通过后才允许取出 J1 目标。
+            return super().send(msg, timeout)
         self.allowed = self.pending.popleft()
         super().send(msg, timeout)
         now = time.time()
@@ -232,10 +235,12 @@ class NeroModeProbe(NeroArm):
             if hold_once or (before, target, j1_mit) not in {
                 ("can-j", "can-mit", "direct"),
                 ("can-j", "can-mit", "explicit"),
+                ("can-j", "can-mit", "auto"),
                 ("web-j", "web-mit", "direct"),
             }:
                 raise ValueError("J1 对照须保持来源且仅发单轴目标，WEB 只允许直发")
         send_mode = j1_mit != "direct"
+        auto = j1_mit == "auto"
         actual, origin = self._stationary()
         if actual != before:
             raise ArmNotReady(f"起点已变为 {actual}，本次未发送")
@@ -275,6 +280,13 @@ class NeroModeProbe(NeroArm):
         self._bus.sent_at = 0.0
         self._bus.allowed = None
         try:
+            if auto:
+                robot.set_auto_set_motion_mode_enabled(True)
+            if j1_mit:
+                enabled = robot.get_auto_set_motion_mode_enabled()
+                report["auto_set_motion_mode_enabled"] = enabled
+                if enabled is not auto:
+                    raise ArmNotReady("SDK 自动模式切换开关与测试组不符")
             if send_mode:
                 # 只改 SDK 缓存，避免 set_speed_percent 额外发送模式帧。
                 robot._msg_mode.ctrl_mode = source
@@ -283,10 +295,11 @@ class NeroModeProbe(NeroArm):
                     (source, move, speed, 0xAD if move == 6 else 0, 0, 0, 0, 0)
                 )
                 self._bus.allowed = (0x151, expected)
-                robot.set_motion_mode(target.split("-")[1])
-                self._connected()
-                if self._bus.request is None:
-                    raise ArmNotReady("SDK 未发出 0x151")
+                if not auto:
+                    robot.set_motion_mode(target.split("-")[1])
+                    self._connected()
+                    if self._bus.request is None:
+                        raise ArmNotReady("SDK 未发出 0x151")
             deadline = time.monotonic() + _WINDOW
             if holds:
                 self._bus.pending.extend(holds)
@@ -304,6 +317,8 @@ class NeroModeProbe(NeroArm):
                 else:
                     self.command(angles, check=self._lease.verify)
                 self._connected()
+                if auto and self._bus.request is None:
+                    raise ArmNotReady("SDK 未自动发出 0x151")
                 if self._bus.pending:
                     raise ArmNotReady("SDK 未完整发送原位目标")
             while time.monotonic() < deadline:
@@ -324,5 +339,7 @@ class NeroModeProbe(NeroArm):
                         if 0 < ts - sent <= _WINDOW
                     ],
                 )
+            if auto:
+                robot.set_auto_set_motion_mode_enabled(False)
         report.update(_summarize(before, target, report["frames"]))
         return report

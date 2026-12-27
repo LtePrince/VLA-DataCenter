@@ -25,6 +25,7 @@ _RESULTS = {
 _J1_ACTION = {
     "direct": "只发送 J1 实测原位 MIT 目标（不发 0x151）",
     "explicit": "先发送 0x151 再发送 J1 实测原位 MIT 目标",
+    "auto": "开启 SDK 自动切换，调用一次 J1 原位 move_mit（0x151 后接 0x15A）",
 }
 
 
@@ -141,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--j1-mit",
         choices=_J1_ACTION,
-        help="左臂从已到位的 J 发送一次 J1 原位 MIT。direct 直发，explicit 先发模式帧",
+        help="左臂 J1 原位 MIT。direct 直发，explicit 显式切换，auto 由 SDK 自动切换",
     )
     group.add_argument(
         "--case",

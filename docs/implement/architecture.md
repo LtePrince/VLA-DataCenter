@@ -307,7 +307,7 @@ def read_once(kind, builders):
 
 ### 单臂 SDK 模式矩阵诊断
 
-[真机测试入口](../../test/arm/probe_sdk_modes.py) 和 [NeroModeProbe](../../src/vla_datacenter/drivers/arm/sdk_mode_probe.py) 独立于运行服务，操作方式见[现场步骤](../../test/README.md#单臂-sdk-模式切换矩阵)。每次独占一条通道，复核固件、禁用 SDK 自动模式切换并复用单帧发送白名单。所固定的 SDK 没有公开 WEB 来源选择器，因此只在此次连接的 `_msg_mode` 缓存中填写 `ctrl_mode` 和 `move_spd_rate_ctrl`。每步调用一次 `robot.set_motion_mode("j")` 或 `robot.set_motion_mode("mit")`，官方驱动决定运动模式编码及 MIT 标志。发送前核对最终帧，不调用会另发一帧的速度设置接口。
+[真机测试入口](../../test/arm/probe_sdk_modes.py) 和 [NeroModeProbe](../../src/vla_datacenter/drivers/arm/sdk_mode_probe.py) 独立于运行服务，操作方式见[现场步骤](../../test/README.md#单臂-sdk-模式切换矩阵)。每次独占一条通道，复核固件、默认关闭 SDK 自动模式切换并复用单帧发送白名单。所固定的 SDK 没有公开 WEB 来源选择器，因此只在此次连接的 `_msg_mode` 缓存中填写 `ctrl_mode` 和 `move_spd_rate_ctrl`。显式切换调用一次 `robot.set_motion_mode("j")` 或 `robot.set_motion_mode("mit")`，官方驱动决定运动模式编码及 MIT 标志。发送前核对最终帧，不调用会另发一帧的速度设置接口。
 
 诊断脚本在发送前的 300 ms 静止检查和发送后的观察期内，要求七轴电机速度绝对值均不超过 0.05 rad/s、关节偏移不超过 0.2°。会话日志的 `still_speed_rad_s` 记录检测阈值。该阈值不改变控制器速度比例和运行服务的检查。
 
@@ -315,9 +315,9 @@ def read_once(kind, builders):
 
 从模式帧开始观察 2 秒。分别保留最初 150 ms 内末帧和 2 秒末帧，前者用于对照面板的时间窗口。模式判定取末段连续至少三帧、跨度至少 40 ms 的状态，首帧、末帧及相邻反馈间隔均不得超过 50 ms。反馈未变、回退、异常组合、反馈不稳定和模式匹配分别记录，到位位单独保存。发送记录与模式反馈只能用于对照，无法证明固件内部的切换机制。离线测试使用真实 SDK 与内存 CAN。
 
-单关节对照 `--j1-mit direct|explicit` 限左臂，默认从 CAN + J 起步。`direct --j1-source web` 要求起点为 WEB + J，仍通过外部 CAN 发送，预期反馈为 WEB + MIT。脚本不访问网页接口，也不会自动切换到 WEB。发送前复核最新状态帧的来源、模式和 J 到位位。
+单关节对照 `--j1-mit direct|explicit|auto` 限左臂，默认从 CAN + J 起步。`direct --j1-source web` 要求起点为 WEB + J，仍通过外部 CAN 发送，预期反馈为 WEB + MIT。脚本不访问网页接口，也不会自动切换到 WEB。发送前复核最新状态帧的来源、模式和 J 到位位。
 
-关闭 SDK 自动模式切换后，两组都只对实测 J1 调用一次 `move_mit`，目标白名单仅放行一帧完整匹配的 `0x15A`。explicit 在此前显式发一次 `0x151`，direct 不修改 SDK 的模式缓存且禁止任何模式帧。此时观察起点为第一条控制报文的本机提交时间，直发组以目标帧计时。继续监测七轴速度和偏移。
+三组都只对实测 J1 调用一次 `move_mit`。direct 禁止任何模式帧。explicit 显式调用 `set_motion_mode("mit")`。auto 临时开启 SDK 自动切换，由 `move_mit` 在内部调用模式接口，结束时恢复关闭。后两组使用相同的控制来源和速度比例，必须先提交匹配的 `0x151` 才放行一帧匹配的 `0x15A`。日志字段 `auto_set_motion_mode_enabled` 保存发送前的开关回读值。观察起点为第一条控制报文的本机提交时间，继续监测七轴速度和偏移。
 
 ### 左臂显式 MIT 请求诊断
 

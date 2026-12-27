@@ -143,7 +143,7 @@ def test_hold_once_requires_explicit_confirmation(probe):
     )
 
 
-@pytest.mark.parametrize("variant", ["direct", "explicit"])
+@pytest.mark.parametrize("variant", ["direct", "explicit", "auto"])
 def test_single_j1_case_is_left_only_and_requires_can_j(probe, variant):
     args = ["--j1-mit", variant]
     assert cli.main(args) == 0
@@ -168,6 +168,7 @@ def test_web_j1_direct_requires_web_j_and_never_switches_source(probe):
     for extra in (
         [],
         ["--j1-mit", "explicit"],
+        ["--j1-mit", "auto"],
         ["--j1-mit", "direct", "--side", "right"],
     ):
         with pytest.raises(SystemExit):
