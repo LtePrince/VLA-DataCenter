@@ -2,7 +2,6 @@
 
 import logging
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -22,7 +21,7 @@ class ST3215Gripper:
     _OVERLOAD_FRAMES = 3  # 连续超过阈值的反馈帧数
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
-    _CLOSED_STILL_FRAMES = 20  # 闭合时连续相同位置的反馈帧数
+    _CALIBRATION_STILL_FRAMES = 20  # 两个方向确认端点所需的连续相同位置帧数
     _OPEN_MARGIN = 10  # 全开目标与实测张开极限之间预留的格数
     _CALIBRATION_SPAN = (600, 1300)  # 2080 夹爪的有效行程
     _CALIBRATION_TIMEOUT = 30.0  # 每个方向的最长寻端时间，单位为秒
@@ -214,11 +213,11 @@ class ST3215Gripper:
                 self._servo.set_torque_limit(limit)
             if on_phase is not None:
                 on_phase("closing")
-            closed = self._seek_endpoint(-direction, limit, cancelled, closing=True)
+            closed = self._seek_endpoint(-direction, limit, cancelled)
             self.disable()
             if on_phase is not None:
                 on_phase("opening")
-            open_stop = self._seek_endpoint(direction, limit, cancelled, closing=False)
+            open_stop = self._seek_endpoint(direction, limit, cancelled)
         finally:
             self.disable()
             restored = self._restore_motion_settings(before)
@@ -234,14 +233,9 @@ class ST3215Gripper:
         return closed, opened
 
     def _seek_endpoint(
-        self,
-        direction: int,
-        limit: int,
-        cancelled: Callable[[], bool] | None,
-        *,
-        closing: bool,
+        self, direction: int, limit: int, cancelled: Callable[[], bool] | None
     ) -> int:
-        """闭合看连续相同的位置，张开看带载静止时的位置波动。"""
+        """小步寻端，同一步内连续 20 帧位置不变时记录端点。"""
         state = self.read()
         speed = min(self._config.speed or 100, 100)
         acceleration = min(self._config.acceleration or 5, 5)
@@ -249,9 +243,8 @@ class ST3215Gripper:
         low = max(0, state.low, state.position - travel)
         high = min(4095, state.high, state.position + travel)
         target = None
-        frames = self._CLOSED_STILL_FRAMES if closing else 3
-        tolerance = 0 if closing else self._POSITION_TOLERANCE
-        contact = deque(maxlen=frames)
+        last_position = None
+        still_frames = 0
         deadline = time.monotonic() + self._CALIBRATION_TIMEOUT
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
@@ -263,7 +256,7 @@ class ST3215Gripper:
 
             if target is not None and (not state.enabled or state.goal != target):
                 # 首帧可能仍是上一步的反馈。
-                contact.clear()
+                still_frames = 0
             elif (
                 target is None
                 or abs(target - state.position) <= self._POSITION_TOLERANCE
@@ -274,18 +267,14 @@ class ST3215Gripper:
                     raise RuntimeError("已到搜索边界，未检测到夹爪端点")
                 target = next_target
                 self._servo.move(target, speed, acceleration, mode=state.mode)
-                contact.clear()
-            elif closing or (
-                direction * (target - state.position) > 0
-                and not state.moving
-                and not state.speed
-                and state.load * 2 >= limit
-            ):
-                contact.append(state.position)
-                if len(contact) == frames and max(contact) - min(contact) <= tolerance:
-                    return state.position
+                still_frames = 0
             else:
-                contact.clear()
+                still_frames = (
+                    still_frames + 1 if state.position == last_position else 1
+                )
+                last_position = state.position
+                if still_frames >= self._CALIBRATION_STILL_FRAMES:
+                    return state.position
 
             time.sleep(0.01)
             state = self.read()

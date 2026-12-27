@@ -52,7 +52,7 @@ class SimServo:
         )
         self.pending = [old]  # 首帧仍是上一条指令的反馈
         if old.position == 2200:
-            # 起步时短暂带载，中间断一帧，不能累计成连续三帧接触。
+            # 起步时位置短暂不变，负载波动。
             peak = replace(command, load=old.torque)
             self.pending.extend([peak, peak, command, peak])
         if self.stall_open and position > old.position:
@@ -114,7 +114,16 @@ def test_calibrate_finds_both_stops(rig, reverse):
         assert_restored(servo)
 
 
-def test_calibrate_counts_twenty_identical_positions_only_when_closing(rig):
+@pytest.mark.parametrize(
+    "flags",
+    [
+        dict(moving=True),
+        dict(speed=1),
+        dict(load=49),
+        dict(load=0, speed=12, moving=True),
+    ],
+)
+def test_calibrate_needs_twenty_identical_positions_at_each_stop(rig, flags):
     gripper, _, servo = rig
     read = servo.read
     closing = opening = 0
@@ -127,18 +136,17 @@ def test_calibrate_counts_twenty_identical_positions_only_when_closing(rig):
             # 前 19 帧均带载静止。再走 1 格后必须重新累计 20 帧。
             if closing <= 19:
                 return replace(state, position=servo.lower + 1)
-            return replace(state, load=0, speed=12, moving=True)
+            return replace(state, **flags)
         if state.enabled and state.position == servo.upper and state.goal > servo.upper:
             opening += 1
-            # 张开时位置持续不变，仍须等到连续 3 帧带载静止。
-            if opening <= 20:
-                return replace(state, load=0)
+            if opening <= 19:
+                return replace(state, position=servo.upper - 1)
+            return replace(state, **flags)
         return state
 
     with patch.object(servo, "read", side_effect=feedback):
         assert gripper.calibrate() == (servo.lower, servo.upper - 10)
-    assert closing == 19 + 20
-    assert opening == 20 + 3
+    assert closing == opening == 19 + 20
     assert_restored(servo)
 
 
@@ -198,14 +206,32 @@ def test_calibration_rejects_invalid_span_after_open_margin(rig, travel):
     assert_restored(servo)
 
 
-def test_calibrate_preserves_config_on_open_timeout(rig):
+def test_calibrate_rejects_zero_travel_when_opening_is_stuck(rig):
     gripper, config, servo = rig
     before = replace(config)
     servo.stall_open = True
-    with pytest.raises(TimeoutError):
+    with pytest.raises(RuntimeError, match="标定行程"):
         gripper.calibrate()
     assert servo.state.position == servo.lower
     assert servo.state.goal > servo.state.position
+    assert config == before
+    assert_restored(servo)
+
+
+def test_calibrate_times_out_on_continuous_one_count_jitter(rig):
+    gripper, config, servo = rig
+    before = replace(config)
+    read = servo.read
+    jitter = count()
+
+    def feedback():
+        state = read()
+        if state.enabled and state.position == servo.upper:
+            return replace(state, position=servo.upper - next(jitter) % 2)
+        return state
+
+    with patch.object(servo, "read", side_effect=feedback), pytest.raises(TimeoutError):
+        gripper.calibrate()
     assert config == before
     assert_restored(servo)
 
