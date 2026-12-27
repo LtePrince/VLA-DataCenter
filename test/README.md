@@ -133,61 +133,24 @@ uv run vla-datacenter arm check --channel "${CHANNEL:?}" --firmware "${FW:?}"
 
 成功时输出 `control_checked` 和 `angles_rad`。程序退出时锁已经释放。失败时先检查占用和设备状态，不删除锁文件或绕过故障。
 
-## 单臂 SDK 模式切换矩阵
+## NERO 网页离线通信记录
 
-[现场脚本](arm/probe_sdk_modes.py) 直接调用 NERO SDK 的 `set_motion_mode`，独立于 HTTP 和面板。默认左臂、速度比例 10%。下面的预览只打印配置和示例路线，既不连接 CAN，也不发送固件查询。
-
-```sh
-cd /home/chang/alvin/umall/VLA-DataCenter
-.venv/bin/python test/arm/probe_sdk_modes.py
-```
-
-**现场执行会切换控制来源和运动模式，机械臂可能突然移动或下坠。** 先停止影子、回 HOME、录制以及其他 CAN 或 WEB 控制，确认七轴已使能且静止，可靠支撑机械臂，清空运动范围并备好急停。脚本不使能、不失能、不控制夹爪。默认不发关节目标。已有 DataCenter 服务可保持空闲。
+在连接机械臂热点的电脑上打开本地终端，从 `VLA-DataCenter` 目录运行。脚本使用系统 Google Chrome 和 Node.js（本地验证版本为 24），无需安装 npm 包或使用 sudo。可在切网前先启动。独立窗口的临时用户目录在正常退出时删除。
 
 ```sh
-.venv/bin/python test/arm/probe_sdk_modes.py --execute
+node test/arm/capture_nero_web.mjs
 ```
 
-脚本独占所选通道并查询一次固件，按实测起点安排路线。每步核对屏幕上的起点和目标，输入 `y` 再回车才发送该步。直接回车停止，Ctrl+C 中断。停止后不补发、不恢复模式，不等同于急停。结束后继续支撑，查看现场状态。速度比例随模式指令写入，控制器状态帧没有对应回读字段。
+1. 保持终端开启，连上机械臂 WiFi。回到终端按回车，在新窗口打开 `http://192.168.31.1/`。若未加载，确认网络后在该标签页刷新。
+2. 在这个标签页登录，然后在终端按回车开始记录。已有的 WebSocket 连接也会继续记录。不要在其他浏览器窗口或平板操作。
+3. 先只查看控制台页面，不要为了抓帧重复发送运动命令。输入 `m` 并回车可插入时间标记和查看计数。脚本不会拦截网页实际发出的命令。
+4. 在终端直接按回车结束，查看打印的 `~/Downloads/nero-web-*.jsonl` 路径。记录中可用 Ctrl+C 结束。恢复网络后，检查文件再分享。程序不自动上传。
 
-| 参数 | 范围 |
-| --- | --- |
-| 默认 | 4 种组合之间全部 12 个有向切换，成功走完会自然回到起点 |
-| `--basic` | CAN 和 WEB 下分别 J ↔ MIT，J 和 MIT 下分别 CAN ↔ WEB，共 8 项 |
-| `--case can-mit can-j` | 只从 CAN + MIT 请求 CAN + J，起点不符就退出。可换成任意两个不同状态，另两个为 `web-j`、`web-mit` |
-| `--hold-once` | 只与 `--case` 搭配，用于 J ↔ MIT，目标来源须为 CAN。模式帧后立即发送一组七轴实测原位目标 |
-| `--side right` | 仅选右臂作对照，默认只测左臂 |
-| `--speed 50` | 指定 1 到 100 的整数百分比，50 与当前面板默认值一致 |
+日志限于该标签页与 `192.168.31.1` 各端口的应用层通信。每行包含 UTC 时间、相对毫秒数 `ms` 和事件名。按 `id` 关联 HTTP 请求、状态和可用的 JSON 或纯文本响应，以及 WebSocket 的双向消息。响应正文异步读取，分析时按 `ms` 排序。`script_hint` 仅列出同站已加载脚本里匹配的控制标识符和路径，不能证明这些指令已实际执行。日志不包含原始 WiFi 帧、机械臂内部 CAN 帧或其他设备的请求。
 
-所有选项都需要加 `--execute` 才会连接设备。终端显示每步的 TX、状态帧数、首次匹配延迟、150 ms 内末帧和 2 秒末帧。模式已经变成 J 但仍未到位时，记录模式匹配并停止后续测试。稳定保持原模式时，可逐步确认其他未测方向。异常、意外组合、反馈中断或回退时中止。
+按回车开始前不记录通信正文。脚本跳过常见登录路径，不保存请求头或响应头，遮盖常见密码、Token 等字段。单条正文超过 128 KiB 时可能省略。自定义字段和 Base64 二进制消息可能含敏感信息，分享前请检查。
 
-运行记录按行写入 `~/.local/state/vla-datacenter/mode-probe/<时间>-<侧别>.jsonl`，启动时打印具体位置。每条 `transition` 的 `tx` 为 SDK 发送的 0x151 载荷，`before_rx` 为请求前的 0x2A1，`frames` 为请求后各帧的相对毫秒数和十六进制载荷。可将该文件用于离线排查。中断时保留已完成项和可获取的部分帧。未测项单独列出，不会记成通过。
-
-### 单次原位目标对照
-
-用相同的起点和目标对比只发模式帧与追加一组关节目标。以下命令仅预览，现场执行需另加 `--execute`，逐次确认。脚本不会自动进入起点或执行反向切换。
-
-```sh
-.venv/bin/python test/arm/probe_sdk_modes.py --case can-mit can-j --hold-once
-.venv/bin/python test/arm/probe_sdk_modes.py --case can-j can-mit --hold-once
-```
-
-确认后再次检查静止状态并固定实测七轴角。进入 J 时调用一次 `move_j`，进入 MIT 时逐轴调用一次 `move_mit`。**每次只发一组目标，不持续持位，不能保证机械臂不动。** 日志中的 `hold_angles_rad` 是实测目标，`hold_tx` 记录各帧 ID、载荷和相对模式帧的发送时间（毫秒），`max_drift_deg` 为观察期间采样到的最大关节角偏移。中断时看 `interrupted.partial` 中已经发送的帧。
-
-### 左臂 J1 单关节 MIT 对照
-
-以下命令仅预览。每次实际执行需另加 `--execute` 并在现场确认。前三条要求 CAN + J，最后一条要求 WEB + J。均须已到位，七轴已使能且静止，停止网页和其他控制，控制范围内无人，可靠支撑机械臂并备好急停。只发 J1 也可能影响其他关节。每条命令只进行一次试验，不自动准备起点、补发或恢复模式。若有异常，停止后续试验。
-
-```sh
-.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit direct
-.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit explicit
-.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit auto
-.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit direct --j1-source web
-```
-
-`--j1-source web` 只改变起点和预期反馈，仍由外部 CAN 发送目标。核对 `0x2A1` 中的来源和运动模式，结果仅反映外部 CAN 直发，不能推断网页接口的执行过程。
-
-确认后重新读取 J1 实测弧度。每组只发一帧 J1 目标 `0x15A`，采用 `kp=10`、`kd=0.8`、零目标速度和零前馈。direct 和 explicit 关闭自动切换，仅 explicit 手动调用一次 `set_motion_mode("mit")`。auto 开启并回读 SDK 自动切换开关，只调用一次 `move_mit`。显式组和自动组均要求先发模式帧，默认速度比例均为 10%。直发组的 `tx` 为空，`sent_at` 从 J1 目标提交算起，其余两组从模式帧提交算起。日志的 `before_angles_rad` 保存七轴起点，`hold_angles_rad` 仅含 J1。
+离线单元测试可运行 `node --test test/arm/test_nero_web_capture.mjs`，仅模拟浏览器事件。
 
 ## 左臂显式请求 MIT
 

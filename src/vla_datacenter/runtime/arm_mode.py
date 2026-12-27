@@ -42,10 +42,7 @@ def mode_issue(snapshot: JointSnapshot) -> str | None:
         return issue
     if snapshot.control_mode not in ("CAN_CTRL", "ETHERNET_CONTROL_MODE"):
         return "当前控制来源不支持切换"
-    if snapshot.mode_feedback == "MOVE_J":
-        if snapshot.motion_status != "REACH_TARGET_POS_SUCCESSFULLY":
-            return "MOVE_J 未到位，暂不能切换模式"
-    elif snapshot.mode_feedback != "MOVE_MIT":
+    if snapshot.mode_feedback not in ("MOVE_J", "MOVE_MIT"):
         return "当前运动模式不支持切换"
     if not snapshot.stationary:
         return "请确认七轴静止且速度反馈正常"

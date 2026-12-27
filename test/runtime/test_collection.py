@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
 from vla_datacenter.configs import get_arms
-from vla_datacenter.drivers.arm import control
+from vla_datacenter.drivers.arm import ArmSample, control
 from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.drivers.arm.feedback import (
     DriverFlags,
@@ -120,6 +120,17 @@ class Pair:
 
     def snapshot(self):
         return {"left": [0.1] * 7, "right": [0.2] * 7}
+
+    def feedback_snapshot(self):
+        joints = self.snapshot()
+        return {
+            "left": ArmSample(
+                tuple(joints["left"]), 10.5, (10.1, 10.2, 10.3, 10.4), 10.0, "MOVE_MIT"
+            ),
+            "right": ArmSample(
+                tuple(joints["right"]), 20.5, (20.1, 20.2, 20.3, 20.4), 20.0, "MOVE_MIT"
+            ),
+        }
 
 
 @pytest.fixture
@@ -655,6 +666,11 @@ def test_complete_recording(rig, monkeypatch):
     assert len(rows) == manifest["samples"] == state["ep_saved"]
     row = rows[-1]
     assert row["joints"] == pair.snapshot() and row["gripper"] == pair.gripper_snapshot
+    for sample in rows:
+        assert sample["arm_timestamps"] == {
+            "left": {"status_time": 10.5, "angle_times": [10.1, 10.2, 10.3, 10.4]},
+            "right": {"status_time": 20.5, "angle_times": [20.1, 20.2, 20.3, 20.4]},
+        }
     depth = row["images"]["depth"]
     assert depth["device_ns"] == 123 and (root / depth["path"]).read_bytes() == b"c"
     assert action(client, "preview_off") == 202

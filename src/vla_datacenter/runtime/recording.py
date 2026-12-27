@@ -11,6 +11,8 @@ from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread
 from uuid import uuid4
 
+from vla_datacenter.configs import Side
+from vla_datacenter.drivers.arm import ArmSample
 from vla_datacenter.types.frames import CameraFrame
 
 _FORMATS = {"wrist": "jpeg", "gemini": "jpeg", "depth": "png"}
@@ -96,7 +98,10 @@ class Recording:
         self._writer.start()
 
     def submit(
-        self, joints: dict, frames: dict[str, CameraFrame], gripper: dict | None
+        self,
+        arms: dict[Side, ArmSample],
+        frames: dict[str, CameraFrame],
+        gripper: dict | None,
     ):
         with self._submit_lock:
             if self.closing:
@@ -104,7 +109,7 @@ class Recording:
             now = time.time_ns()
             try:
                 validate_frames(frames, now)
-                self._queue.put_nowait((now, joints, frames, gripper))
+                self._queue.put_nowait((now, arms, frames, gripper))
             except Full:
                 self.stop("磁盘写入跟不上采样，采集已中断")
             except RuntimeError as exc:
@@ -124,7 +129,7 @@ class Recording:
         with (self.path / "samples.jsonl").open("x", encoding="utf-8") as file:
             while not self.closing or not self._queue.empty():
                 try:
-                    now, joints, frames, gripper = self._queue.get(timeout=0.05)
+                    now, arms, frames, gripper = self._queue.get(timeout=0.05)
                 except Empty:
                     continue
                 if self.count % 50 == 0:
@@ -147,7 +152,15 @@ class Recording:
                         }
                 row = {
                     "time_ns": now,
-                    "joints": joints,
+                    "joints": {side: arm.angles for side, arm in arms.items()},
+                    # SDK 原始 Unix 秒。关节反馈依次对应 J1/2、J3/4、J5/6、J7。
+                    "arm_timestamps": {
+                        side: {
+                            "status_time": arm.status_time,
+                            "angle_times": arm.angle_times,
+                        }
+                        for side, arm in arms.items()
+                    },
                     "images": images,
                     "gripper": gripper,
                 }

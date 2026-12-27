@@ -99,7 +99,7 @@ class MotionPair:
         self._last: _Poses = {}
         self._model = None
         self._gain = 0.0
-        self._measurement: tuple[float, _Poses] | None = None
+        self._measurement: tuple[float, dict[Side, ArmSample]] | None = None
         self._grippers: GripperPair | None = None
         self._grippers_active = False
         self._gripper_sample: dict | None = None
@@ -281,7 +281,7 @@ class MotionPair:
             )
         return error
 
-    def _measure(self) -> _Poses:
+    def _measure_samples(self) -> dict[Side, ArmSample]:
         self._verify()
         samples = {k: arm.sample() for k, arm in self._arms.items()}
         _require_mit(samples)
@@ -293,16 +293,18 @@ class MotionPair:
                 self._pending = samples
                 if time.time() - self._first >= _TIMEOUT:
                     raise self._confirmation_timeout()
-        actual = {k: s.angles for k, s in samples.items()}
-        self._measurement = (min(s.oldest_time for s in samples.values()), actual)
-        return actual
+        self._measurement = (min(s.oldest_time for s in samples.values()), samples)
+        return samples
 
-    def snapshot(self) -> dict[str, list[float]]:
-        # 运动线程持续更新，只复制完整的同一周期读数。
+    def _measure(self) -> _Poses:
+        return {side: s.angles for side, s in self._measure_samples().items()}
+
+    def feedback_snapshot(self) -> dict[Side, ArmSample]:
+        """录制保留同一轮反馈的角度和原始时间戳，避免分两次取样。"""
         if self._lock.acquire(blocking=False):
             try:
                 with self._operation():
-                    actual = self._measure()
+                    samples = self._measure_samples()
             finally:
                 self._lock.release()
         else:
@@ -313,8 +315,11 @@ class MotionPair:
                 or not 0 <= time.time() - cached[0] <= _TIMEOUT
             ):
                 raise ArmNotReady("暂无新鲜双臂快照")
-            actual = cached[1]
-        return {k: list(q) for k, q in actual.items()}
+            samples = cached[1]
+        return samples.copy()
+
+    def snapshot(self) -> dict[str, list[float]]:
+        return {side: list(s.angles) for side, s in self.feedback_snapshot().items()}
 
     def _gravity_load(self, right: _Position) -> _Position:
         load = tuple(float(x) for x in self._model.torque(right))

@@ -244,7 +244,7 @@ class MotionManager:
                     # 等待就绪期间可能已收到停止请求，不能覆盖 stopping。
                     if self._shadow == "starting" and not self._halt.is_set():
                         self._shadow = "on"
-            self._sink.on_sample(pair.snapshot, sample)
+            self._sink.on_sample(pair.feedback_snapshot, sample)
             self._halt.wait(max(0, started + 0.02 - time.monotonic()))
         pair.finish_shadow()
 

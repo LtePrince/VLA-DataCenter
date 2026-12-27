@@ -305,20 +305,6 @@ def read_once(kind, builders):
 
 初始检查采用 2 秒等待上限、150 ms 反馈时效、200 ms 静止观察和 0.5° 变化上限。保持时间默认 1 秒，最短 0.2 秒，要求在启动后约 150 ms 内确认模式，保持时偏离目标超过 5° 会报错。这些是当前实现的检查参数，尚未经过真机标定。Python 循环不提供硬实时保证。参考 [NERO 驱动文档](https://github.com/agilexrobotics/pyAgxArm/blob/master/docs/nero/nero_api.md#single-joint-mit-control--move_mit)。
 
-### 单臂 SDK 模式矩阵诊断
-
-[真机测试入口](../../test/arm/probe_sdk_modes.py) 和 [NeroModeProbe](../../src/vla_datacenter/drivers/arm/sdk_mode_probe.py) 独立于运行服务，操作方式见[现场步骤](../../test/README.md#单臂-sdk-模式切换矩阵)。每次独占一条通道，复核固件、默认关闭 SDK 自动模式切换并复用单帧发送白名单。所固定的 SDK 没有公开 WEB 来源选择器，因此只在此次连接的 `_msg_mode` 缓存中填写 `ctrl_mode` 和 `move_spd_rate_ctrl`。显式切换调用一次 `robot.set_motion_mode("j")` 或 `robot.set_motion_mode("mit")`，官方驱动决定运动模式编码及 MIT 标志。发送前核对最终帧，不调用会另发一帧的速度设置接口。
-
-诊断脚本在发送前的 300 ms 静止检查和发送后的观察期内，要求七轴电机速度绝对值均不超过 0.05 rad/s、关节偏移不超过 0.2°。会话日志的 `still_speed_rad_s` 记录检测阈值。该阈值不改变控制器速度比例和运行服务的检查。
-
-确认后重新检查起点、七轴使能和静止反馈。默认只发模式帧。单次对照选项 `--case FROM TO --hold-once` 要求运动模式变化且目标来源为 CAN。固定确认后最新的七轴实测角度，在模式帧之后立即下发一组原位目标，无需先等模式反馈。J 调用一次 `move_j`（`0x155/156/157/170`），MIT 复用 `NeroArm.command` 逐轴发送一次（`0x15A–0x160`，目标速度与前馈力矩为零，`kp=10`、`kd=0.8`）。逐帧核对 ID、顺序、完整载荷和反馈时效，记录成功提交的目标帧，不补发、不持续持位。
-
-从模式帧开始观察 2 秒。分别保留最初 150 ms 内末帧和 2 秒末帧，前者用于对照面板的时间窗口。模式判定取末段连续至少三帧、跨度至少 40 ms 的状态，首帧、末帧及相邻反馈间隔均不得超过 50 ms。反馈未变、回退、异常组合、反馈不稳定和模式匹配分别记录，到位位单独保存。发送记录与模式反馈只能用于对照，无法证明固件内部的切换机制。离线测试使用真实 SDK 与内存 CAN。
-
-单关节对照 `--j1-mit direct|explicit|auto` 限左臂，默认从 CAN + J 起步。`direct --j1-source web` 要求起点为 WEB + J，仍通过外部 CAN 发送，预期反馈为 WEB + MIT。脚本不访问网页接口，也不会自动切换到 WEB。发送前复核最新状态帧的来源、模式和 J 到位位。
-
-三组都只对实测 J1 调用一次 `move_mit`。direct 禁止任何模式帧。explicit 显式调用 `set_motion_mode("mit")`。auto 临时开启 SDK 自动切换，由 `move_mit` 在内部调用模式接口，结束时恢复关闭。后两组使用相同的控制来源和速度比例，必须先提交匹配的 `0x151` 才放行一帧匹配的 `0x15A`。日志字段 `auto_set_motion_mode_enabled` 保存发送前的开关回读值。观察起点为第一条控制报文的本机提交时间，继续监测七轴速度和偏移。
-
 ### 左臂显式 MIT 请求诊断
 
 [独立入口](../../test/probe_left_mit.py) 调用 `runtime.arm.probe_left_mit()`。仅为左臂创建 [NeroMITProbe](../../src/vla_datacenter/drivers/arm/mit_probe.py)，持锁连接后只允许一次 `0x4AF` 固件查询与一次 `0x151` 模式请求。每次发送前复核持锁状态。实测固件必须和配置一致，七轴已使能且静止，起始模式须为 `MOVE_J`。脚本对当前实例关闭并回读 SDK 自动模式开关，再调用一次 `set_motion_mode("mit")`。退出时断开并释放锁，不切回、不重试。
@@ -415,4 +401,6 @@ X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码�
 
 `MotionManager` 通过 `MotionSink` 协议向 `CollectionManager` 通知运动开始、采样和中断。每个跟随周期只传入关节快照的读取函数和当前夹爪样本。仅在录制中，`CollectionManager.on_sample()` 才读取关节快照和三路相机帧并提交写入队列。结束录制后，运动线程可以继续跟随。
 
-[Recording](../../src/vla_datacenter/runtime/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。
+[Recording](../../src/vla_datacenter/runtime/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、arm_timestamps、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。
+
+`arm_timestamps.left` 和 `arm_timestamps.right` 分别保存与该侧关节角同一份反馈中的原始 Unix 秒时间戳。`status_time` 对应控制器状态帧，`angle_times` 依次对应 J1/2、J3/4、J5/6、J7 四组关节角反馈帧。`time_ns` 仍为提交样本时的主机 Unix 纳秒时间。
