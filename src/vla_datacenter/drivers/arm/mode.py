@@ -93,8 +93,6 @@ def _confirm(bus, sent: float, source: int, mode: int):
         arrived = motion == 0
     if count < 3 or last - first < 0.040 or not 0 <= time.time() - last <= _MAX_GAP:
         raise ArmNotReady("未收到持续匹配的控制来源和运动模式反馈")
-    if mode == 1 and not arrived:
-        raise ArmNotReady("已反馈 MOVE_J，但上一个目标尚未到位")
 
 
 def send_mode(
