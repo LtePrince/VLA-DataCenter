@@ -101,14 +101,44 @@ def assert_restored(servo):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_calibrate_finds_both_stops(rig, reverse):
     gripper, config, servo = rig
-    closed, opened = servo.lower, servo.upper
+    closed, opened = servo.lower, servo.upper - 10
     if reverse:
         config.closed_count, config.open_count = config.open_count, config.closed_count
-        closed, opened = opened, closed
+        closed, opened = servo.upper, servo.lower + 10
     expected = replace(config, closed_count=closed, open_count=opened)
-    assert gripper.calibrate() == (closed, opened)
-    assert config == expected
-    assert gripper.state.opening == 1.0
+    # 重复标定从实测止挡计算，不能在上次保存的全开点上再减 10 格。
+    for _ in range(2):
+        assert gripper.calibrate() == (closed, opened)
+        assert config == expected
+        assert gripper.state.opening == 1.0
+        assert_restored(servo)
+
+
+def test_calibrate_counts_twenty_identical_positions_only_when_closing(rig):
+    gripper, _, servo = rig
+    read = servo.read
+    closing = opening = 0
+
+    def feedback():
+        nonlocal closing, opening
+        state = read()
+        if state.enabled and state.position == servo.lower and state.goal < servo.lower:
+            closing += 1
+            # 前 19 帧均带载静止。再走 1 格后必须重新累计 20 帧。
+            if closing <= 19:
+                return replace(state, position=servo.lower + 1)
+            return replace(state, load=0, speed=12, moving=True)
+        if state.enabled and state.position == servo.upper and state.goal > servo.upper:
+            opening += 1
+            # 张开时位置持续不变，仍须等到连续 3 帧带载静止。
+            if opening <= 20:
+                return replace(state, load=0)
+        return state
+
+    with patch.object(servo, "read", side_effect=feedback):
+        assert gripper.calibrate() == (servo.lower, servo.upper - 10)
+    assert closing == 19 + 20
+    assert opening == 20 + 3
     assert_restored(servo)
 
 
@@ -121,7 +151,7 @@ def test_calibration_updates_grip_goal_and_reports_each_phase(rig):
         phases.append((phase, servo.state.position))
 
     assert config.grip_count == 1800
-    assert gripper.calibrate(on_phase=report) == (2000, 2800)
+    assert gripper.calibrate(on_phase=report) == (2000, 2790)
     assert phases == [("closing", 2200), ("opening", 2000)]
     assert config.grip_count == 1900
     with patch.object(servo, "move") as command:
@@ -148,15 +178,33 @@ def test_calibration_cancel_stops_mid_motion_and_restores(rig, phase):
     assert_restored(servo)
 
 
-@pytest.mark.parametrize("stall, error", [(False, RuntimeError), (True, TimeoutError)])
-def test_calibrate_preserves_config_on_short_travel_or_open_timeout(rig, stall, error):
+@pytest.mark.parametrize("travel", [610, 1310])
+def test_calibration_accepts_effective_span_at_both_limits(rig, travel):
+    gripper, config, servo = rig
+    servo.upper = servo.lower + travel
+    assert gripper.calibrate() == (servo.lower, servo.upper - 10)
+    assert config.open_count - config.closed_count == travel - 10
+    assert_restored(servo)
+
+
+@pytest.mark.parametrize("travel", [609, 1311])
+def test_calibration_rejects_invalid_span_after_open_margin(rig, travel):
     gripper, config, servo = rig
     before = replace(config)
-    servo.upper = servo.lower + 599
-    servo.stall_open = stall
-    with pytest.raises(error):
+    servo.upper = servo.lower + travel
+    with pytest.raises(RuntimeError, match="标定行程"):
         gripper.calibrate()
-    assert servo.state.position == (servo.lower if stall else servo.upper)
+    assert config == before
+    assert_restored(servo)
+
+
+def test_calibrate_preserves_config_on_open_timeout(rig):
+    gripper, config, servo = rig
+    before = replace(config)
+    servo.stall_open = True
+    with pytest.raises(TimeoutError):
+        gripper.calibrate()
+    assert servo.state.position == servo.lower
     assert servo.state.goal > servo.state.position
     assert config == before
     assert_restored(servo)
@@ -166,7 +214,7 @@ def test_calibrate_starting_at_closed_stop(rig):
     gripper, config, servo = rig
     servo.state = replace(servo.state, position=servo.lower, enabled=False)
     config.torque_limit = 80
-    assert gripper.calibrate() == (servo.lower, servo.upper)
+    assert gripper.calibrate() == (servo.lower, servo.upper - 10)
     assert config.torque_limit == 80
     assert_restored(servo)
 

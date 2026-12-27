@@ -22,6 +22,8 @@ class ST3215Gripper:
     _OVERLOAD_FRAMES = 3  # 连续超过阈值的反馈帧数
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
+    _CLOSED_STILL_FRAMES = 20  # 闭合时连续相同位置的反馈帧数
+    _OPEN_MARGIN = 10  # 全开目标与实测张开极限之间预留的格数
     _CALIBRATION_SPAN = (600, 1300)  # 2080 夹爪的有效行程
     _CALIBRATION_TIMEOUT = 30.0  # 每个方向的最长寻端时间，单位为秒
 
@@ -188,7 +190,7 @@ class ST3215Gripper:
         on_phase: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[int, int]:
-        """空爪自动寻找全闭、全开端点，返回两个编码器计数并保持失能。
+        """空爪寻端，返回实测全闭点和距张开极限 10 格的全开目标，保持失能。
 
         只更新传入的内存配置。调用前须确保整个开合行程无遮挡。
         on_phase 在开始寻找全闭、全开端点前分别收到 closing、opening。
@@ -212,15 +214,16 @@ class ST3215Gripper:
                 self._servo.set_torque_limit(limit)
             if on_phase is not None:
                 on_phase("closing")
-            closed = self._seek_endpoint(-direction, limit, cancelled)
+            closed = self._seek_endpoint(-direction, limit, cancelled, closing=True)
             self.disable()
             if on_phase is not None:
                 on_phase("opening")
-            opened = self._seek_endpoint(direction, limit, cancelled)
+            open_stop = self._seek_endpoint(direction, limit, cancelled, closing=False)
         finally:
             self.disable()
             restored = self._restore_motion_settings(before)
 
+        opened = open_stop - direction * self._OPEN_MARGIN
         minimum, maximum = self._CALIBRATION_SPAN
         span = direction * (opened - closed)
         if not minimum <= span <= maximum:
@@ -231,9 +234,14 @@ class ST3215Gripper:
         return closed, opened
 
     def _seek_endpoint(
-        self, direction: int, limit: int, cancelled: Callable[[], bool] | None
+        self,
+        direction: int,
+        limit: int,
+        cancelled: Callable[[], bool] | None,
+        *,
+        closing: bool,
     ) -> int:
-        """小步推进，连续三帧带载且静止时记录实测位置。"""
+        """闭合看连续相同的位置，张开看带载静止时的位置波动。"""
         state = self.read()
         speed = min(self._config.speed or 100, 100)
         acceleration = min(self._config.acceleration or 5, 5)
@@ -241,7 +249,9 @@ class ST3215Gripper:
         low = max(0, state.low, state.position - travel)
         high = min(4095, state.high, state.position + travel)
         target = None
-        contact = deque(maxlen=3)
+        frames = self._CLOSED_STILL_FRAMES if closing else 3
+        tolerance = 0 if closing else self._POSITION_TOLERANCE
+        contact = deque(maxlen=frames)
         deadline = time.monotonic() + self._CALIBRATION_TIMEOUT
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
@@ -265,18 +275,14 @@ class ST3215Gripper:
                 target = next_target
                 self._servo.move(target, speed, acceleration, mode=state.mode)
                 contact.clear()
-            elif (
+            elif closing or (
                 direction * (target - state.position) > 0
                 and not state.moving
                 and not state.speed
                 and state.load * 2 >= limit
             ):
-                # 只在目标仍领先实测位置时采集带载静止帧，排除起步尖峰。
                 contact.append(state.position)
-                if (
-                    len(contact) == 3
-                    and max(contact) - min(contact) <= self._POSITION_TOLERANCE
-                ):
+                if len(contact) == frames and max(contact) - min(contact) <= tolerance:
                     return state.position
             else:
                 contact.clear()
