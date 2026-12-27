@@ -40,7 +40,7 @@ def probe(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", device.confirm)
     monkeypatch.setattr(cli, "NeroModeProbe", Mock(return_value=device))
 
-    def transition(before, target, speed):
+    def transition(before, target, speed, *, hold_once=False):
         assert device.mode == before
         assert device.confirm.call_count == len(device.steps) + 1
         device.steps.append((before, target))
@@ -118,6 +118,30 @@ def test_case_requires_matching_start_without_positioning(probe):
 
 
 @pytest.mark.parametrize(
+    "args",
+    [[], ["--basic"], ["--case", "can-j", "web-mit"], ["--case", "web-j", "can-j"]],
+)
+def test_hold_once_requires_single_motion_change_to_can(probe, args):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--execute", "--hold-once", *args])
+    assert error.value.code == 2
+    probe.open.assert_not_called()
+
+
+def test_hold_once_requires_explicit_confirmation(probe):
+    args = ["--hold-once", *_CASE]
+    assert cli.main(args) == 0
+    probe.open.assert_not_called()
+    probe.confirm.side_effect = ["n", "y"]
+    assert cli.main(["--execute", *args]) == 1
+    probe.transition.assert_not_called()
+    probe.confirm.reset_mock()
+    assert cli.main(["--execute", *args]) == 0
+    assert "七轴原位目标" in probe.confirm.call_args.args[0]
+    probe.transition.assert_called_once_with("can-mit", "can-j", 10, hold_once=True)
+
+
+@pytest.mark.parametrize(
     "change_ms, end_ms, result, early",
     [
         (80, 2000, "matched", "can-j"),
@@ -144,8 +168,8 @@ def test_unarrived_joint_mode_records_match_and_stops(probe, tmp_path):
 
     original = probe.transition.side_effect
 
-    def unsettled(*args):
-        return dict(original(*args), arrived=False)
+    def unsettled(*args, **kwargs):
+        return dict(original(*args, **kwargs), arrived=False)
 
     probe.transition.side_effect = unsettled
     assert cli.main(["--execute"]) == 1

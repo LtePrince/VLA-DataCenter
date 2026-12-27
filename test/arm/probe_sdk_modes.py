@@ -8,7 +8,11 @@ from pathlib import Path
 
 from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady
-from vla_datacenter.drivers.arm.sdk_mode_probe import MODES, NeroModeProbe
+from vla_datacenter.drivers.arm.sdk_mode_probe import (
+    MODES,
+    NeroModeProbe,
+    validate_hold_case,
+)
 
 _RESULTS = {
     "matched": "模式匹配",
@@ -42,6 +46,12 @@ def _show(report: dict):
     print(
         f"  TX 0x151 {report['tx']}  RX 0x2A1 共 {len(frames)} 帧，末帧 {frames[-1][1]}"
     )
+    if report.get("hold_tx"):
+        tx = report["hold_tx"]
+        print(
+            f"  原位目标 {len(tx)} 帧，发送时间 +{tx[0]['ms']:.3f} 至 "
+            f"+{tx[-1]['ms']:.3f} ms，采样最大偏移 {report['max_drift_deg']:.3f}°"
+        )
     print(
         f"  首次匹配 {first}，150 ms 末帧 {report['at_150ms'] or '无'}，"
         f"2 s 末帧 {report['actual']}（{arrived}），{_RESULTS[report['result']]}"
@@ -73,13 +83,16 @@ def _run(arm, args, log) -> int:
                 break
             before, target = step
             number = total - len(remaining) + 1
-            prompt = f"[{number}/{total}] {before} → {target} 确认切换 [y/N] "
+            action = "切换并发送一组七轴原位目标" if args.hold_once else "切换"
+            prompt = f"[{number}/{total}] {before} → {target} 确认{action} [y/N] "
             if input(prompt).strip().lower() != "y":
                 stopped = True
                 break
             log("attempt", before=before, target=target)
             try:
-                report = arm.transition(before, target, args.speed)
+                report = arm.transition(
+                    before, target, args.speed, hold_once=args.hold_once
+                )
             except (Exception, KeyboardInterrupt) as exc:
                 log("interrupted", reason=str(exc), partial=arm.partial_report)
                 raise
@@ -123,10 +136,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--speed", type=int, default=10, help="随模式写入的速度比例，默认 10%%"
     )
+    parser.add_argument(
+        "--hold-once",
+        action="store_true",
+        help="仅配合 --case，切换至 CAN 的 J 或 MIT 后立即发一组七轴原位目标",
+    )
     parser.add_argument("--execute", action="store_true", help="连接真机并逐步确认")
     args = parser.parse_args(argv)
     if args.case and args.case[0] == args.case[1]:
         parser.error("起点和目标不能相同")
+    if args.hold_once:
+        if not args.case:
+            parser.error("--hold-once 需要 --case 指定单次切换")
+        try:
+            validate_hold_case(*args.case)
+        except ValueError as exc:
+            parser.error(str(exc))
     if not 1 <= args.speed <= 100:
         parser.error("速度比例范围为 1 到 100")
     try:
@@ -135,7 +160,10 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.side} / {config.channel} / 固件 {config.firmware_version}"
             f" / SDK {config.sdk_profile} / 速度 {args.speed}%"
         )
-        print("只切模式，不发送关节目标或使能指令。切换可能导致移动或下坠。")
+        if args.hold_once:
+            print("模式帧后立即发送一组七轴实测角度。不会持续持位，可能移动或下坠。")
+        else:
+            print("只切模式，不发送关节目标或使能指令。切换可能导致移动或下坠。")
         print(
             "请先停止其他控制，可靠支撑机械臂、清空运动范围并备好急停。"
             "中止不会自动回切或失能。"
@@ -169,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 firmware=config.firmware_version,
                 sdk=config.sdk_profile,
                 speed_percent=args.speed,
+                hold_once=args.hold_once,
             )
             arm = NeroModeProbe(config.channel, firmware=config.sdk_profile)
             try:

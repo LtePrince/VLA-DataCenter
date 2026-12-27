@@ -281,8 +281,8 @@ def test_initialize_real_sdk_virtual_can(virtual_sdk, minor, web, enabled, push,
     assert control.observe_control_lock(_CHANNEL) == (False, None)
 
 
-def _mode_controller(can, peer, stop, minor, states):
-    """Replay specified 0x2A1 states independently of the SDK's outgoing bytes."""
+def _mode_controller(can, peer, stop, minor, states, *, switch_on=0x151):
+    """Advance the simulated 0x2A1 on a mode request or the last target frame."""
     feedback = [
         can.Message(arbitration_id=i, data=payload, is_extended_id=False)
         for i, payload in _feedback()
@@ -309,7 +309,7 @@ def _mode_controller(can, peer, stop, minor, states):
             commands.append((msg.arbitration_id, bytes(msg.data)))
             if msg.arbitration_id == 0x4AF:
                 peer.send(version)
-            elif msg.arbitration_id == 0x151:
+            elif msg.arbitration_id == switch_on:
                 feedback[0].data[:] = next(statuses, feedback[0].data)
         if done:
             return commands
@@ -383,5 +383,73 @@ def test_sdk_mode_probe_only_sends_requested_modes(
             arm.close()
         assert controller.result() == [(0x4AF, b"\x01")] + [
             (0x151, bytes.fromhex(tx)) for _, tx, _, _ in steps
+        ]
+    assert control.observe_control_lock(_CHANNEL) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "before,target,corrupt",
+    [
+        ("can-mit", "can-j", False),
+        ("can-j", "can-mit", False),
+        ("can-mit", "can-j", True),
+    ],
+)
+def test_sdk_mode_probe_holds_measured_pose_once(
+    virtual_sdk, monkeypatch, before, target, corrupt
+):
+    from vla_datacenter.drivers.arm import sdk_mode_probe
+
+    _, can, virtual_bus = virtual_sdk
+    monkeypatch.setattr(sdk_mode_probe, "_WINDOW", 0.24)
+    monkeypatch.setattr(sdk_mode_probe, "_STILL_TIME", 0.05)
+    arm = sdk_mode_probe.NeroModeProbe(_CHANNEL, firmware="v121")
+    states = [_MODE_FRAMES[before][1], _MODE_FRAMES[target][1]]
+    if target == "can-j":
+        # J targets use the same signed millidegrees as the four feedback frames.
+        angles = [
+            data for cid, data in _feedback() if cid in (0x2A5, 0x2A6, 0x2A7, 0x2A9)
+        ]
+        holds = list(zip((0x155, 0x156, 0x157, 0x170), angles, strict=True))
+    else:
+        # MIT position followed by zero velocity, kp=10, kd=0.8 and zero torque.
+        holds = []
+        for i, angle in enumerate(_DEGREES):
+            pos = int((math.radians(angle) + 12.5) * 65535 / 25)
+            holds.append(
+                (0x15A + i, struct.pack(">H", pos) + bytes.fromhex("7ff0519477ff"))
+            )
+
+    stop = Event()
+    with virtual_bus(channel=_CHANNEL) as peer, ThreadPoolExecutor(1) as pool:
+        controller = pool.submit(
+            _mode_controller, can, peer, stop, 23, states, switch_on=holds[-1][0]
+        )
+        try:
+            arm.open(manual_mode=False)
+            arm.prepare("1.23")
+            if corrupt:
+                move_j = arm._robot.move_j
+                monkeypatch.setattr(
+                    arm._robot, "move_j", lambda joints: move_j([0.0] * 7)
+                )
+                with pytest.raises(RuntimeError, match="拒绝意外或重复的 CAN 报文"):
+                    arm.transition(before, target, 10, hold_once=True)
+                assert arm.partial_report["hold_tx"] == []
+            else:
+                report = arm.transition(before, target, 10, hold_once=True)
+                assert report["result"] == "matched"
+                assert [
+                    (int(f["id"], 16), bytes.fromhex(f["data"]))
+                    for f in report["hold_tx"]
+                ] == holds
+                assert report["max_drift_deg"] == pytest.approx(0)
+        finally:
+            stop.set()
+            arm.close()
+        assert controller.result() == [
+            (0x4AF, b"\x01"),
+            (0x151, bytes.fromhex(_MODE_FRAMES[target][0])),
+            *([] if corrupt else holds),
         ]
     assert control.observe_control_lock(_CHANNEL) == (False, None)

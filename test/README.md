@@ -142,7 +142,7 @@ cd /home/chang/alvin/umall/VLA-DataCenter
 .venv/bin/python test/arm/probe_sdk_modes.py
 ```
 
-**现场执行会切换控制来源和运动模式，机械臂可能突然移动或下坠。** 先停止影子、回 HOME、录制以及其他 CAN 或 WEB 控制，确认七轴已使能且静止，可靠支撑机械臂，清空运动范围并备好急停。脚本不使能、不失能、不发关节目标、不控制夹爪。已有 DataCenter 服务可保持空闲。
+**现场执行会切换控制来源和运动模式，机械臂可能突然移动或下坠。** 先停止影子、回 HOME、录制以及其他 CAN 或 WEB 控制，确认七轴已使能且静止，可靠支撑机械臂，清空运动范围并备好急停。脚本不使能、不失能、不控制夹爪。默认不发关节目标。已有 DataCenter 服务可保持空闲。
 
 ```sh
 .venv/bin/python test/arm/probe_sdk_modes.py --execute
@@ -155,12 +155,24 @@ cd /home/chang/alvin/umall/VLA-DataCenter
 | 默认 | 4 种组合之间全部 12 个有向切换，成功走完会自然回到起点 |
 | `--basic` | CAN 和 WEB 下分别 J ↔ MIT，J 和 MIT 下分别 CAN ↔ WEB，共 8 项 |
 | `--case can-mit can-j` | 只从 CAN + MIT 请求 CAN + J，起点不符就退出。可换成任意两个不同状态，另两个为 `web-j`、`web-mit` |
+| `--hold-once` | 只与 `--case` 搭配，用于 J ↔ MIT，目标来源须为 CAN。模式帧后立即发送一组七轴实测原位目标 |
 | `--side right` | 仅选右臂作对照，默认只测左臂 |
 | `--speed 50` | 指定 1 到 100 的整数百分比，50 与当前面板默认值一致 |
 
 所有选项都需要加 `--execute` 才会连接设备。终端显示每步的 TX、状态帧数、首次匹配延迟、150 ms 内末帧和 2 秒末帧。模式已经变成 J 但仍未到位时，记录模式匹配并停止后续测试。稳定保持原模式时，可逐步确认其他未测方向。异常、意外组合、反馈中断或回退时中止。
 
 运行记录按行写入 `~/.local/state/vla-datacenter/mode-probe/<时间>-<侧别>.jsonl`，启动时打印具体位置。每条 `transition` 的 `tx` 为 SDK 发送的 0x151 载荷，`before_rx` 为请求前的 0x2A1，`frames` 为请求后各帧的相对毫秒数和十六进制载荷。可将该文件用于离线排查。中断时保留已完成项和可获取的部分帧。未测项单独列出，不会记成通过。
+
+### 单次原位目标对照
+
+用相同的起点和目标对比只发模式帧与追加一组关节目标。以下命令仅预览，现场执行需另加 `--execute`，逐次确认。脚本不会自动进入起点或执行反向切换。
+
+```sh
+.venv/bin/python test/arm/probe_sdk_modes.py --case can-mit can-j --hold-once
+.venv/bin/python test/arm/probe_sdk_modes.py --case can-j can-mit --hold-once
+```
+
+确认后再次检查静止状态并固定实测七轴角。进入 J 时调用一次 `move_j`，进入 MIT 时逐轴调用一次 `move_mit`。**每次只发一组目标，不持续持位，不能保证机械臂不动。** 日志中的 `hold_angles_rad` 是实测目标，`hold_tx` 记录各帧 ID、载荷和相对模式帧的发送时间（毫秒），`max_drift_deg` 为观察期间采样到的最大关节角偏移。中断时看 `interrupted.partial` 中已经发送的帧。
 
 ## 左臂显式请求 MIT
 
