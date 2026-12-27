@@ -174,6 +174,17 @@ cd /home/chang/alvin/umall/VLA-DataCenter
 
 确认后再次检查静止状态并固定实测七轴角。进入 J 时调用一次 `move_j`，进入 MIT 时逐轴调用一次 `move_mit`。**每次只发一组目标，不持续持位，不能保证机械臂不动。** 日志中的 `hold_angles_rad` 是实测目标，`hold_tx` 记录各帧 ID、载荷和相对模式帧的发送时间（毫秒），`max_drift_deg` 为观察期间采样到的最大关节角偏移。中断时看 `interrupted.partial` 中已经发送的帧。
 
+### 左臂 J1 单关节 MIT 对照
+
+以下两条命令仅预览。每次实际执行需另加 `--execute` 并在现场确认。两组都必须从已到位的 CAN + J 开始，七轴已使能且静止，控制范围内无人，可靠支撑机械臂并备好急停。只发 J1 也可能影响其他关节。每条命令只进行一次试验，不自动准备起点、补发或恢复模式。若有异常，停止后续试验。
+
+```sh
+.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit direct
+.venv/bin/python test/arm/probe_sdk_modes.py --j1-mit explicit
+```
+
+均关闭 SDK 自动模式切换，确认后重新读取 J1 实测弧度。两组均只发一帧 J1 目标 `0x15A`，采用 `kp=10`、`kd=0.8`、零目标速度和零前馈。仅 explicit 在目标前调用一次 `set_motion_mode("mit")`。直发组的 `tx` 为空，`sent_at` 从 J1 目标提交算起，显式组从模式帧提交算起。日志的 `before_angles_rad` 保存七轴起点，`hold_angles_rad` 仅含 J1。
+
 ## 左臂显式请求 MIT
 
 直接运行只显示目标配置。测试用内存总线验证 `MOVE_J` 保持不变和切换至 `MOVE_MIT` 两种情况。

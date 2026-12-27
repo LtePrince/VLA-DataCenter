@@ -49,7 +49,7 @@ def _hold_frames(target: str, angles: tuple[float, ...]) -> list[tuple[int, byte
 
 
 class _ModeProbeBus(_ProbeBus):
-    """沿用单帧校验。仅在模式帧发出后按顺序逐一放行预期目标。"""
+    """沿用单帧校验，按顺序逐一放行预期目标。"""
 
     def __init__(self, bus, verify):
         super().__init__(bus, verify)
@@ -64,9 +64,13 @@ class _ModeProbeBus(_ProbeBus):
             raise ArmNotReady("原位反馈已过期，停止发送目标")
         self.allowed = self.pending.popleft()
         super().send(msg, timeout)
+        now = time.time()
+        # 直发 J1 没有模式帧，以唯一一帧目标成功提交的时刻为起点。
+        if self.request is None:
+            self.sent_at = now
         self.hold_tx.append(
             {
-                "ms": round((time.time() - self.sent_at) * 1000, 3),
+                "ms": round((now - self.sent_at) * 1000, 3),
                 "id": hex(msg.arbitration_id),
                 "data": bytes(msg.data).hex(),
             }
@@ -203,9 +207,15 @@ class NeroModeProbe(NeroArm):
         return self._stationary()[0]
 
     def transition(
-        self, before: str, target: str, speed: int, *, hold_once: bool = False
+        self,
+        before: str,
+        target: str,
+        speed: int,
+        *,
+        hold_once: bool = False,
+        j1_mit: str | None = None,
     ) -> dict:
-        """只发一次模式请求，可紧跟一组实测角度。失败不补发、不回切。"""
+        """模式请求、七轴原位对照或 J1 单帧对照。失败不补发、不回切。"""
         self.partial_report = None
         if before not in MODES or target not in MODES or before == target:
             raise ValueError("请指定不同的有效起点和目标")
@@ -213,22 +223,25 @@ class NeroModeProbe(NeroArm):
             raise ValueError("速度百分比应为 1 到 100")
         if hold_once:
             validate_hold_case(before, target)
+        if j1_mit is not None and (
+            j1_mit not in ("direct", "explicit")
+            or hold_once
+            or (before, target) != ("can-j", "can-mit")
+        ):
+            raise ValueError("J1 对照仅允许 CAN + J 到 CAN + MIT，不能同时发送七轴目标")
+        send_mode = j1_mit != "direct"
         actual, origin = self._stationary()
         if actual != before:
             raise ArmNotReady(f"起点已变为 {actual}，本次未发送")
         robot = self._connected()
         source, move = MODES[target]
         angles = origin.sample.angles
-        if hold_once:
+        holds = []
+        if hold_once or j1_mit:
             self.validate_target(angles)
             if robot.get_auto_set_motion_mode_enabled() is not False:
                 raise ArmNotReady("SDK 自动模式切换未关闭")
-            holds = _hold_frames(target, angles)
-        # 此 SDK 没有公开的 WEB 选择器。只写来源和速度缓存，避免调用
-        # set_speed_percent() 多发一帧。运动模式和 MIT 标志由 SDK 填写。
-        robot._msg_mode.ctrl_mode = source
-        robot._msg_mode.move_spd_rate_ctrl = speed
-        expected = bytes((source, move, speed, 0xAD if move == 6 else 0, 0, 0, 0, 0))
+            holds = _hold_frames(target, angles[:1] if j1_mit else angles)
         if not self._frames:
             raise ArmNotReady("未观察到原始 0x2A1 帧")
         timestamp, raw = self._frames[-1]
@@ -237,28 +250,48 @@ class NeroModeProbe(NeroArm):
         report = self.partial_report = {
             "before": before,
             "target": target,
-            "speed_percent": speed,
+            "speed_percent": speed if send_mode else None,
             "before_rx": raw.hex(),
         }
-        if hold_once:
+        if j1_mit:
+            report.update(j1_mit=j1_mit, before_angles_rad=angles)
+        if holds:
             self._bus.hold_tx = []
             self._bus.sample_time = origin.sample.oldest_time
             report.update(
-                hold_angles_rad=angles,
+                hold_angles_rad=angles[:1] if j1_mit else angles,
                 hold_tx=self._bus.hold_tx,
                 max_drift_deg=0.0,
             )
         self._bus.request = None
-        self._bus.allowed = (0x151, expected)
+        self._bus.sent_at = 0.0
+        self._bus.allowed = None
         try:
-            robot.set_motion_mode(target.split("-")[1])
-            self._connected()
-            if self._bus.request is None:
-                raise ArmNotReady("SDK 未发出 0x151")
+            if send_mode:
+                # 只改 SDK 缓存，避免 set_speed_percent 额外发送模式帧。
+                robot._msg_mode.ctrl_mode = source
+                robot._msg_mode.move_spd_rate_ctrl = speed
+                expected = bytes(
+                    (source, move, speed, 0xAD if move == 6 else 0, 0, 0, 0, 0)
+                )
+                self._bus.allowed = (0x151, expected)
+                robot.set_motion_mode(target.split("-")[1])
+                self._connected()
+                if self._bus.request is None:
+                    raise ArmNotReady("SDK 未发出 0x151")
             deadline = time.monotonic() + _WINDOW
-            if hold_once:
+            if holds:
                 self._bus.pending.extend(holds)
-                if target == "can-j":
+                if j1_mit:
+                    robot.move_mit(
+                        joint_index=1,
+                        p_des=angles[0],
+                        v_des=0.0,
+                        kp=10.0,
+                        kd=0.8,
+                        t_ff=0.0,
+                    )
+                elif target == "can-j":
                     robot.move_j(list(angles))
                 else:
                     self.command(angles, check=self._lease.verify)
@@ -267,14 +300,15 @@ class NeroModeProbe(NeroArm):
                     raise ArmNotReady("SDK 未完整发送原位目标")
             while time.monotonic() < deadline:
                 time.sleep(0.01)
-                self._sample(origin, report if hold_once else None)
+                self._sample(origin, report if holds else None)
         finally:
             self._bus.pending.clear()
             self._bus.allowed = None
-            if self._bus.request is not None:
+            if self._bus.sent_at:
                 sent = self._bus.sent_at
+                mode_frame = self._bus.request
                 report.update(
-                    tx=self._bus.request.hex(),
+                    tx=mode_frame.hex() if mode_frame is not None else None,
                     sent_at=sent,
                     frames=[
                         (round((ts - sent) * 1000, 3), raw.hex())

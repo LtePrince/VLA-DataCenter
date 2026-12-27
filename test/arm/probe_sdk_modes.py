@@ -21,6 +21,10 @@ _RESULTS = {
     "rollback": "匹配后回退",
     "unstable": "反馈中断或不稳定",
 }
+_J1_ACTION = {
+    "direct": "只发送 J1 实测原位 MIT 目标（不发 0x151）",
+    "explicit": "先发送 0x151 再发送 J1 实测原位 MIT 目标",
+}
 
 
 def plan(start: str, basic: bool) -> list[tuple[str, str]]:
@@ -43,11 +47,12 @@ def _show(report: dict):
     delay = report["first_match_ms"]
     first = "未观察到" if delay is None else f"{delay:.2f} ms"
     arrived = "已到位" if report["arrived"] else "未到位"
-    print(
-        f"  TX 0x151 {report['tx']}  RX 0x2A1 共 {len(frames)} 帧，末帧 {frames[-1][1]}"
-    )
+    mode = f"0x151 {report['tx']}" if report["tx"] else "无模式帧"
+    print(f"  TX {mode}  RX 0x2A1 共 {len(frames)} 帧，末帧 {frames[-1][1]}")
     if report.get("hold_tx"):
         tx = report["hold_tx"]
+        if report.get("j1_mit"):
+            print(f"  TX J1 0x15A {tx[0]['data']}")
         print(
             f"  原位目标 {len(tx)} 帧，发送时间 +{tx[0]['ms']:.3f} 至 "
             f"+{tx[-1]['ms']:.3f} ms，采样最大偏移 {report['max_drift_deg']:.3f}°"
@@ -84,6 +89,8 @@ def _run(arm, args, log) -> int:
             before, target = step
             number = total - len(remaining) + 1
             action = "切换并发送一组七轴原位目标" if args.hold_once else "切换"
+            if args.j1_mit:
+                action = _J1_ACTION[args.j1_mit]
             prompt = f"[{number}/{total}] {before} → {target} 确认{action} [y/N] "
             if input(prompt).strip().lower() != "y":
                 stopped = True
@@ -91,7 +98,11 @@ def _run(arm, args, log) -> int:
             log("attempt", before=before, target=target)
             try:
                 report = arm.transition(
-                    before, target, args.speed, hold_once=args.hold_once
+                    before,
+                    target,
+                    args.speed,
+                    hold_once=args.hold_once,
+                    j1_mit=args.j1_mit,
                 )
             except (Exception, KeyboardInterrupt) as exc:
                 log("interrupted", reason=str(exc), partial=arm.partial_report)
@@ -127,6 +138,11 @@ def main(argv: list[str] | None = None) -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--basic", action="store_true", help="只测单字段变化的 8 个方向")
     group.add_argument(
+        "--j1-mit",
+        choices=_J1_ACTION,
+        help="左臂从 CAN + J 发送一次 J1 原位 MIT。direct 直发，explicit 先发模式帧",
+    )
+    group.add_argument(
         "--case",
         nargs=2,
         choices=MODES,
@@ -143,6 +159,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--execute", action="store_true", help="连接真机并逐步确认")
     args = parser.parse_args(argv)
+    if args.j1_mit:
+        if args.side != "left" or args.hold_once:
+            parser.error("--j1-mit 仅用于左臂单关节，不能搭配 --hold-once")
+        args.case = ["can-j", "can-mit"]
     if args.case and args.case[0] == args.case[1]:
         parser.error("起点和目标不能相同")
     if args.hold_once:
@@ -156,11 +176,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("速度比例范围为 1 到 100")
     try:
         config = get_arms()[args.side]
+        speed = None if args.j1_mit == "direct" else args.speed
+        label = "无速度比例写入" if speed is None else f"速度比例 {speed}%"
         print(
             f"{args.side} / {config.channel} / 固件 {config.firmware_version}"
-            f" / SDK {config.sdk_profile} / 速度 {args.speed}%"
+            f" / SDK {config.sdk_profile} / {label}"
         )
-        if args.hold_once:
+        if args.j1_mit:
+            print(_J1_ACTION[args.j1_mit] + "。其他关节也可能移动或下坠。")
+        elif args.hold_once:
             print("模式帧后立即发送一组七轴实测角度。不会持续持位，可能移动或下坠。")
         else:
             print("只切模式，不发送关节目标或使能指令。切换可能导致移动或下坠。")
@@ -196,8 +220,9 @@ def main(argv: list[str] | None = None) -> int:
                 channel=config.channel,
                 firmware=config.firmware_version,
                 sdk=config.sdk_profile,
-                speed_percent=args.speed,
+                speed_percent=speed,
                 hold_once=args.hold_once,
+                j1_mit=args.j1_mit,
             )
             arm = NeroModeProbe(config.channel, firmware=config.sdk_profile)
             try:

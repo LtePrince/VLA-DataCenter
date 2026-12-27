@@ -40,7 +40,7 @@ def probe(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", device.confirm)
     monkeypatch.setattr(cli, "NeroModeProbe", Mock(return_value=device))
 
-    def transition(before, target, speed, *, hold_once=False):
+    def transition(before, target, speed, *, hold_once=False, j1_mit=None):
         assert device.mode == before
         assert device.confirm.call_count == len(device.steps) + 1
         device.steps.append((before, target))
@@ -138,7 +138,29 @@ def test_hold_once_requires_explicit_confirmation(probe):
     probe.confirm.reset_mock()
     assert cli.main(["--execute", *args]) == 0
     assert "七轴原位目标" in probe.confirm.call_args.args[0]
-    probe.transition.assert_called_once_with("can-mit", "can-j", 10, hold_once=True)
+    probe.transition.assert_called_once_with(
+        "can-mit", "can-j", 10, hold_once=True, j1_mit=None
+    )
+
+
+@pytest.mark.parametrize("variant", ["direct", "explicit"])
+def test_single_j1_case_is_left_only_and_requires_can_j(probe, variant):
+    args = ["--j1-mit", variant]
+    assert cli.main(args) == 0
+    probe.open.assert_not_called()
+    for extra in (["--side", "right"], ["--hold-once"], _CASE, ["--basic"]):
+        with pytest.raises(SystemExit):
+            cli.main(["--execute", *args, *extra])
+        probe.open.assert_not_called()
+    assert cli.main(["--execute", *args]) == 1
+    probe.confirm.assert_not_called()
+    probe.transition.assert_not_called()
+    probe.mode = "can-j"
+    assert cli.main(["--execute", *args]) == 0
+    assert "J1" in probe.confirm.call_args.args[0]
+    probe.transition.assert_called_once_with(
+        "can-j", "can-mit", 10, hold_once=False, j1_mit=variant
+    )
 
 
 @pytest.mark.parametrize(
