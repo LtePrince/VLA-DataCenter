@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from vla_datacenter.runtime.home_gripper import open_home_release
+from vla_datacenter.runtime.gripper.home import open_home_release
 
 from .test_gripper_2080 import _CONTACT, _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _until
 from .test_gripper_2080 import station as station

@@ -59,6 +59,13 @@ uv run pytest -q -rs test/runtime/test_collection.py test/runtime/test_collectio
 uv run pytest -q test/gripper/ test/runtime/test_arm_gripper_integration.py
 ```
 
+[轨迹测试](runtime/test_trajectory.py) 检查双臂起点不同的插值、速度和加速度上限。[同步策略测试](gripper/test_gripper_sync.py) 用虚拟时间检查夹爪回差和延迟松开。[采样测试](runtime/test_sampling.py) 与[写入测试](utils/test_storage_writer.py) 分别检查图像去重和会话文件写入。
+
+```sh
+uv run pytest -q test/runtime/test_trajectory.py test/gripper/test_gripper_sync.py
+uv run pytest -q test/runtime/test_sampling.py test/utils/test_storage_writer.py
+```
+
 ### 2080 夹爪离线检查
 
 [触发配置测试](gripper/test_trigger_config.py) 和[探测入口测试](gripper/test_probe_st3215_gripper.py) 检查配置兼容性、角度范围、文件权限及 `observe` 只读限制。[夹爪驱动测试](gripper/test_st3215_gripper.py) 和[标定测试](gripper/test_st3215_calibration.py) 使用模拟反馈，不连接设备。

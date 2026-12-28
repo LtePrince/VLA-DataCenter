@@ -4,32 +4,16 @@ import threading
 import time
 from collections.abc import Iterator
 
-from vla_datacenter.inputs.cameras import CameraFactory, CameraFrame, StreamFrame
-from vla_datacenter.inputs.cameras.gemini import GeminiCamera, depth_preview
+from vla_datacenter.inputs.cameras import CameraFactory, CameraFrame
+from vla_datacenter.inputs.cameras.gemini import GeminiCamera
 from vla_datacenter.inputs.cameras.ownership import camera_lease
 from vla_datacenter.inputs.cameras.x3 import X3Camera
 from vla_datacenter.runtime.devices import open_devices
-from vla_datacenter.runtime.resources import ResourceManager
+
+from .preview import CAMERA_SOURCE, mjpeg
 
 _NAMES = {"wrist": "X3", "gemini": "Gemini"}
-CAMERA_SOURCE = {
-    "wrist": "wrist",
-    "wrist-full": "wrist",
-    "gemini": "gemini",
-    "depth": "gemini",
-}
 _MAX_AGE_S = 2.0
-
-
-def camera_stream(frame: CameraFrame, camera: str) -> StreamFrame:
-    if camera == "wrist-full":
-        if frame.full_view is None:
-            raise RuntimeError("腕部完整鱼眼画面未就绪")
-        return frame.full_view
-    for stream in frame.streams:
-        if stream.name == camera:
-            return stream
-    raise RuntimeError("相机画面不完整")
 
 
 def camera_factory() -> CameraFactory:
@@ -65,8 +49,9 @@ class CameraHub:
                     daemon=True,
                     name=f"vla-camera-{kind}",
                 )
-                self._workers[kind] = worker
+                # 持有 _changed，工作线程退出前也要取得同一把锁。
                 worker.start()
+                self._workers[kind] = worker
 
     def _acquire(self, kind: str) -> None:
         error = None
@@ -156,11 +141,8 @@ class CameraHub:
                 raise RuntimeError("等待相机新画面超时")
             return frame
 
-    def mjpeg(self, camera: str) -> Iterator[bytes]:
-        """仅消费预览，不启动硬件。每个 HTTP 写者只取最新帧，不积压录像。"""
-        kind = CAMERA_SOURCE.get(camera)
-        if kind is None:
-            raise ValueError("不支持的相机画面")
+    def _preview_frames(self, kind: str) -> Iterator[CameraFrame]:
+        """每个预览连接只取最新帧，编码和发送时已释放相机状态锁。"""
         last = None
         while True:
             with self._changed:
@@ -176,43 +158,10 @@ class CameraHub:
                 if not ready or frame is None:
                     return
             last = frame
-            stream = camera_stream(frame, camera)
-            jpg = depth_preview(stream.data) if camera == "depth" else stream.data
-            header = (
-                b"--frame\r\nContent-Type: image/jpeg\r\n"
-                + f"Content-Length: {len(jpg)}\r\n\r\n".encode()
-            )
-            yield header + jpg + b"\r\n"
-
-
-class CameraManager:
-    """预览与录制共用一个采集源，等待相机退出时不持有任务状态锁。"""
-
-    def __init__(self, resources: ResourceManager, hub: CameraHub | None = None):
-        self._resources = resources
-        self._hub = hub if hub is not None else CameraHub()
-
-    def set_preview(self, enabled: bool, *, session: str | None = None) -> None:
-        with self._resources.command():
-            with self._resources.lock:
-                self._resources.check_session(session)
-                self._resources.require_shareable()
-            if enabled:
-                self._hub.start()
-            else:
-                self._hub.stop()
-
-    def frames(self) -> dict[str, CameraFrame]:
-        return self._hub.frames()
-
-    def status(self) -> dict:
-        return self._hub.status()
-
-    def next_frame(self, camera: str) -> CameraFrame:
-        return self._hub.next_frame(camera)
+            yield frame
 
     def mjpeg(self, camera: str) -> Iterator[bytes]:
-        return self._hub.mjpeg(camera)
-
-    def close(self) -> None:
-        self._hub.stop()
+        kind = CAMERA_SOURCE.get(camera)
+        if kind is None:
+            raise ValueError("不支持的相机画面")
+        yield from mjpeg(camera, self._preview_frames(kind))

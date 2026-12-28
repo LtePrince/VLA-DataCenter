@@ -23,8 +23,10 @@ from vla_datacenter.drivers.arm.feedback import (
 )
 from vla_datacenter.drivers.arm.gravity import Gravity
 from vla_datacenter.drivers.arm.home import CAMDOWN
-from vla_datacenter.runtime import Runtime, joints, motion_manager, resources
-from vla_datacenter.runtime.recording import Recording
+from vla_datacenter.runtime import Runtime, resources
+from vla_datacenter.runtime.arm import feedback as joints
+from vla_datacenter.runtime.collection.recording import Recording
+from vla_datacenter.runtime.motion import manager as motion_manager
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
 URL = "/api/collection/"
@@ -853,7 +855,7 @@ _SWITCH = {
 
 @pytest.fixture
 def mode_rig(rig, monkeypatch):
-    from vla_datacenter.runtime import arm_mode
+    from vla_datacenter.runtime.arm import mode as arm_mode
 
     sent = []
 
@@ -925,7 +927,7 @@ def test_mode_forbidden_during_shadow_and_recording(mode_rig):
 def test_mode_rechecks_before_send_and_rejects_concurrent_start(mode_rig, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    from vla_datacenter.runtime import arm_mode
+    from vla_datacenter.runtime.arm import mode as arm_mode
 
     client, pair, sent = mode_rig
     checking, release = Event(), Event()
@@ -1019,7 +1021,7 @@ _ENABLE_HOLD = {"confirmed": True, "enable_hold_confirmed": True}
 def initialization_rig(mode_rig, monkeypatch):
     import sys
 
-    from vla_datacenter.runtime import arm
+    from vla_datacenter.runtime.arm import endpoint as arm
 
     client, pair, modes = mode_rig
     # 旧版请求仅用于检验拒绝路径，禁止任何真实 CAN 访问。

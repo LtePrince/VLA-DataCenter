@@ -5,12 +5,12 @@ from typing import Self
 
 from vla_datacenter.configs.data import recordings_dir
 from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.cameras import CameraHub, CameraManager
+from vla_datacenter.runtime.camera import CameraHub, CameraManager
 from vla_datacenter.runtime.collection import CollectionManager
 from vla_datacenter.runtime.data import DataManager
-from vla_datacenter.runtime.gripper_manager import GripperManager
-from vla_datacenter.runtime.motion import MotionPair
-from vla_datacenter.runtime.motion_manager import MotionManager
+from vla_datacenter.runtime.gripper import GripperManager
+from vla_datacenter.runtime.motion import MotionManager, MotionPair
+from vla_datacenter.runtime.motion.home_config import get_home
 from vla_datacenter.runtime.resources import ResourceManager
 from vla_datacenter.utils.storage import Storage
 
@@ -27,7 +27,10 @@ class Runtime:
         self.gripper_manager = GripperManager(self.resource_manager)
         self.camera_manager = CameraManager(self.resource_manager, cameras)
         self.collection_manager = CollectionManager(
-            self.resource_manager, self.arm_manager, self.camera_manager
+            self.resource_manager,
+            self.arm_manager,
+            self.camera_manager,
+            get_home=get_home,
         )
         self.data_manager = DataManager(
             Storage(recordings_dir()), self.collection_manager.status

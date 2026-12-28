@@ -5,8 +5,7 @@ from vla_datacenter.api.validation import NO_STORE, validate_post
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.base import ArmNotReady
 from vla_datacenter.drivers.arm.control import ArmBusy
-from vla_datacenter.runtime.arm import ArmInitialization
-from vla_datacenter.runtime.arm_mode import ModeChange
+from vla_datacenter.runtime.arm import ArmInitialization, ModeChange
 from vla_datacenter.runtime.resources import Conflict
 
 router = APIRouter(tags=["人工控制"])

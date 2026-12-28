@@ -13,7 +13,7 @@ from vla_datacenter.api.app import create_app
 from vla_datacenter.configs.gripper import load_gripper_config
 from vla_datacenter.drivers.arm import control
 from vla_datacenter.runtime.devices import open_devices
-from vla_datacenter.runtime.gripper_worker import create_follower
+from vla_datacenter.runtime.gripper.worker import create_follower
 
 from .test_gripper_2080 import _CLOSED, _CONFIG, _DISABLE, _GRIP, _OPEN, MemoryPort
 

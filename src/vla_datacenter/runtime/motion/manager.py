@@ -8,10 +8,12 @@ from typing import Protocol
 
 from vla_datacenter.drivers.arm.home import HomeAngles, HomeSnapshot
 from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.gripper_manager import GripperManager
-from vla_datacenter.runtime.home import apply_home, get_home
-from vla_datacenter.runtime.motion import MotionPair
+from vla_datacenter.runtime.gripper import GripperManager
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
+
+from .home_config import apply_home, get_home
+from .pair import MotionPair
+from .trajectory import PERIOD
 
 _log = logging.getLogger(__name__)
 _SHADOW = {
@@ -247,7 +249,7 @@ class MotionManager:
                     if self._shadow == "starting" and not self._halt.is_set():
                         self._shadow = "on"
             self._sink.on_sample(pair.feedback_snapshot, sample)
-            self._halt.wait(max(0, started + 0.02 - time.monotonic()))
+            self._halt.wait(max(0, started + PERIOD - time.monotonic()))
         pair.finish_shadow()
 
     def request_stop(self) -> None:

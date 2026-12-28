@@ -4,8 +4,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from vla_datacenter.runtime import gripper_manager
-from vla_datacenter.runtime.gripper_manager import GripperManager
+from vla_datacenter.runtime.gripper import GripperManager
+from vla_datacenter.runtime.gripper import manager as gripper_manager
 from vla_datacenter.runtime.resources import Conflict
 
 

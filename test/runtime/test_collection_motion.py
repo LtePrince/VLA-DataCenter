@@ -13,8 +13,12 @@ import pytest
 from vla_datacenter.configs import ArmConfig, get_arms
 from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control, nero
 from vla_datacenter.drivers.arm.home import LIMITS_DEG
-from vla_datacenter.runtime import gripper_manager, motion, resources
+from vla_datacenter.runtime import resources
 from vla_datacenter.runtime.arm import ArmManager
+from vla_datacenter.runtime.gripper import GripperPair
+from vla_datacenter.runtime.gripper import manager as gripper_manager
+from vla_datacenter.runtime.motion import MotionPair, home, shadow
+from vla_datacenter.runtime.motion import control as motion_control
 
 from ..arm.test_nero_virtual import _controller
 
@@ -54,10 +58,11 @@ def rig(robot, monkeypatch, tmp_path, make_motion_pair):
         return left if channel == CHANNELS["left"] else right
 
     monkeypatch.setattr(nero, "_create_robot", Mock(side_effect=create))
-    monkeypatch.setattr(motion, "time", left.clock)
+    for module in (motion_control, home, shadow):
+        monkeypatch.setattr(module, "time", left.clock)
     model = Mock()
     model.torque.return_value = (0.25,) * 7
-    monkeypatch.setattr(motion, "_gravity", lambda: model)
+    monkeypatch.setattr(motion_control, "_gravity", lambda: model)
     pair = make_motion_pair()
     yield pair, left, right
     pair.close()
@@ -80,7 +85,7 @@ def test_injected_managers_create_devices_only_after_reservation(rig):
     manager = ArmManager(resources.ResourceManager())
     arms = Mock(wraps=manager, configs=manager.configs)
     grippers = Mock(wraps=gripper_manager.GripperManager())
-    pair = motion.MotionPair(arms=arms, grippers=grippers)
+    pair = MotionPair(arms=arms, grippers=grippers)
     try:
         pair.reserve()
         arms.create_driver.assert_not_called()
@@ -93,7 +98,7 @@ def test_injected_managers_create_devices_only_after_reservation(rig):
         grippers.open_home_release.assert_called_once()
         grippers.create_pair.assert_not_called()
         pair.prepare_shadow()
-        grippers.create_pair.assert_called_once_with(pair._arms["right"], pair._verify)
+        grippers.create_pair.assert_called_once_with(pair._arms["right"], pair.verify)
     finally:
         pair.close()
 
@@ -147,6 +152,33 @@ def test_both_checked_before_any_motion(rig, fault):
         pair.open()
     assert not left.connected and not right.connected
     assert not left.sent and not right.sent
+
+
+def test_busy_control_loop_only_serves_fresh_paired_feedback(rig):
+    pair, left, right = rig
+    pair.open()
+    readings = pair.feedback_snapshot()
+    with ThreadPoolExecutor(1) as pool, pair._lock:
+        assert pool.submit(pair.feedback_snapshot).result(timeout=1) == readings
+        left.clock.sleep(0.151)
+        with pytest.raises(ArmNotReady, match="暂无新鲜双臂快照"):
+            pool.submit(pair.feedback_snapshot).result(timeout=1)
+    assert not left.sent and not right.sent
+
+
+def test_fault_during_cached_read_invalidates_snapshot(rig, monkeypatch):
+    pair, _, _ = rig
+    pair.open()
+    readings = pair.feedback_snapshot()
+
+    def fail_during_read():
+        pair._fault = True
+        return readings
+
+    monkeypatch.setattr(pair._control, "cached_samples", fail_during_read)
+    with ThreadPoolExecutor(1) as pool, pair._lock:
+        with pytest.raises(ArmNotReady, match="暂无新鲜双臂快照"):
+            pool.submit(pair.feedback_snapshot).result(timeout=1)
 
 
 def test_configured_firmware_snapshot_and_smooth_home(rig, gripper):
@@ -515,7 +547,7 @@ def test_reservation_continues_until_disconnect_without_rescans(
 
 def test_initial_gravity_check_precedes_hold(rig):
     pair, left, right = rig
-    motion._gravity().torque.return_value = (19.0,) * 7
+    motion_control._gravity().torque.return_value = (19.0,) * 7
     pair.open()
     with pytest.raises(ArmNotReady, match="重力补偿"):
         pair.prepare_shadow()
@@ -559,7 +591,7 @@ def test_gripper_reuses_right_sdk_and_lifecycle(rig, gripper):
     left.clock.sleep(0.02)
     pair.step()
     device.open.assert_called_once()
-    gripper.assert_called_once_with(pair._arms["right"], pair._verify)
+    gripper.assert_called_once_with(pair._arms["right"], pair.verify)
     _, check = gripper.call_args.args
     check()
     pair.close()
@@ -608,7 +640,7 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
     rig, gripper, auto_open
 ):
     pair, left, right = rig
-    device = Mock(spec=motion.GripperPair, ready=True)
+    device = Mock(spec=GripperPair, ready=True)
     device.step.return_value = {"width": 0.4}
     gripper.return_value = device
     _ready_shadow(pair, left.clock)
@@ -620,7 +652,7 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
     right.angles[0] += 0.002
     times = []
     move = right.move_mit
-    pair._restore_hold = Mock(wraps=pair._restore_hold)
+    pair._shadow._restore_hold = Mock(wraps=pair._shadow._restore_hold)
     opening_steps = []
     goal = tuple(map(math.radians, GOAL))
 
@@ -662,7 +694,7 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
     ]
     for a, b in zip(opening_steps, opening_steps[1:]):
         assert b == (a[0] + 7, a[1] + 7)
-    pair._restore_hold.assert_called_once()
+    pair._shadow._restore_hold.assert_called_once()
     gripper.assert_called_once()
     assert pair._leases is leases and nero._create_robot.call_count == 2
     assert max(b - a for a, b in zip(times, times[1:])) <= 0.021
@@ -693,7 +725,7 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
 )
 def test_shadow_home_rechecks_after_gripper_release(rig, gripper, fault, message):
     pair, left, right = rig
-    device = Mock(spec=motion.GripperPair, ready=True)
+    device = Mock(spec=GripperPair, ready=True)
     device.step.return_value = {}
     gripper.return_value = device
     _ready_shadow(pair, left.clock)
@@ -735,7 +767,7 @@ def test_shadow_home_checks_stop_and_locks_after_last_open_step(
     rig, gripper, fault, message
 ):
     pair, left, right = rig
-    device = Mock(spec=motion.GripperPair, ready=True)
+    device = Mock(spec=GripperPair, ready=True)
     device.step.return_value = {}
     gripper.return_value = device
     _ready_shadow(pair, left.clock)
@@ -816,7 +848,9 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_mode, make_motion
     monkeypatch.setattr(resources, "get_arms", lambda: configs)
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr(control, "_PROC", tmp_path)
-    monkeypatch.setattr(motion, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7))
+    monkeypatch.setattr(
+        motion_control, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7)
+    )
 
     def bus(*, interface, channel, **kwargs):
         if interface != "virtual" or channel not in channels.values():
@@ -858,7 +892,7 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_mode, make_motion
                 for arm in pair._arms.values():
                     for bound in zip(*LIMITS_DEG, strict=True):
                         arm.validate_target(
-                            tuple(map(math.radians, bound)), motion._MARGIN
+                            tuple(map(math.radians, bound)), motion_control.MARGIN
                         )
                 pair.prepare_shadow()
                 pair.step()
@@ -879,18 +913,6 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_mode, make_motion
             assert set(ids) == (
                 {0x4AF, *range(0x15A, 0x161)} if left_mode in (1, 6) else {0x4AF}
             )
-
-
-@pytest.mark.parametrize("degrees", [0.11, 1, 5, 9.02, 30, 150, 305])
-def test_home_profile_limits(degrees):
-    distance = math.radians(degrees)
-    poses = [0] + [distance * p for p in motion._home_progress(distance)]
-    speeds = [0] + [50 * (y - x) for x, y in zip(poses, poses[1:])] + [0]
-    assert poses[-1] == distance
-    assert min(speeds) >= 0 and max(speeds) <= math.radians(15) + 1e-12
-    assert max(50 * abs(y - x) for x, y in zip(speeds, speeds[1:])) <= 1
-    if degrees == 30:
-        assert len(poses) - 1 <= 120  # 单段 2.4 s，尚未加到位复核
 
 
 @pytest.mark.parametrize(

@@ -13,7 +13,7 @@ from vla_datacenter.drivers.arm.parameters import (
     MotorParameters,
     ParameterUnavailable,
 )
-from vla_datacenter.runtime import parameters
+from vla_datacenter.runtime.arm import parameters
 
 _PATH = "/api/arms/left/parameters"
 

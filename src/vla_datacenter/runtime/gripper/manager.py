@@ -7,10 +7,11 @@ from contextlib import AbstractContextManager
 
 from vla_datacenter.configs.gripper import gripper_status
 from vla_datacenter.drivers.arm import Arm
-from vla_datacenter.runtime.gripper_calibration import GripperCalibration
-from vla_datacenter.runtime.grippers import GripperPair, create_gripper_pair
-from vla_datacenter.runtime.home_gripper import HomeGripper, open_home_release
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
+
+from .calibration import GripperCalibration
+from .home import HomeGripper, open_home_release
+from .pair import GripperPair, create_gripper_pair
 
 _GRIP_MAX_AGE_S = 0.1
 

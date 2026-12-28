@@ -2,7 +2,7 @@
 
 import pytest
 
-from vla_datacenter.runtime.gripper_manager import GripperManager
+from vla_datacenter.runtime.gripper import GripperManager
 
 from .test_gripper_2080 import _OPEN_MM, _until
 from .test_gripper_2080 import station as station

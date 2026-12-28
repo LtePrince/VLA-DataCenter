@@ -15,7 +15,10 @@ from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm import control, nero
 from vla_datacenter.drivers.gripper import ServoState, agx
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
-from vla_datacenter.runtime import gripper_worker, grippers, motion
+from vla_datacenter.runtime.gripper import pair as grippers
+from vla_datacenter.runtime.gripper import worker as gripper_worker
+from vla_datacenter.runtime.motion import control as motion_control
+from vla_datacenter.runtime.motion import home, shadow
 
 from ..gripper.test_gripper_2080 import _CLOSED, _CONFIG, _GRIP_GOAL, _OPEN_GOAL
 
@@ -81,14 +84,17 @@ def _follower():
 @pytest.fixture
 def rig(robot, monkeypatch, tmp_path, make_motion_pair):
     clock = robot.clock
-    monkeypatch.setattr(motion, "time", clock)
+    for module in (motion_control, home, shadow):
+        monkeypatch.setattr(module, "time", clock)
     # 双臂软启动使用虚拟时间。两爪反馈时间戳与后台线程共用系统时钟。
     sample_clock = SimpleNamespace(
         time=time.time, monotonic=clock.monotonic, sleep=clock.sleep
     )
     for module in (agx, grippers):
         monkeypatch.setattr(module, "time", sample_clock)
-    monkeypatch.setattr(motion, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7))
+    monkeypatch.setattr(
+        motion_control, "_gravity", lambda: Mock(torque=lambda q: (0.0,) * 7)
+    )
     left, right = robot, type(robot)()
     master = Mock()
     master.msg = SimpleNamespace(

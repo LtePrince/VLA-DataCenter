@@ -4,7 +4,7 @@ import struct
 
 import pytest
 
-from vla_datacenter.runtime import grippers
+from vla_datacenter.runtime.gripper import pair as grippers
 
 from .test_gripper_2080 import (
     _DISABLE,

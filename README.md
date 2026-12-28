@@ -42,7 +42,7 @@ uv pip install --reinstall-package pyagxarm -r requirements-arm.txt
 
 ## 独立采集服务
 
-[Runtime](docs/implement/architecture.md#runtime-与管理器) 独立于 HTTP，分别管理机械臂、夹爪、相机、运动任务、录制会话、采集数据和资源权限。双臂任务中，左臂和右臂各有一个 [Arm](src/vla_datacenter/drivers/arm/base.py) 对象，由 `MotionPair` 同步控制。`GripperPair` 读取右侧 AGX 手柄，`GripperWorker` 在独立线程中操作左侧 ST3215 串口。
+[Runtime](docs/implement/architecture.md#runtime-与管理器) 独立于 HTTP，分别管理机械臂、夹爪、相机、运动任务、录制会话、采集数据和资源权限。各功能的入口与调用关系见[按操作查找代码](docs/implement/architecture.md#按操作查找代码)。双臂任务中，左臂和右臂各有一个 [Arm](src/vla_datacenter/drivers/arm/base.py) 对象，由 `MotionPair` 同步控制。`GripperPair` 读取右侧 AGX 手柄，`GripperWorker` 在独立线程中操作左侧 ST3215 串口。
 
 现场使用一个服务进程，绑定回环地址，禁用热重载。VLA-DataPanel 通过同源路由连接此服务。没有登录鉴权，只在可信主机和 SSH 隧道内使用。设备动作必须由操作员显式发起。所有工作线程均在服务端运行，关闭浏览器或断开隧道不会停止运动和录制。
 

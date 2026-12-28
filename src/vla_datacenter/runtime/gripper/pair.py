@@ -13,8 +13,10 @@ from vla_datacenter.drivers.arm import Arm
 from vla_datacenter.drivers.gripper import AgxGripper, MasterSample
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
 from vla_datacenter.runtime.devices import open_devices
-from vla_datacenter.runtime.gripper_worker import GripperWorker, create_follower
-from vla_datacenter.runtime.home_gripper import HomeGripper
+
+from .home import HomeGripper
+from .sync import GripperSync
+from .worker import GripperWorker, create_follower
 
 _SETTLE = 5.0  # 双臂柔顺过渡期间不发动作。
 _STALE = 0.1
@@ -42,6 +44,7 @@ class GripperPair:
         self.master = master
         self.follower = follower
         self._config = config
+        self._sync = GripperSync(config.trigger) if config.trigger else None
         self._check = check or master.check
         self._devices: ExitStack | None = None
         self._worker: GripperWorker | None = None
@@ -58,8 +61,8 @@ class GripperPair:
 
     def _start(self) -> None:
         self._ready = False
-        self._pressed = False
-        self._release_at: float | None = None
+        if self._sync:
+            self._sync.reset()
         self._last_action: bool | None = None
         self._started: float | None = None
         self._last_master: MasterSample | None = None
@@ -186,7 +189,8 @@ class GripperPair:
         )
         phase = None
         command = None
-        if self._config.manage_follower:
+        sync = self._sync
+        if sync:
             # 旧采集字段只在首次观察到动作完成回读时记录目标，意图单独保存。
             if applied is not None and applied != self._last_action:
                 self._last_action = applied
@@ -194,8 +198,8 @@ class GripperPair:
             if not self.ready or applied is None:
                 phase = "opening"
             elif not applied:
-                phase = "tightening" if self._pressed else "following"
-            elif not self._pressed and self._release_at is None:
+                phase = "tightening" if sync.pressed else "following"
+            elif not sync.pressed and not sync.release_pending:
                 phase = "opening"
             elif state.moving or state.speed:
                 phase = "tightening"
@@ -207,10 +211,8 @@ class GripperPair:
             "master_deg": sample.angle_deg,
             "master_force_n": sample.force_n,
             "master_status": sample.status,
-            "grip_requested": (
-                self._pressed if self.ready and self._config.manage_follower else None
-            ),
-            "release_pending": self._release_at is not None,
+            "grip_requested": sync.pressed if self.ready and sync else None,
+            "release_pending": sync.release_pending if sync else False,
             "command_count": command,
             "follower_timestamp": stamp,
             "follower_count": state.position,
@@ -230,8 +232,6 @@ class GripperPair:
 
     def _control(self, sample: MasterSample, now: float, *, opened: bool) -> None:
         spring = self._config.master_spring
-        trigger = self._config.trigger
-        angle = sample.angle_deg
 
         def check():
             self._validate_master(sample)
@@ -239,19 +239,11 @@ class GripperPair:
         self.master.spring(spring.command_deg, spring.force_n, check)
         if not self.ready:
             # 启动、重连和 HOME 后均须先松手。等待期间不记忆捏合动作。
-            if abs(angle - spring.rest_deg) > REST_TOLERANCE_DEG:
+            if abs(sample.angle_deg - spring.rest_deg) > REST_TOLERANCE_DEG:
                 return
             self._ready = opened
-        elif angle <= trigger.press_deg:
-            self._pressed = True
-            self._release_at = None
-        elif self._pressed and angle >= trigger.release_deg:
-            self._pressed = False
-            self._release_at = now + trigger.release_delay_s
-
-        # 松手计时期间只回读，清除尚未执行的抓取，已夹住的物体继续保持。
-        if self._release_at is not None and now > self._release_at:
-            self._release_at = None
-        target = self._pressed if self._release_at is None else None
+            target = False
+        else:
+            target = self._sync.update(sample, now)
         # 每个新反馈只刷新最新意图的有效期，写指令由执行线程按变化触发。
         self._worker.request(target, _STALE - (time.time() - sample.timestamp))

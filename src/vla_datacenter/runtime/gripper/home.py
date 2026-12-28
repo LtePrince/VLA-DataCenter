@@ -5,7 +5,8 @@ from contextlib import contextmanager
 
 from vla_datacenter.configs.gripper import GripperConfig, load_gripper_config
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
-from vla_datacenter.runtime.gripper_worker import GripperWorker, create_follower
+
+from .worker import GripperWorker, create_follower
 
 
 @contextmanager

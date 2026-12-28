@@ -10,7 +10,7 @@ import pytest
 def make_motion_pair():
     # 独立的链路和协议测试无需加载机械臂、夹爪运行时。
     from vla_datacenter.runtime.arm import ArmManager
-    from vla_datacenter.runtime.gripper_manager import GripperManager
+    from vla_datacenter.runtime.gripper import GripperManager
     from vla_datacenter.runtime.motion import MotionPair
     from vla_datacenter.runtime.resources import ResourceManager
 

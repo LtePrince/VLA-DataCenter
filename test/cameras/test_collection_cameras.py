@@ -1,6 +1,7 @@
 """仅使用内存相机、模拟 /proc、合成图像与本机套接字，从不枚举实际设备。"""
 
 import socket
+import threading
 import time
 from fractions import Fraction
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from vla_datacenter.inputs.cameras import (
     ownership,
     x3,
 )
-from vla_datacenter.runtime.cameras import CameraHub
+from vla_datacenter.runtime.camera import CameraHub
 
 
 @pytest.fixture
@@ -138,6 +139,23 @@ def cameras(monkeypatch, tmp_path):
         yield hub, wrist, rgbd
     finally:
         hub.stop()
+
+
+def test_thread_start_failure_allows_shutdown_and_retry(cameras, monkeypatch):
+    hub, wrist, rgbd = cameras
+
+    def fail_start(_thread):
+        raise RuntimeError("线程启动失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail_start)
+        with pytest.raises(RuntimeError, match="线程启动失败"):
+            hub.start()
+    assert not hub.status()["user_on"]
+    hub.stop()
+    hub.start()
+    _wait(lambda: hub.status()["wrist"] and hub.status()["gemini"])
+    assert wrist.opens == rgbd.opens == 1
 
 
 def test_no_auto_open_partial_conflict_retry_and_stop(cameras, monkeypatch):

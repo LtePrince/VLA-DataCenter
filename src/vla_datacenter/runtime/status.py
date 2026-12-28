@@ -1,8 +1,8 @@
 """汇总采集台各模块的只读状态，保持一次查询中任务和会话的一致性。"""
 
-from vla_datacenter.runtime.cameras import CameraManager
+from vla_datacenter.runtime.camera import CameraManager
 from vla_datacenter.runtime.collection import CollectionManager
-from vla_datacenter.runtime.motion_manager import MotionManager
+from vla_datacenter.runtime.motion import MotionManager
 from vla_datacenter.runtime.resources import ResourceManager
 
 

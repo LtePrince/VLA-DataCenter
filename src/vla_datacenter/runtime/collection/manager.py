@@ -3,24 +3,36 @@
 import time
 from collections.abc import Callable
 
+from vla_datacenter.drivers.arm.home import HomeSnapshot
 from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.cameras import CameraManager
-from vla_datacenter.runtime.home import get_home
-from vla_datacenter.runtime.recording import Recording, validate_frames
+from vla_datacenter.runtime.camera import CameraManager
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 from vla_datacenter.types.data import ProductTag
+
+from .recording import Recording
+from .sampling import validate_frames
+from .snapshot import SnapshotCamera, capture_snapshot
 
 
 class CollectionManager:
     def __init__(
-        self, resources: ResourceManager, arms: ArmManager, cameras: CameraManager
+        self,
+        resources: ResourceManager,
+        arms: ArmManager,
+        cameras: CameraManager,
+        *,
+        get_home: Callable[[], HomeSnapshot],
     ):
         self._resources = resources
         self._arms = arms
         self._cameras = cameras
+        self._get_home = get_home
         self._record: Recording | None = None
         self._saved = 0
         self.error: str | None = None
+
+    def snapshot(self, camera: SnapshotCamera) -> tuple[str, bytes]:
+        return capture_snapshot(camera, self._cameras, self._arms)
 
     def start(
         self, *, session: str | None = None, product: ProductTag | None = None
@@ -32,7 +44,9 @@ class CollectionManager:
             self._arms.require_ready()
             validate_frames(self._cameras.frames(), time.time_ns())
             record = Recording(
-                get_home().model_dump(mode="json"), self._finished, product=product
+                self._get_home().model_dump(mode="json"),
+                self._finished,
+                product=product,
             )
             self._resources.claim_recording(record.id)
             try:

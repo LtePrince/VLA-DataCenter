@@ -6,11 +6,11 @@ from fastapi import Depends, Request
 
 from vla_datacenter.runtime import Runtime
 from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.cameras import CameraManager
+from vla_datacenter.runtime.camera import CameraManager
 from vla_datacenter.runtime.collection import CollectionManager
 from vla_datacenter.runtime.data import DataManager
-from vla_datacenter.runtime.gripper_manager import GripperManager
-from vla_datacenter.runtime.motion_manager import MotionManager
+from vla_datacenter.runtime.gripper import GripperManager
+from vla_datacenter.runtime.motion import MotionManager
 from vla_datacenter.runtime.resources import ResourceManager
 
 

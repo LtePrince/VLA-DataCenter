@@ -19,8 +19,8 @@ from vla_datacenter.api.app import create_app
 from vla_datacenter.configs import get_arms
 from vla_datacenter.inputs.cameras import gemini, x3
 from vla_datacenter.runtime import Runtime
-from vla_datacenter.runtime.cameras import CameraHub
-from vla_datacenter.runtime.recording import validate_frames
+from vla_datacenter.runtime.camera import CameraHub
+from vla_datacenter.runtime.collection.sampling import validate_frames
 
 BASE = "/api/collection/cameras/"
 cv2 = pytest.importorskip("cv2")

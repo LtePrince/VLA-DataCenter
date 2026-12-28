@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.drivers.gripper import AgxGripper, agx
-from vla_datacenter.runtime import grippers
+from vla_datacenter.runtime.gripper import pair as grippers
 
 from .test_st3215_feedback import _REGISTERS
 

@@ -7,9 +7,10 @@ import pytest
 
 from vla_datacenter.configs import ArmConfig
 from vla_datacenter.drivers.arm import ArmNotReady, control, feedback, mode
-from vla_datacenter.runtime import arm_mode, joints, readiness, resources
-from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.arm_mode import ModeChange
+from vla_datacenter.runtime import resources
+from vla_datacenter.runtime.arm import ArmManager, ModeChange, readiness
+from vla_datacenter.runtime.arm import feedback as joints
+from vla_datacenter.runtime.arm import mode as arm_mode
 
 _MODES = {
     "can-j": ("CAN_CTRL", "MOVE_J", 1, 1),

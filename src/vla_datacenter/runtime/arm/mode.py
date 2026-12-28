@@ -2,18 +2,18 @@
 
 import math
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm.base import ArmNotReady
 from vla_datacenter.drivers.arm.control import control_session
+from vla_datacenter.drivers.arm.mit_probe import ModeReport, NeroMITProbe
 from vla_datacenter.drivers.arm.mode import send_mode
-from vla_datacenter.runtime.joints import JointSnapshot
-from vla_datacenter.runtime.readiness import device_issue
 
-if TYPE_CHECKING:
-    from vla_datacenter.runtime.arm import ArmEndpoint
+from .endpoint import ArmEndpoint
+from .readiness import mode_issue
 
 Source = Literal["CAN_CTRL", "ETHERNET_CONTROL_MODE"]
 Motion = Literal["MOVE_J", "MOVE_MIT"]
@@ -36,20 +36,7 @@ class ModeChange(BaseModel):
         return value
 
 
-def mode_issue(snapshot: JointSnapshot) -> str | None:
-    issue = device_issue(snapshot)
-    if issue:
-        return issue
-    if snapshot.control_mode not in ("CAN_CTRL", "ETHERNET_CONTROL_MODE"):
-        return "当前控制来源不支持切换"
-    if snapshot.mode_feedback not in ("MOVE_J", "MOVE_MIT"):
-        return "当前运动模式不支持切换"
-    if not snapshot.stationary:
-        return "请确认七轴静止且速度反馈正常"
-    return None
-
-
-def change_mode(endpoint: "ArmEndpoint", command: ModeChange) -> None:
+def change_mode(endpoint: ArmEndpoint, command: ModeChange) -> None:
     expected = command.expected_control_mode, command.expected_mode_feedback
     target = command.control_mode, command.mode_feedback
     if expected == target:
@@ -97,3 +84,15 @@ def change_mode(endpoint: "ArmEndpoint", command: ModeChange) -> None:
             verify=verify_before_send,
         )
         lease.verify()
+
+
+def probe_left_mit() -> ModeReport:
+    """按左臂配置单独检查模式切换，断开连接后再释放锁。"""
+    config = get_arms()["left"]
+    with control_session(config.channel) as (lease,):
+        arm = NeroMITProbe(config.channel, firmware=config.sdk_profile)
+        try:
+            arm.open(lease=lease, manual_mode=False)
+            return arm.run(config.firmware_version, lease.verify)
+        finally:
+            arm.close()

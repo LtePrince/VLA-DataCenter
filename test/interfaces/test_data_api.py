@@ -12,7 +12,7 @@ from starlette.requests import ClientDisconnect
 from vla_datacenter.api.app import create_app
 from vla_datacenter.api.data import _DownloadResponse
 from vla_datacenter.runtime.collection import CollectionManager
-from vla_datacenter.runtime.recording import Recording
+from vla_datacenter.runtime.collection.recording import Recording
 
 URL = "/api/recordings"
 FIRST = "20261226T124559Z-390b511c66"

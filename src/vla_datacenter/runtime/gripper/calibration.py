@@ -21,8 +21,9 @@ from vla_datacenter.drivers.gripper.st3215gripper import (
     SpeedCalibration,
 )
 from vla_datacenter.runtime.devices import open_devices
-from vla_datacenter.runtime.gripper_worker import create_follower, validate_follower
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
+
+from .worker import create_follower, validate_follower
 
 _log = logging.getLogger(__name__)
 

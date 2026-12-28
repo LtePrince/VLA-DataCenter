@@ -9,7 +9,8 @@ import sys
 
 from vla_datacenter import __version__
 from vla_datacenter.drivers.arm import FIRMWARE, ArmBusy
-from vla_datacenter.runtime import Runtime, arm
+from vla_datacenter.runtime import Runtime
+from vla_datacenter.runtime.arm import endpoint
 
 
 def _duration(text: str) -> float:
@@ -101,9 +102,9 @@ def main(argv: list[str] | None = None) -> int:
                     else arms.hold_current(args.side, args.duration)
                 )
         elif checking:
-            q = arm.check_control(channel, firmware)
+            q = endpoint.check_control(channel, firmware)
         else:
-            q = arm.hold_current(channel, firmware, args.duration)
+            q = endpoint.hold_current(channel, firmware, args.duration)
         result = "control_checked" if checking else "hold_finished"
     except KeyboardInterrupt:
         return 130

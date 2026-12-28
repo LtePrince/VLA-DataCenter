@@ -10,7 +10,7 @@ import uvicorn
 
 from vla_datacenter import __version__
 from vla_datacenter.cli.main import main
-from vla_datacenter.runtime import arm
+from vla_datacenter.runtime.arm import endpoint as arm
 
 
 def test_module_entrypoint():

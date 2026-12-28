@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vla_datacenter.runtime import grippers
+from vla_datacenter.runtime.gripper import pair as grippers
 
 from .test_gripper_2080 import _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _OPEN_GOAL, _until
 from .test_gripper_2080 import station as station

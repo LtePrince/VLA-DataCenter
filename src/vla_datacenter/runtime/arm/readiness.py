@@ -1,4 +1,4 @@
-"""状态页和采集动作共用的单臂启动条件。控制锁由采集任务另行核对。"""
+"""状态页、人工模式切换和采集任务共用的设备与运动条件。"""
 
 import math
 import time
@@ -6,7 +6,11 @@ import time
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.home import LIMITS_DEG as WORK_LIMITS_DEG
 from vla_datacenter.drivers.arm.nero import LIMITS_DEG as DRIVER_LIMITS_DEG
-from vla_datacenter.runtime.joints import JointSnapshot
+from vla_datacenter.runtime.resources import Conflict
+
+from .feedback import ALIGNMENT_HINT, JointSnapshot, aligned
+
+ARM_LABELS = {"left": "左臂", "right": "右臂"}
 
 
 def motion_mode_issue(side: Side, mode: str | None) -> str | None:
@@ -63,3 +67,36 @@ def startup_issue(
     if snapshot.control_mode != "CAN_CTRL":
         return "请切换至 CAN"
     return motion_mode_issue(snapshot.side, snapshot.mode_feedback)
+
+
+def mode_issue(snapshot: JointSnapshot) -> str | None:
+    issue = device_issue(snapshot)
+    if issue:
+        return issue
+    if snapshot.control_mode not in ("CAN_CTRL", "ETHERNET_CONTROL_MODE"):
+        return "当前控制来源不支持切换"
+    if snapshot.mode_feedback not in ("MOVE_J", "MOVE_MIT"):
+        return "当前运动模式不支持切换"
+    if not snapshot.stationary:
+        return "请确认七轴静止且速度反馈正常"
+    return None
+
+
+def require_ready(
+    snapshots: dict[Side, JointSnapshot],
+    *,
+    align: bool,
+    stationary: bool,
+    standalone_home: bool,
+) -> None:
+    # 等两臂都返回后再判定时效，以免等待另一臂期间首个快照已过期。
+    for side, sample in snapshots.items():
+        if issue := startup_issue(sample, standalone_home=standalone_home):
+            raise Conflict(f"{ARM_LABELS[side]}{issue}")
+        if stationary and not sample.stationary:
+            raise Conflict(f"请等待{ARM_LABELS[side]}静止且速度反馈正常再回 HOME")
+    if align and not aligned(
+        tuple(j.position_rad for j in snapshots["left"].joints),
+        tuple(j.position_rad for j in snapshots["right"].joints),
+    ):
+        raise Conflict(ALIGNMENT_HINT)

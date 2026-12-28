@@ -10,10 +10,11 @@ from fastapi.testclient import TestClient
 from vla_datacenter.api.app import create_app
 from vla_datacenter.runtime import Runtime
 from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.cameras import CameraHub, CameraManager
+from vla_datacenter.runtime.camera import CameraHub, CameraManager
 from vla_datacenter.runtime.collection import CollectionManager
-from vla_datacenter.runtime.gripper_manager import GripperManager
-from vla_datacenter.runtime.motion_manager import MotionManager
+from vla_datacenter.runtime.data import DataManager
+from vla_datacenter.runtime.gripper import GripperManager
+from vla_datacenter.runtime.motion import MotionManager
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 
 
@@ -44,6 +45,7 @@ def test_each_runtime_has_independent_managers_and_commands():
         "camera_manager": CameraManager,
         "motion_manager": MotionManager,
         "collection_manager": CollectionManager,
+        "data_manager": DataManager,
         "resource_manager": ResourceManager,
     }
     with Runtime() as first, Runtime() as second:

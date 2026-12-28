@@ -7,7 +7,8 @@ import pytest
 
 from vla_datacenter.configs import ArmConfig, get_arms, load_arms, sdk_profile_for
 from vla_datacenter.drivers.arm.control import control_lock
-from vla_datacenter.runtime import Runtime, joints, parameters
+from vla_datacenter.runtime import Runtime
+from vla_datacenter.runtime.arm import feedback, parameters
 from vla_datacenter.runtime.resources import Conflict
 
 
@@ -105,7 +106,7 @@ def test_runtime_uses_one_snapshot_for_feedback_queries_and_locks(
     assert load_arms(directory)["right"].channel == "sim_c"
     assert get_arms() is arms
     mock = Mock(side_effect=RuntimeError("offline"))
-    monkeypatch.setattr(joints, "read_feedback", mock)
+    monkeypatch.setattr(feedback, "read_feedback", mock)
     monkeypatch.setattr(parameters, "read_parameters", mock)
     monkeypatch.setattr(parameters, "_next_query", {})
     manager = runtime.arm_manager

@@ -21,7 +21,6 @@ src/vla_datacenter/
 ├── api/
 │   ├── app.py               创建 FastAPI 实例并管理 Runtime 生命周期
 │   ├── dependencies.py      为路由注入当前运行环境中的管理器
-│   ├── validation.py        共用的请求来源、参数和内容类型检查
 │   ├── validation.py        共享的同源、查询参数和 JSON 请求校验
 │   ├── joints.py            七轴反馈和手动参数查询，校验左右臂
 │   ├── arm_mode.py          单臂初始化和人工模式切换接口
@@ -34,27 +33,18 @@ src/vla_datacenter/
 │   ├── resources.py         操作互斥、任务占用与控制锁检查
 │   ├── status.py            汇总采集台只读状态
 │   ├── devices.py           显式连接与逆序释放
-│   ├── arm.py               左右臂管理、初始化、检查与保持
-│   ├── arm_mode.py          人工切换控制来源与运动模式
-│   ├── joints.py            按配置读取关节状态快照
-│   ├── parameters.py        按臂限制手动查询频率
-│   ├── motion_manager.py    双臂运动任务、影子模式与回 HOME
-│   ├── home.py、motion.py   HOME 配置与双臂运动控制循环
-│   ├── gripper_manager.py   夹爪配置检查、对象创建与状态快照
-│   ├── gripper_calibration.py 左夹爪寻端、速度校正及结果保存
-│   ├── grippers.py          右爪回弹、触发判断与两爪采样
-│   ├── gripper_worker.py    左爪串口线程、动作执行与反馈快照
-│   ├── home_gripper.py      回 HOME 前卸力和到位后张开
-│   ├── cameras.py           相机预览、共享帧与画面流
-│   ├── collection.py        录制会话、样本提交与保存结果
-│   ├── data/manager.py      采集记录状态与下载、删除互斥
-│   └── recording.py         异步写入图像、样本与清单
+│   ├── arm/                 单臂访问、初始化、模式切换与就绪检查
+│   ├── motion/              双臂连接与控制、影子跟随、回 HOME 与轨迹
+│   ├── gripper/             标定、手柄同步、左爪执行线程与回位配合
+│   ├── camera/              相机启停、共享帧与画面流
+│   ├── collection/          快照、录制会话、样本组装与写线程
+│   └── data/                已采集会话的查询、回放、标签、下载与删除
 ├── types/
 │   ├── data.py              采集清单、记录和磁盘信息
 │   ├── frames.py            单路数据与帧组
 │   └── st3215.py            ST3215 寄存器地址与控制值枚举
 ├── utils/
-│   ├── storage/             目录遍历、JSON 读取、磁盘统计、ZIP 流和删除
+│   ├── storage/             录制写入、目录遍历、磁盘统计、清单读写、ZIP 流和删除
 │   ├── communication/serial_link.py  通用串口连接、字节收发和事务锁
 │   └── protocol/st3215_protocol.py   ST3215 编解码、收发与回显校验
 ├── inputs/cameras/
@@ -94,15 +84,34 @@ with Runtime() as runtime:
 
 | Runtime 属性 | 职责 |
 | --- | --- |
-| [arm_manager](../../src/vla_datacenter/runtime/arm.py) | 分别管理 `left` 和 `right`，按侧读取反馈、查询参数、初始化和切换模式。双臂任务使用同一组配置检查就绪条件 |
-| [gripper_manager](../../src/vla_datacenter/runtime/gripper_manager.py) | 管理左爪标定，按任务创建跟随或回位所需的夹爪对象，发布最新的左爪反馈 |
-| [camera_manager](../../src/vla_datacenter/runtime/cameras.py) | 管理预览启停，向网页和录制会话提供同一个 `CameraHub` 的帧 |
-| [motion_manager](../../src/vla_datacenter/runtime/motion_manager.py) | 管理 HOME 配置、回位和影子模式，调度唯一的双臂运动线程 |
-| [collection_manager](../../src/vla_datacenter/runtime/collection.py) | 启停录制，接收运动样本并配对相机帧，跟踪写入和会话结果 |
-| [data_manager](../../src/vla_datacenter/runtime/data/manager.py) | 接收采集状态查询函数和 Storage 实例，按会话编号协调列表、下载与删除 |
+| [arm_manager](../../src/vla_datacenter/runtime/arm/manager.py) | 分别管理 `left` 和 `right`，按侧读取反馈、查询参数、初始化和切换模式。双臂任务使用同一组配置检查就绪条件 |
+| [gripper_manager](../../src/vla_datacenter/runtime/gripper/manager.py) | 管理左爪标定，按任务创建跟随或回位所需的夹爪对象，发布最新的左爪反馈 |
+| [camera_manager](../../src/vla_datacenter/runtime/camera/manager.py) | 管理预览启停，向网页和录制会话提供同一个 `CameraHub` 的帧 |
+| [motion_manager](../../src/vla_datacenter/runtime/motion/manager.py) | 管理 HOME 配置、回位和影子模式，调度唯一的双臂运动线程 |
+| [collection_manager](../../src/vla_datacenter/runtime/collection/manager.py) | 生成单次快照，启停录制，接收运动样本并配对相机帧，跟踪保存结果 |
+| [data_manager](../../src/vla_datacenter/runtime/data/manager.py) | 接收采集状态查询函数和 Storage 实例，协调会话查询、回放、标签修改、下载与删除 |
 | [resource_manager](../../src/vla_datacenter/runtime/resources.py) | 协调互斥操作，检查任务占用和 CAN 控制锁归属。跨进程锁由驱动层的 `control_session` 管理 |
 
 HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/api/app.py) 启动时创建一个 `Runtime`，通过 lifespan 让不同请求共享该实例。[get_runtime](../../src/vla_datacenter/api/dependencies.py) 从 `request.state.runtime` 取得运行环境，路由用 `Depends` 声明所需管理器。服务退出时拒绝新操作，通知运动和录制线程结束，等待归档后释放相机。各进程的运行环境彼此独立，CLI 无法直接读取服务的线程或录制会话。
+
+### 按操作查找代码
+
+各业务包以 `manager.py` 为入口。单臂与双臂任务共用机械臂配置，双臂运动只使用一个运动线程。要跟踪一次页面操作，可以从相应的管理器方法往下读。
+
+| 操作 | 入口 | 后续调用 |
+| --- | --- | --- |
+| 关节状态、参数查询 | `ArmManager.read_joints()`、`query_parameters()` | [ArmEndpoint](../../src/vla_datacenter/runtime/arm/endpoint.py) 按侧选择配置，分别交给 [feedback](../../src/vla_datacenter/runtime/arm/feedback.py) 和 [parameters](../../src/vla_datacenter/runtime/arm/parameters.py) |
+| 单臂初始化、切换模式 | `ArmManager.initialize_arm()`、`switch_mode()` | [initialization](../../src/vla_datacenter/runtime/arm/initialization.py) 和 [mode](../../src/vla_datacenter/runtime/arm/mode.py) 各自管理单臂操作。[readiness](../../src/vla_datacenter/runtime/arm/readiness.py) 集中检查双臂任务的启动条件 |
+| 启停影子模式 | `MotionManager.start_shadow()`、`stop_shadow()` | [MotionPair](../../src/vla_datacenter/runtime/motion/pair.py) 持有双臂连接和控制锁。[ShadowController](../../src/vla_datacenter/runtime/motion/shadow.py) 逐周期跟随，调用 [MotionControl](../../src/vla_datacenter/runtime/motion/control.py) 检查反馈、计算重力补偿并发送目标 |
+| 设置 HOME、执行回位 | `MotionManager.set_home()`、`return_home()` | [home_config](../../src/vla_datacenter/runtime/motion/home_config.py) 核对版本与占用，文件读写沿用 [drivers/arm/home.py](../../src/vla_datacenter/drivers/arm/home.py)。[HomeController](../../src/vla_datacenter/runtime/motion/home.py) 通过 [trajectory](../../src/vla_datacenter/runtime/motion/trajectory.py) 计算轨迹，复用同一套双臂控制 |
+| 夹爪同步、标定 | `GripperManager.create_pair()`、`calibration` | [GripperPair](../../src/vla_datacenter/runtime/gripper/pair.py) 将新鲜手柄反馈交给 [GripperSync](../../src/vla_datacenter/runtime/gripper/sync.py) 计算夹紧、等待或张开意图。[GripperWorker](../../src/vla_datacenter/runtime/gripper/worker.py) 执行左爪动作。[calibration](../../src/vla_datacenter/runtime/gripper/calibration.py) 运行独立的标定任务 |
+| 预览、下载快照 | `CameraManager.set_preview()`、`mjpeg()`、`CollectionManager.snapshot()` | [CameraHub](../../src/vla_datacenter/runtime/camera/hub.py) 维护相机线程和最新帧，[preview](../../src/vla_datacenter/runtime/camera/preview.py) 输出画面流，[snapshot](../../src/vla_datacenter/runtime/collection/snapshot.py) 将新画面与双臂反馈打包 |
+| 开始、停止采集 | `CollectionManager.start()`、`stop()` | [Recording](../../src/vla_datacenter/runtime/collection/recording.py) 管理队列与写线程，[sampling](../../src/vla_datacenter/runtime/collection/sampling.py) 校验帧龄、组装样本、按路去重。[StorageWriter](../../src/vla_datacenter/utils/storage/writer.py) 创建目录并写入清单、图像和样本 |
+| 管理已采集数据 | `DataManager` 的会话操作 | [playback](../../src/vla_datacenter/runtime/data/playback.py) 生成回放时间轴。文件访问、归档和删除交给 [Storage](../../src/vla_datacenter/utils/storage/storage.py) |
+
+影子模式中执行回位时，`MotionManager` 把请求交给正在跟随的线程。`HomeController` 先调用 `ShadowController.pause()`，复用原有连接、控制锁和夹爪线程。到位并处理完左爪后，复核双臂对齐，再调用 `resume()` 恢复跟随。独立回位使用同一套轨迹算法，完成后结束运动任务。
+
+[Runtime](../../src/vla_datacenter/runtime/core.py) 把 `CollectionManager` 作为 `MotionSink` 注入运动管理器。运动线程每轮传入获取反馈的函数和夹爪样本，只有录制中的 `on_sample()` 才取双臂反馈和相机帧并入队。采集管理器通过注入的 `get_home` 读取会话起始配置，数据管理器通过 `CollectionManager.status` 判断会话是否仍在录制或保存。
 
 ## 机械臂配置
 
@@ -118,7 +127,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 [create_arm](../../src/vla_datacenter/drivers/arm/factory.py) 每次构造一个尚未连接的 [Arm](../../src/vla_datacenter/drivers/arm/base.py)。单臂初始化、机械臂 CLI 和双臂任务使用相同工厂。`MotionPair` 分别持有左右两个实例，每个实例只使用本侧的配置、控制锁及 SDK 连接。关节指令在同一运动线程中依次发出。单臂反馈 `ArmSample` 保存不可变的关节角、各组时间戳和运动模式。
 
-启动影子模式且有夹爪配置时，`MotionPair` 通过 `GripperManager` 创建 [GripperPair](../../src/vla_datacenter/runtime/grippers.py)。双臂运动线程通过右臂 CAN 读取 AGX 手柄并控制回弹。[GripperWorker](../../src/vla_datacenter/runtime/gripper_worker.py) 独立执行左爪串口读写。影子模式内回位复用已有连接，独立回位只按需打开左爪串口。两种回位都由 [HomeGripper](../../src/vla_datacenter/runtime/home_gripper.py) 在双臂到位后协调左爪张开。
+启动影子模式且有夹爪配置时，`ShadowController` 通过 `GripperManager` 创建 [GripperPair](../../src/vla_datacenter/runtime/gripper/pair.py)。双臂运动线程通过右臂 CAN 读取 AGX 手柄并控制回弹。[GripperWorker](../../src/vla_datacenter/runtime/gripper/worker.py) 独立执行左爪串口读写。影子模式内回位复用已有连接，独立回位只按需打开左爪串口。两种回位都由 [HomeGripper](../../src/vla_datacenter/runtime/gripper/home.py) 在双臂到位后协调左爪张开。
 
 ### 通用串口链路
 
@@ -189,7 +198,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 ### 左夹爪标定接口
 
-[标定路由](../../src/vla_datacenter/api/gripper.py) 通过 `GripperManager.calibration` 访问[后台任务](../../src/vla_datacenter/runtime/gripper_calibration.py)。下表路径均以 `/api/gripper/calibration` 为前缀。所有写请求均接受同源 JSON，响应包含最新状态。
+[标定路由](../../src/vla_datacenter/api/gripper.py) 通过 `GripperManager.calibration` 访问[后台任务](../../src/vla_datacenter/runtime/gripper/calibration.py)。下表路径均以 `/api/gripper/calibration` 为前缀。所有写请求均接受同源 JSON，响应包含最新状态。
 
 | 请求 | 请求体 | 行为 |
 | --- | --- | --- |
@@ -256,7 +265,7 @@ def read_once(kind, builders):
 
 ## 关节状态读取
 
-`GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，2080 配置中分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/joints.py](../../src/vla_datacenter/runtime/joints.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
+`GET /api/arms/{side}/joints` 只接受 `left` 和 `right`，2080 配置中分别对应 `can_nero_left`、`can_nero_right`。路径不接受原始通道名。同步路由使用 FastAPI 工作线程，调用 [runtime/arm/feedback.py](../../src/vla_datacenter/runtime/arm/feedback.py) 组合单臂快照。每次查询独立读取，无常驻采集线程或历史值回填。
 
 [feedback.py](../../src/vla_datacenter/drivers/arm/feedback.py) 按需导入官方 pyAgxArm，通过 [codec.py](../../src/vla_datacenter/drivers/arm/codec.py) 按每侧的 `sdk_profile` 取出驱动类的 `_Parser`，只调用协议解码。`is_standard_frame` 统一核对帧类型、DLC 与实际载荷长度，反馈、参数查询、模式切换和独立 MIT 诊断分别检查各自的报文内容。`v120` 与 `v121` 继承 `v112` 的解析器，缺少指定驱动时直接报错。过滤本机发送回环、非标准帧、错误帧、远程帧、长度异常和超时帧。四组角度帧为 `0x2A5/6/7/9`，控制器状态为 `0x2A1`，电机高速反馈为 `0x251–257`，驱动低速反馈为 `0x261–267`。每次接收总预算 150 ms，角度齐全后最多再等 40 ms 收集低频状态。套接字在返回前关闭。
 
@@ -281,7 +290,7 @@ def read_once(kind, builders):
 
 ## 手动查询电机参数
 
-`POST /api/arms/{side}/parameters` 与关节反馈共用左右臂映射，不接受查询参数、请求体或跨源浏览器调用。[运行层](../../src/vla_datacenter/runtime/parameters.py) 在单个服务进程内按臂限制并发和频率。每臂同一时间最多一轮，两次开始至少间隔 1 秒。重复请求直接返回 429，不排队。这里的互斥仅用于参数读取，不涉及 CAN 控制权文件锁。
+`POST /api/arms/{side}/parameters` 与关节反馈共用左右臂映射，不接受查询参数、请求体或跨源浏览器调用。[运行层](../../src/vla_datacenter/runtime/arm/parameters.py) 在单个服务进程内按臂限制并发和频率。每臂同一时间最多一轮，两次开始至少间隔 1 秒。重复请求直接返回 429，不排队。这里的互斥仅用于参数读取，不涉及 CAN 控制权文件锁。
 
 [电机参数驱动](../../src/vla_datacenter/drivers/arm/parameters.py) 通过临时 SocketCAN 套接字按顺序发出最多 16 帧。仅允许 NERO SDK 的两种查询。
 
@@ -312,7 +321,7 @@ def read_once(kind, builders):
 
 [初始化接口](../../src/vla_datacenter/api/arm_mode.py) 使用同源 JSON `POST /api/arms/{side}/initialize`。路径只接受 `left` 和 `right`，禁止查询参数。请求体严格限定为 `{"confirmed":true,"enable_hold_confirmed":true}`，要求操作员确认原任务已终止、现场已支撑并允许使能和原位保持。缺少确认、任一字段不为布尔值 `true` 或带有多余字段时返回 422。旧版复位请求不能授权初始化。
 
-路由通过 `Depends(get_arm_manager)` 取得 [ArmManager](../../src/vla_datacenter/runtime/arm.py)，调用 `initialize_arm(side, body)`。[ResourceManager.manual_arm()](../../src/vla_datacenter/runtime/resources.py) 保证初始化与人工模式切换、运动和采集动作互斥，忙时直接拒绝。初始化在所选通道持锁创建驱动，用 `open(lease=lease, manual_mode=False)` 允许该连接显式切换模式。[NeroArm.initialize()](../../src/vla_datacenter/drivers/arm/nero.py) 将锁核验挂到每次 CAN 发送前，再交给 [bringup.py](../../src/vla_datacenter/drivers/arm/bringup.py) 执行。服务启动和普通任务都不会调用此流程。
+路由通过 `Depends(get_arm_manager)` 取得 [ArmManager](../../src/vla_datacenter/runtime/arm/manager.py)，调用 `initialize_arm(side, body)`。[ResourceManager.manual_arm()](../../src/vla_datacenter/runtime/resources.py) 保证初始化与人工模式切换、运动和采集动作互斥，忙时直接拒绝。初始化在所选通道持锁创建驱动，用 `open(lease=lease, manual_mode=False)` 允许该连接显式切换模式。[NeroArm.initialize()](../../src/vla_datacenter/drivers/arm/nero.py) 将锁核验挂到每次 CAN 发送前，再交给 [bringup.py](../../src/vla_datacenter/drivers/arm/bringup.py) 执行。服务启动和普通任务都不会调用此流程。
 
 1. **等待反馈。** 关闭 SDK 自动模式切换并回读确认，最多等待 3 秒。仅 `v111` 在 300 ms 后仍无状态帧、四组关节角和七轴驱动反馈时，调用一次 `set_normal_mode()` 尝试恢复推流。已有部分反馈或其他版本只等候完整反馈。
 2. **核验设备。** `_read_state()` 检查反馈时效（150 ms）、控制器状态、示教、错误码、角度限位和驱动标志。初始化允许待机、CAN 或 WEB 来源，运动模式限 MOVE_P、MOVE_J 和 MOVE_MIT。MOVE_J 未到位也可进入初始化。实测固件版本必须与所选臂配置完全一致。
@@ -336,13 +345,13 @@ def read_once(kind, builders):
 | `speed_percent` | 1 到 100 的整数，随组合模式帧写入 |
 | `confirmed` | 必须为布尔值 true |
 
-[运行流程](../../src/vla_datacenter/runtime/arm_mode.py) 与采集动作互斥，忙时直接拒绝。只取得所选臂的锁。检查原模式、示教、使能、驱动、反馈时效和限位。固件查询后再次核对锁及静止状态，连续观察至少 200 ms，七轴速度绝对值不超过 0.02 rad/s，偏移不超过 0.5°。MOVE_J 的到位标志不参与人工切换判断。
+[运行流程](../../src/vla_datacenter/runtime/arm/mode.py) 与采集动作互斥，忙时直接拒绝。只取得所选臂的锁。检查原模式、示教、使能、驱动、反馈时效和限位。固件查询后再次核对锁及静止状态，连续观察至少 200 ms，七轴速度绝对值不超过 0.02 rad/s，偏移不超过 0.5°。MOVE_J 的到位标志不参与人工切换判断。
 
 [单次驱动请求](../../src/vla_datacenter/drivers/arm/mode.py) 仅支持配置与实测一致的 1.11、1.23。使用 SDK 编码，严格核对一次固件查询及一次组合模式请求。发出后 150 ms 内至少三帧新状态匹配，持续至少 40 ms，连续反馈间隔及末帧年龄不得超过 50 ms。回退或异常均拒绝确认。200 仅返回已确认的 `control_mode`、`mode_feedback`，速度比例无法从该帧读回。失败后不能推定原模式未变，不重发、不回切。
 
 ## NERO 命令行控制流程
 
-指定 `--side` 时，CLI 通过 `Runtime` 的 `arm_manager` 使用对应的左右臂配置。指定 `--channel` 和 `--firmware` 时，CLI 直接将通道与驱动版本交给[单臂流程](../../src/vla_datacenter/runtime/arm.py)。每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
+指定 `--side` 时，CLI 通过 `Runtime` 的 `arm_manager` 使用对应的左右臂配置。指定 `--channel` 和 `--firmware` 时，CLI 直接将通道与驱动版本交给[单臂流程](../../src/vla_datacenter/runtime/arm/endpoint.py)。每条命令独立创建 [NeroArm](../../src/vla_datacenter/drivers/arm/nero.py)。两侧共用 [requirements-arm.txt](../../requirements-arm.txt) 固定的官方 pyAgxArm，各自实例化对应驱动。SDK 与 Linux SocketCAN 只在显式使用设备时需要。
 
 1. `arm check` 和 `arm hold` 由 `NeroArm.open()` 建立控制会话。单臂初始化、双臂任务和左臂 MIT 诊断传入已持有的 `ControlLease`，驱动核验通道和持锁状态后复用，避免重复加锁和扫描。
 2. `arm check` 只读取状态。核对 CAN 控制模式、示教和错误状态、七轴使能位、每组关节角时间戳和关节限位。SDK 的聚合角度可能用零填补尚未收到的分组，因此还检查 `_parser` 的四组数据。每条连接在 `_ctx.get_comm().send_bus` 包装一层 `_GuardedSender`，记录发送失败并拦截后续帧，直到断开。这样即使 SDK 忽略 `ENOBUFS`、`ENETDOWN` 并在接收后清空 `last_error`，发送失败也不会丢失。
@@ -428,19 +437,19 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 [X3 解码](../../src/vla_datacenter/inputs/cameras/x3.py) 在同一帧 1440 × 720 双鱼眼中取右侧镜头。`CameraFrame.streams` 保留原有中央 75% 的 540 × 540 JPEG，供缩略图和正式录制使用。`full_view` 单独保存完整 720 × 720 JPEG，供 `wrist-full` 预览和 `wrist` 快照复用。两者共享主机和相机时间戳。
 
-[快照流程](../../src/vla_datacenter/runtime/snapshot.py) 使用已有的 CameraHub，既不启动新相机也不写入录制会话。请求先按左右臂配置建立[只接收的 CAN 监听](../../src/vla_datacenter/drivers/arm/snapshot.py)，再等待主机收到该镜头的新画面，最长 1 秒。每臂按 J1/2、J3/4、J5/6、J7 逐组选择距图像主机接收时间最近的反馈。任一组在前后 150 ms 内都没有有效帧、相机关闭或取帧超时则返回 503，释放两个监听连接。快照不申请控制锁或发送关节指令。
+[快照流程](../../src/vla_datacenter/runtime/collection/snapshot.py) 使用已有的 CameraHub，既不启动新相机也不写入录制会话。请求先按左右臂配置建立[只接收的 CAN 监听](../../src/vla_datacenter/drivers/arm/snapshot.py)，再等待主机收到该镜头的新画面，最长 1 秒。每臂按 J1/2、J3/4、J5/6、J7 逐组选择距图像主机接收时间最近的反馈。任一组在前后 150 ms 内都没有有效帧、相机关闭或取帧超时则返回 503，释放两个监听连接。快照不申请控制锁或发送关节指令。
 
 服务仅在内存中生成 `vla-{camera}-YYYYMMDD-HHMMSS-ffffff.zip`，文件名使用主机本地时间。图像按镜头命名为 `wrist.jpg`、`gemini.jpg` 或 `depth.jpg`，深度包还附带无损 16 位毫米图 `depth.png`。`joints.json` 含图像主机时间 `received_ns`、相机设备时间 `device_ns`、双臂角度及原始 CAN 帧。`joints.csv` 每关节一行，记录度、弧度、CAN 时间及相对图像的接收时间差，正值表示 CAN 帧接收更晚。匹配不依赖设备时钟，未进行硬件同步或关节插值。
 
 ### 夹爪触发与执行
 
-[双臂循环](../../src/vla_datacenter/runtime/motion.py) 每轮发送关节目标前调用 `check_before_send()` 检查连接、左爪线程和采样间隔。发送后调用 `GripperPair.step()` 读取右爪与左爪快照，不等待串口运动完成。右爪反馈帧龄和夹爪采样间隔上限均为 100 ms。时间倒退或同一时间戳下数据变化会报错。重复帧不触发操作，也不刷新动作有效期。
+[双臂循环](../../src/vla_datacenter/runtime/motion/shadow.py) 每轮发送关节目标前调用 `check_before_send()` 检查连接、左爪线程和采样间隔。发送后调用 `GripperPair.step()` 读取右爪与左爪快照，不等待串口运动完成。右爪反馈帧龄和夹爪采样间隔上限均为 100 ms。时间倒退或同一时间戳下数据变化会报错。重复帧不触发操作，也不刷新动作有效期。
 
 1. **启动。** `follow` 在首次启动、重连、回 HOME 后恢复时清空上次意图。双臂保持起始目标，前 5 秒只采样夹爪。之后每个新的右爪反馈触发回弹指令（2080 为 63.985°、0.3 N）。右爪实测进入 56.49° ± 1° 时请求张开左爪。左爪已到达张开目标且新的右爪反馈仍在回弹区，才置 `ready`。期间按压不会被记为下一次抓取。
 2. **按压。** 右爪角度 ≤ 19.5° 选择抓取并取消松开计时。首次切到抓取调用一次 `grip()`，目标为当前标定全闭点减 100 格，限矩保持 20%。持续按压或在等待卸力期间重新按下，已下发的抓取目标保持不变。
 3. **松开计时。** 按下后首次收到 ≥ 24.26° 的新鲜反馈时，记录 `time.monotonic()` 并清除尚未执行的抓取。两阈值之间延续手柄状态，正在进行的计时继续。等待期间左爪保持已有目标并继续采样，双臂继续跟随。每次收到新鲜反馈才检查经过时间，严格超过 `trigger.release_delay_s` 才允许卸力并张开。恰好 1 秒仍等待。启动、重连、回 HOME 和人工停止均不额外等待这 1 秒。
 4. **张开。** 左爪已使能时先 `disable()` 并回读，等待 `load ≤ 50`。每次启动工作线程后的首次张开先 `initialize()` 对齐限矩、加速度和速度上限。张开只调用 `move(1.0)`，目标为当前的 `target_open_count`。运动期间若连续 3 帧 `load > 300`，驱动失能，工作线程报告失败。运行层从开始卸力起计时，张开超时上限为 12 秒。正式跟随期间双臂继续跟随，已下发的张开动作执行完后才处理最新有效意图。
-5. **退出。** 正常停止时取消未执行的意图。`MotionPair._drain_grippers()` 在已下发的张开动作返回前维持双臂目标，再给已接管的左爪卸力并关闭连接。影子模式发生反馈异常或断连时按 `release=False` 关闭，不把异常当作松手指令。关闭串口本身不改变扭矩状态，无法据此判断夹爪已松开或仍能保持物体。
+5. **退出。** 正常停止时取消未执行的意图。`ShadowController._drain_grippers()` 在已下发的张开动作返回前维持双臂目标，再给已接管的左爪卸力并关闭连接。影子模式发生反馈异常或断连时按 `release=False` 关闭，不把异常当作松手指令。关闭串口本身不改变扭矩状态，无法据此判断夹爪已松开或仍能保持物体。
 
 工作线程只保存最新意图，有效期从右爪采样时算起 100 ms。相同意图只更新有效期。常规采样轮次之间等待 20 ms，动作变化可提前唤醒。`_read()` 检查型号 2825、ID、故障和待执行指令。托管时还检查位置模式、供电、零点偏移和舵机限位是否覆盖标定区间。接管后检查运行限矩和使能位。温度只读。**这套主从控制流程尚未经过真机联调。**
 
@@ -467,29 +476,29 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 跟随中提交 `return_home` 须额外传 `resume_shadow: true`，独立回位省略该字段。请求与影子状态不匹配、正在录制或保存、影子启停中或已有回位任务均返回 409。跟随中回位还须确认当前线程存活、双锁归本服务、两侧七轴速度反馈均在 ±0.02 rad/s 以内。受理后 `state=homing`、`shadow.state=on`、`shadow.busy=true`。
 
-独立回位时，`ArmManager.require_ready(standalone_home=True)` 允许起点进入驱动限位内侧的 2° 余量区。途经点与 HOME 始终按工作限位检查。若接管时的静止实测角处于余量区，`MotionPair` 仅对原位持位和首段单调插值使用驱动原始限位。即使剩余角度不足 0.1°，该段也须执行，实测重新进入工作区并满足到位要求后才能继续。后续各段和影子内回位使用原有 2° 余量。
+独立回位时，`ArmManager.require_ready(standalone_home=True)` 允许起点进入驱动限位内侧的 2° 余量区。途经点与 HOME 始终按工作限位检查。若接管时的静止实测角处于余量区，`HomeController` 仅对原位持位和首段单调插值使用驱动原始限位。即使剩余角度不足 0.1°，该段也须执行，实测重新进入工作区并满足到位要求后才能继续。后续各段和影子内回位使用原有 2° 余量。
 
 两种回位都沿原关节轨迹执行，不增加抬升段。回程中不发左爪位置或右爪回弹指令。需要卸力时须确认成功才能继续。
 
 - 独立回位仅对托管左爪打开串口并调用 `disable()`，回位结束后关闭。未配置夹爪或处于 `observe` 时跳过。
 - 影子内回位保留双锁及连接，先暂停跟随并持位等待已下发的张开动作完成，再给已接管的左爪卸力。沿用双臂目标及右臂重力补偿，用 1 秒逐步恢复持位刚度。
-- 双臂到位并静止、各轴距 HOME 不超过 3° 后，`MotionPair._open_at_home()` 在 50 Hz 持位循环中调用 `HomeGripper.step()`，让左爪线程执行首次张开流程，到位后卸力。期间检查控制锁、停止请求、双臂位置及周期。任一步失败均终止后续动作。
+- 双臂到位并静止、各轴距 HOME 不超过 3° 后，`HomeController._open_at_home()` 在 50 Hz 持位循环中调用 `HomeGripper.step()`，让左爪线程执行首次张开流程，到位后卸力。期间检查控制锁、停止请求、双臂位置及周期。任一步失败均终止后续动作。
 - 恢复影子时复核双臂静止、位置和对位，重新确认两侧的状态反馈。状态回到 `starting`，重新执行 5 秒观察、右爪回弹确认和左爪张开流程。
 
-[MotionPair.reserve()](../../src/vla_datacenter/runtime/motion.py) 在受理独立回 HOME 或影子启动请求前取得双臂控制锁，按上述流程排查一次旧控制程序。运动线程沿用同一组锁，每侧仅连接一次。核对固件、反馈、驱动状态与静止条件后才能接管。双臂任务读取左臂反馈以及左臂初始化持位时，传入 `allow_unreached_j=True` 允许 MOVE_J 上报未到位。程序保持 SDK 自动切换关闭，逐轴发送 MIT 目标前复核双锁及反馈时效。跟随中回位与录制沿用影子模式的控制会话，启动录制仍核对任务归属、设备反馈和画面时效，不重新加锁或扫描进程。
+[MotionPair.reserve()](../../src/vla_datacenter/runtime/motion/pair.py) 在受理独立回 HOME 或影子启动请求前取得双臂控制锁，按上述流程排查一次旧控制程序。运动线程沿用同一组锁，每侧仅连接一次。核对固件、反馈、驱动状态与静止条件后才能接管。双臂任务读取左臂反馈以及左臂初始化持位时，传入 `allow_unreached_j=True` 允许 MOVE_J 上报未到位。程序保持 SDK 自动切换关闭，逐轴发送 MIT 目标前复核双锁及反馈时效。跟随中回位与录制沿用影子模式的控制会话，启动录制仍核对任务归属、设备反馈和画面时效，不重新加锁或扫描进程。
 
-`_establish()` 在首轮发送前开始计时，确认窗口为 150 ms。首轮双臂目标都发完后记录时间，每次检查要求两侧最新状态帧均晚于该时间，左臂反馈 `MOVE_J` 或 `MOVE_MIT`，右臂反馈 `MOVE_MIT`。超时提示取自最近一次检查，不补发指令或补读状态。服务日志附加首轮耗时和左右状态帧相对首轮结束的时间差。任一侧时间差小于或等于零，即使模式符合要求也不能确认。
+`MotionControl.establish()` 在首轮发送前开始计时，确认窗口为 150 ms。首轮双臂目标都发完后记录时间，每次检查要求两侧最新状态帧均晚于该时间，左臂反馈 `MOVE_J` 或 `MOVE_MIT`，右臂反馈 `MOVE_MIT`。超时提示取自最近一次检查，不补发指令或补读状态。服务日志附加首轮耗时和左右状态帧相对首轮结束的时间差。任一侧时间差小于或等于零，即使模式符合要求也不能确认。
 
 回位每 20 ms 以双臂最大关节距离规划同一进度，首尾按三次速度曲线加减速。规划峰值 15°/s，加速度上限 1 rad/s²。距目标 3° 内跳过途经点，0.1° 内免发移动目标。各段均等待到位，超时中止。影子启动要求主从差不超过 3°，右臂用 [重力模型](../../src/vla_datacenter/drivers/arm/gravity.py) 渐入 2 秒，再用 3 秒降低刚度。模型基于 2080 右臂安装、旋转 180° 的底座、夹爪及 TCP 处 0.30 kg 附加载荷。运行时只依赖 NumPy。没有碰撞检测或工作区地图。
 
 ### 相机与录制
 
-`serve` 在加载 OpenCV 前将 `OPENCV_FOR_THREADS_NUM` 默认设为 1，保留已有环境设置，减少预览线程与运动线程争用 CPU。[CameraHub](../../src/vla_datacenter/runtime/cameras.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
+`serve` 在加载 OpenCV 前将 `OPENCV_FOR_THREADS_NUM` 默认设为 1，保留已有环境设置，减少预览线程与运动线程争用 CPU。[CameraHub](../../src/vla_datacenter/runtime/camera/hub.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
 
 X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
 
 `MotionManager` 通过 `MotionSink` 协议向 `CollectionManager` 通知运动开始、采样和中断。每个跟随周期只传入关节快照的读取函数和当前夹爪样本。仅在录制中，`CollectionManager.on_sample()` 才读取关节快照和三路相机帧并提交写入队列。结束录制后，运动线程可以继续跟随。
 
-[Recording](../../src/vla_datacenter/runtime/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、arm_timestamps、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。
+[Recording](../../src/vla_datacenter/runtime/collection/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、arm_timestamps、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。
 
 `arm_timestamps.left` 和 `arm_timestamps.right` 分别保存与该侧关节角同一份反馈中的原始 Unix 秒时间戳。`status_time` 对应控制器状态帧，`angle_times` 依次对应 J1/2、J3/4、J5/6、J7 四组关节角反馈帧。`time_ns` 仍为提交样本时的主机 Unix 纳秒时间。

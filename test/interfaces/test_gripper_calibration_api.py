@@ -14,7 +14,9 @@ from fastapi.testclient import TestClient
 from vla_datacenter.api.app import create_app
 from vla_datacenter.drivers.gripper.base import ServoState
 from vla_datacenter.drivers.gripper.st3215gripper import SpeedCalibration
-from vla_datacenter.runtime import Runtime, gripper_calibration, joints
+from vla_datacenter.runtime import Runtime
+from vla_datacenter.runtime.arm import feedback as joints
+from vla_datacenter.runtime.gripper import calibration as gripper_calibration
 from vla_datacenter.runtime.resources import Conflict
 
 URL = "/api/gripper/calibration"

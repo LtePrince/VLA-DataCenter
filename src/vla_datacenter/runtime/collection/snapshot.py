@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from vla_datacenter.drivers.arm.snapshot import AngleGroup, angle_capture
 from vla_datacenter.inputs.cameras.gemini import depth_preview
 from vla_datacenter.runtime.arm import ArmManager
-from vla_datacenter.runtime.cameras import CAMERA_SOURCE, CameraManager, camera_stream
+from vla_datacenter.runtime.camera import CAMERA_SOURCE, CameraManager, camera_stream
 from vla_datacenter.types.frames import CameraFrame
 
 SnapshotCamera = Literal["wrist", "gemini", "depth"]

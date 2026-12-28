@@ -13,9 +13,15 @@ from vla_datacenter.api.dependencies import get_arm_manager
 from vla_datacenter.configs import ArmConfig
 from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
 from vla_datacenter.drivers.arm.parameters import ParameterUnavailable
-from vla_datacenter.runtime import arm, joints, parameters, resources
-from vla_datacenter.runtime.arm import ArmInitialization, ArmManager
-from vla_datacenter.runtime.arm_mode import ModeChange
+from vla_datacenter.runtime import resources
+from vla_datacenter.runtime.arm import (
+    ArmInitialization,
+    ArmManager,
+    ModeChange,
+    endpoint,
+    parameters,
+)
+from vla_datacenter.runtime.arm import feedback as joints
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 
 
@@ -31,7 +37,7 @@ def manager(monkeypatch, tmp_path):
 
 def test_endpoints_create_independent_drivers_on_demand(manager, monkeypatch):
     factory = Mock(side_effect=[Mock(), Mock(), Mock()])
-    monkeypatch.setattr(arm, "create_arm", factory)
+    monkeypatch.setattr(endpoint, "create_arm", factory)
     arms = ArmManager(manager)
     assert arms.configs is manager.configs
     assert arms.left.side == "left" and arms.left.config is manager.configs["left"]
@@ -68,8 +74,8 @@ def test_feedback_and_parameters_use_resource_config(manager, monkeypatch):
 def test_manual_calls_share_motion_exclusion(manager, monkeypatch):
     arms = ArmManager(manager)
     check, hold = Mock(), Mock()
-    monkeypatch.setattr(arm, "check_control", check)
-    monkeypatch.setattr(arm, "hold_current", hold)
+    monkeypatch.setattr(endpoint, "check_control", check)
+    monkeypatch.setattr(endpoint, "hold_current", hold)
     task = Mock()
     manager.claim_motion(task)
     with pytest.raises(Conflict):

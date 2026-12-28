@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from vla_datacenter.runtime.grippers import create_gripper_pair
+from vla_datacenter.runtime.gripper.pair import create_gripper_pair
 
 from .test_gripper_2080 import _GRIP, _GRIP_GOAL, _until
 from .test_gripper_2080 import station as station

@@ -5,7 +5,6 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vla_datacenter.api.dependencies import (
-    ArmDep,
     CameraDep,
     CollectionDep,
     MotionDep,
@@ -13,9 +12,9 @@ from vla_datacenter.api.dependencies import (
 )
 from vla_datacenter.api.validation import NO_STORE, validate, validate_post
 from vla_datacenter.drivers.arm.control import ArmBusy
-from vla_datacenter.runtime.cameras import CAMERA_SOURCE
+from vla_datacenter.runtime.camera import CAMERA_SOURCE
+from vla_datacenter.runtime.collection import SnapshotCamera
 from vla_datacenter.runtime.resources import Conflict
-from vla_datacenter.runtime.snapshot import SnapshotCamera, capture_snapshot
 from vla_datacenter.runtime.status import collection_status
 from vla_datacenter.types.data import ProductTag
 
@@ -141,12 +140,12 @@ def preview(
     responses={200: {"content": {"application/zip": {}}}},
 )
 def snapshot(
-    camera: SnapshotCamera, request: Request, cameras: CameraDep, arms: ArmDep
+    camera: SnapshotCamera, request: Request, collection: CollectionDep
 ) -> Response:
     """腕部使用完整右侧鱼眼图。只被动监听 CAN，不开启设备或录制会话。"""
     validate(request)
     try:
-        name, archive = capture_snapshot(camera, cameras, arms)
+        name, archive = collection.snapshot(camera)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc), headers=NO_STORE) from exc
     except (ImportError, ValueError, OSError) as exc:
