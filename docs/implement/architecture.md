@@ -398,7 +398,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
-| GET | `/state` | 读取 session、state、错误、shadow、preview、control、sdk_auto_motion_mode。ep 为当前已写样本数，ep_saved 为本进程上次保存数，ep_time 为秒 |
+| GET | `/state` | 读取 session、product、state、错误、shadow、preview、control、sdk_auto_motion_mode。ep 为当前已写样本数，ep_saved 为本进程上次保存数，ep_time 为秒 |
 | GET | `/home` | 读取 current、内置 versions 和 revision |
 | POST | `/home` | 校验 home_deg、via_deg、revision、confirmed，原子替换独立文件并备份旧版 |
 | POST | `/actions/{action}` | 只接受 preview_on、preview_off、return_home、shadow_on、shadow_off、start、stop |
@@ -408,6 +408,10 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 顶层布尔字段 `sdk_auto_motion_mode` 只读，取自 `MotionPair.SDK_AUTO_MOTION_MODE`，当前为 `false`。状态查询无需连接设备。左右臂建立连接时使用同一配置，驱动分别关闭 SDK 自动切换、回读校验并拦截模式请求帧。任一侧关闭失败时终止启动。
 
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
+
+仅 `POST /api/collection/actions/start` 可附带商品标签，例如 `{"session":null,"confirmed":false,"product":{"id":"P001","name":"午餐肉"}}`。商品清单由前端维护。`product` 仅接受 `id`、`name` 两个字符串，编号由 1 至 64 位英文字母、数字、下划线或连字符组成，名称为 1 至 80 个字符，不能含控制字符或首尾空白。无标签时省略该字段。显式传入 `null` 返回 422，其他动作携带商品对象返回 409。
+
+每个 `Recording` 在创建时保存商品快照，写入 `manifest.json` 顶层的 `product`。完整保存及中断时都保留该字段，无标签会话沿用原清单格式。`GET /api/collection/state` 在录制和保存期间返回同一标签，无会话或无标签时 `product` 为 `null`。商品名称不参与文件命名，`samples.jsonl` 行结构保持不变。
 
 `shadow.gripper_open_on_start` 指示是否自动张开左爪。启动期间也允许确认 `shadow_off`，录制和回位期间仍拒绝。运动线程复用录制快照发布 `shadow.follower_grip`，字段为 `width_mm`、`load`、`torque_limit` 和 `phase`。阶段值为 `opening`、`following`、`tightening` 或 `holding`。回位、停止、无有效采样或采样超过 100 ms 时返回 null。状态查询不触发硬件读取。
 

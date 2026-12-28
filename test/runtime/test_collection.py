@@ -24,6 +24,7 @@ from vla_datacenter.drivers.arm.feedback import (
 from vla_datacenter.drivers.arm.gravity import Gravity
 from vla_datacenter.drivers.arm.home import CAMDOWN
 from vla_datacenter.runtime import Runtime, joints, motion_manager, resources
+from vla_datacenter.runtime.recording import Recording
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
 URL = "/api/collection/"
@@ -701,6 +702,7 @@ def test_complete_recording(rig, monkeypatch):
     assert client.get(URL + "cameras/depth").content == b"depth"
     assert action(client, "start", False) == 202
     state = until(client, lambda s: s["ep"] >= 3)
+    assert state["product"] is None
     sid = state["session"]
     revision = client.get(URL + "home").json()["revision"]
     assert action(client, "return_home", session=sid, revision=revision) == 409
@@ -720,6 +722,7 @@ def test_complete_recording(rig, monkeypatch):
     root = folder / sid
     manifest = json.loads((root / "manifest.json").read_text())
     assert manifest["status"] == "complete"
+    assert "product" not in manifest
     rows = [json.loads(r) for r in (root / "samples.jsonl").read_text().splitlines()]
     assert len(rows) == manifest["samples"] == state["ep_saved"]
     row = rows[-1]
@@ -735,12 +738,73 @@ def test_complete_recording(rig, monkeypatch):
     check.assert_called_once()
 
 
+def test_product_belongs_to_one_recording_through_save(rig, monkeypatch):
+    client, _, _, folder = rig
+    product = {"id": "P001", "name": "午餐肉"}
+    other = {"id": "P002", "name": "牛肉粥"}
+    saving, resume = Event(), Event()
+    manifest = Recording._manifest
+
+    def pause_save(record, status):
+        if status == "complete":
+            saving.set()
+            assert resume.wait(3)
+        manifest(record, status)
+
+    monkeypatch.setattr(Recording, "_manifest", pause_save)
+    shadow(client)
+    assert action(client, "preview_on") == 202
+    assert action(client, "start", product=product) == 202
+    state = until(client, lambda s: s["ep"] >= 1)
+    sid = state["session"]
+    path = folder / sid / "manifest.json"
+    assert state["product"] == json.loads(path.read_text())["product"] == product
+    assert action(client, "stop", session=sid, product=other) == 409
+    try:
+        assert action(client, "stop", session=sid) == 202
+        assert saving.wait(2)
+        state = client.get(URL + "state").json()
+        assert state["state"] == "stopping" and state["product"] == product
+    finally:
+        resume.set()
+    assert until(client, lambda s: s["session"] is None)["product"] is None
+    assert json.loads(path.read_text())["product"] == product
+
+    assert action(client, "start") == 202
+    next_state = until(client, lambda s: s["ep"] >= 1)
+    assert next_state["product"] is None
+    assert action(client, "stop", session=next_state["session"]) == 202
+    until(client, lambda s: s["session"] is None)
+
+
+def test_product_validation_precedes_recording(rig):
+    client, _, preview, folder = rig
+    product = {"id": "P003", "name": "汤米线"}
+    assert action(client, "preview_on", product=product) == 409
+    for bad in (
+        None,
+        "午餐肉",
+        {"id": "P001"},
+        dict(product, extra=True),
+        dict(product, id=3),
+        dict(product, id="P/003"),
+        dict(product, id="a" * 65),
+        dict(product, name=""),
+        dict(product, name=" 汤米线"),
+        dict(product, name="汤\n米线"),
+        dict(product, name="汤" * 81),
+    ):
+        assert action(client, "start", product=bad) == 422
+    assert not preview.on and not folder.exists()
+
+
 @pytest.mark.parametrize("fault", ["control", "frames"])
 def test_incomplete_recording(rig, fault):
     client, pair, preview, folder = rig
     shadow(client)
     assert action(client, "preview_on") == 202
-    assert action(client, "start") == 202
+    product = {"id": "P004", "name": "面巾纸"}
+    assert action(client, "start", product=product) == 202
     sid = until(client, lambda s: s["ep"] >= 1)["session"]
     if fault == "control":
         pair.fail.set()
@@ -751,10 +815,8 @@ def test_incomplete_recording(rig, fault):
         assert pair.steps == ["open", "prepare", "close"]
         assert state["shadow"]["state"] == "off"
     assert state["error"] and not state["ep_saved"]
-    assert (
-        json.loads((folder / sid / "manifest.json").read_text())["status"]
-        == "incomplete"
-    )
+    manifest = json.loads((folder / sid / "manifest.json").read_text())
+    assert manifest["status"] == "incomplete" and manifest["product"] == product
 
 
 def test_static_gravity_at_camdown():
@@ -1254,8 +1316,6 @@ def test_motion_failure_rejects_new_actions_before_driver_close(rig, monkeypatch
 
 
 def test_failed_writer_launch_releases_session(rig, monkeypatch):
-    from vla_datacenter.runtime.recording import Recording
-
     client, _, _, _ = rig
     shadow(client)
     assert action(client, "preview_on") == 202

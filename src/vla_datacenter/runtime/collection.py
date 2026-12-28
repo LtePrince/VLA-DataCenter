@@ -8,6 +8,7 @@ from vla_datacenter.runtime.cameras import CameraManager
 from vla_datacenter.runtime.home import get_home
 from vla_datacenter.runtime.recording import Recording, validate_frames
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
+from vla_datacenter.types.data import ProductTag
 
 
 class CollectionManager:
@@ -21,14 +22,18 @@ class CollectionManager:
         self._saved = 0
         self.error: str | None = None
 
-    def start(self, *, session: str | None = None) -> None:
+    def start(
+        self, *, session: str | None = None, product: ProductTag | None = None
+    ) -> None:
         with self._resources.command(), self._resources.lock:
             self._resources.check_session(session)
             if not self._resources.following:
                 raise Conflict("请先开启影子模式")
             self._arms.require_ready()
             validate_frames(self._cameras.frames(), time.time_ns())
-            record = Recording(get_home().model_dump(mode="json"), self._finished)
+            record = Recording(
+                get_home().model_dump(mode="json"), self._finished, product=product
+            )
             self._resources.claim_recording(record.id)
             try:
                 record.start()
@@ -80,6 +85,7 @@ class CollectionManager:
             rec = self._record
             return {
                 "session": rec.id if rec else None,
+                "product": rec.meta.get("product") if rec else None,
                 "ep": rec.count if rec else 0,
                 "ep_saved": self._saved,
                 "ep_time": round(time.monotonic() - rec.started, 2) if rec else None,

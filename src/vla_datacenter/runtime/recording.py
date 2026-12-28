@@ -14,6 +14,7 @@ from uuid import uuid4
 from vla_datacenter.configs import Side
 from vla_datacenter.configs.data import recordings_dir
 from vla_datacenter.drivers.arm import ArmSample
+from vla_datacenter.types.data import ProductTag
 from vla_datacenter.types.frames import CameraFrame
 
 _FORMATS = {"wrist": "jpeg", "gemini": "jpeg", "depth": "png"}
@@ -38,7 +39,9 @@ def _space(path: Path):
 
 
 class Recording:
-    def __init__(self, home: dict, done: Callable):
+    def __init__(
+        self, home: dict, done: Callable, *, product: ProductTag | None = None
+    ):
         self.started = time.monotonic()
         self.id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:10]
         self.path = recordings_dir() / self.id
@@ -52,6 +55,8 @@ class Recording:
             "follower": "left",
             "target_hz": 50,
         }
+        if product is not None:
+            self.meta["product"] = product.model_dump()
         self._closing = Event()
         self._submit_lock = RLock()
         self._writer = Thread(target=self._run, name="vla-writer", daemon=True)

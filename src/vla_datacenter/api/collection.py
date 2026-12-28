@@ -17,6 +17,7 @@ from vla_datacenter.runtime.cameras import CAMERA_SOURCE
 from vla_datacenter.runtime.resources import Conflict
 from vla_datacenter.runtime.snapshot import SnapshotCamera, capture_snapshot
 from vla_datacenter.runtime.status import collection_status
+from vla_datacenter.types.data import ProductTag
 
 router = APIRouter(prefix="/api/collection", tags=["数据采集"])
 Action = Literal[
@@ -34,8 +35,16 @@ class Command(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     session: str | None = Field(min_length=1, max_length=128)
     confirmed: bool
+    product: ProductTag | None = None
     revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     resume_shadow: bool = False
+
+    @field_validator("product")
+    @classmethod
+    def require_product_object(cls, value: ProductTag | None) -> ProductTag:
+        if value is None:
+            raise ValueError("未选择商品时请省略 product 字段")
+        return value
 
     @field_validator("resume_shadow")
     @classmethod
@@ -80,9 +89,11 @@ def submit(
             raise Conflict("HOME 版本参数不符合要求")
         if body.resume_shadow and action != "return_home":
             raise Conflict("只有回 HOME 可请求恢复影子模式")
+        if body.product is not None and action != "start":
+            raise Conflict("仅开始采集时可指定商品")
         match action:
             case "start":
-                collection.start(session=body.session)
+                collection.start(session=body.session, product=body.product)
             case "stop":
                 collection.stop(session=body.session, confirmed=body.confirmed)
             case "shadow_on":
