@@ -180,6 +180,25 @@ def test_both_busy_no_open_or_repeated_attempts(cameras, monkeypatch):
     assert not (wrist.opens or rgbd.opens)
 
 
+def test_snapshots_wait_for_fresh_frames_on_existing_devices(cameras):
+    hub, wrist, rgbd = cameras
+    with pytest.raises(RuntimeError, match="预览已关闭"):
+        hub.next_frame("wrist")
+    hub.start()
+    _wait(lambda: hub.status()["wrist"] and hub.status()["gemini"])
+    for camera, source in (
+        ("wrist", "wrist"),
+        ("gemini", "gemini"),
+        ("depth", "gemini"),
+    ):
+        previous = hub.frames()[source]
+        requested = time.time_ns()
+        fresh = hub.next_frame(camera)
+        assert fresh is not previous and fresh.received_ns >= requested
+        assert fresh.streams == previous.streams
+    assert wrist.opens == rgbd.opens == 1
+
+
 def test_failure_removes_stale_frame_and_releases_camera(cameras, monkeypatch):
     hub, wrist, _ = cameras
     hub.start()

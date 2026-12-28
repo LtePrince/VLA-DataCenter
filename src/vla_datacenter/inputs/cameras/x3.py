@@ -20,16 +20,21 @@ def _wrist(image, host_ns: int, device_ms: int) -> CameraFrame:
     height, width = image.shape[:2]
     if width != height * 2:
         raise RuntimeError("X3 未输出左右双鱼眼画面")
-    # UMI 的模型视角取右镜头中央 75%，保留实际裁切分辨率。
+    # 从同一帧取完整右镜头，缩略图与 UMI 录制仍取中央 75%。
+    lens = image[:, height:]
     size = round(height * 0.75)
-    y = (height - size) // 2
-    x = height + y
-    crop = image[y : y + size, x : x + size]
-    ok, jpg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    if not ok:
-        raise RuntimeError("X3 腕部画面编码失败")
-    stream = StreamFrame("wrist", "jpeg", jpg.tobytes(), device_ms * 1_000_000)
-    return CameraFrame(host_ns, (stream,))
+    start = (height - size) // 2
+    crop = lens[start : start + size, start : start + size]
+
+    def encode(name, pixels):
+        ok, jpg = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            raise RuntimeError("X3 腕部画面编码失败")
+        return StreamFrame(name, "jpeg", jpg.tobytes(), device_ms * 1_000_000)
+
+    return CameraFrame(
+        host_ns, (encode("wrist", crop),), full_view=encode("wrist-full", lens)
+    )
 
 
 class X3Camera:

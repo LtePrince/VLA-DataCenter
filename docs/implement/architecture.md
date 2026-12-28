@@ -364,13 +364,22 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | GET | `/home` | 读取 current、内置 versions 和 revision |
 | POST | `/home` | 校验 home_deg、via_deg、revision、confirmed，原子替换独立文件并备份旧版 |
 | POST | `/actions/{action}` | 只接受 preview_on、preview_off、return_home、shadow_on、shadow_off、start、stop |
-| GET | `/cameras/{camera}` | 只读已就绪的 wrist、gemini、depth。返回 multipart/x-mixed-replace，分隔符为 frame |
+| GET | `/cameras/{camera}` | 只读已就绪的 wrist、wrist-full、gemini、depth。返回 multipart/x-mixed-replace，分隔符为 frame |
+| GET | `/cameras/{camera}/snapshot` | 只接受 wrist、gemini、depth，返回包含当前镜头图像与双臂关节数据的 ZIP 附件 |
 
 顶层布尔字段 `sdk_auto_motion_mode` 只读，取自 `MotionPair.SDK_AUTO_MOTION_MODE`，当前为 `false`。状态查询无需连接设备。左右臂建立连接时使用同一配置，驱动分别关闭 SDK 自动切换、回读校验并拦截模式请求帧。任一侧关闭失败时终止启动。
 
 动作 JSON 必须含 `session` 和 `confirmed`。空闲时 session 为 null。停止采集要匹配会话 ID。回位还须携带最新 revision。回位、影子启停和停止采集要求 confirmed 为 true。202 表示受理，操作结果以状态接口为准。动作冲突返回 409，格式错误返回 422，资源不可用返回 503。服务不会自动重试动作。旧采集进程、配置、HTTP 和 UDP 通道均不参与运行。
 
 `shadow.gripper_open_on_start` 指示是否自动张开左爪。启动期间也允许确认 `shadow_off`，录制和回位期间仍拒绝。运动线程复用录制快照发布 `shadow.follower_grip`，字段为 `width_mm`、`load`、`torque_limit` 和 `phase`。阶段值为 `opening`、`following`、`tightening` 或 `holding`。回位、停止、无有效采样或采样超过 100 ms 时返回 null。状态查询不触发硬件读取。
+
+### 完整鱼眼预览与快照
+
+[X3 解码](../../src/vla_datacenter/inputs/cameras/x3.py) 在同一帧 1440 × 720 双鱼眼中取右侧镜头。`CameraFrame.streams` 保留原有中央 75% 的 540 × 540 JPEG，供缩略图和正式录制使用。`full_view` 单独保存完整 720 × 720 JPEG，供 `wrist-full` 预览和 `wrist` 快照复用。两者共享主机和相机时间戳。
+
+[快照流程](../../src/vla_datacenter/runtime/snapshot.py) 使用已有的 CameraHub，既不启动新相机也不写入录制会话。请求先按左右臂配置建立[只接收的 CAN 监听](../../src/vla_datacenter/drivers/arm/snapshot.py)，再等待主机收到该镜头的新画面，最长 1 秒。每臂按 J1/2、J3/4、J5/6、J7 逐组选择距图像主机接收时间最近的反馈。任一组在前后 150 ms 内都没有有效帧、相机关闭或取帧超时则返回 503，释放两个监听连接。快照不申请控制锁或发送关节指令。
+
+服务仅在内存中生成 `vla-{camera}-YYYYMMDD-HHMMSS-ffffff.zip`，文件名使用主机本地时间。图像按镜头命名为 `wrist.jpg`、`gemini.jpg` 或 `depth.jpg`，深度包还附带无损 16 位毫米图 `depth.png`。`joints.json` 含图像主机时间 `received_ns`、相机设备时间 `device_ns`、双臂角度及原始 CAN 帧。`joints.csv` 每关节一行，记录度、弧度、CAN 时间及相对图像的接收时间差，正值表示 CAN 帧接收更晚。匹配不依赖设备时钟，未进行硬件同步或关节插值。
 
 ### 夹爪触发与执行
 

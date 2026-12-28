@@ -89,6 +89,10 @@ curl -fsS http://127.0.0.1:8000/api/arms/right/joints
 
 在 DataPanel 的「电机状态」点击「刷新」，通过空请求 `POST /api/arms/{side}/parameters` 查询当前臂的七轴限位、速度和加速度上限、碰撞等级及末端参数。`side` 为 `left` 或 `right`。该接口会发送固定的 CAN 查询帧，不申请控制权、不改写参数、不发送运动指令。关节反馈轮询不会触发这些查询。
 
+## 相机快照
+
+在 DataPanel 开启预览后放大画面，点击「快照」即可下载包含当前镜头图像、`joints.json`、`joints.csv` 的 ZIP。腕部使用完整右侧鱼眼图，缩略图和正式录制保持原有裁切。详见[快照接口与时间戳](docs/implement/architecture.md#完整鱼眼预览与快照)。
+
 ## 初始化机械臂
 
 在 DataPanel 采集页的控制面板点击所选臂的「初始化机械臂」。先终止上位机任务并停止其他控制，确认机械臂静止且可靠支撑、运动范围内无人、硬件急停可用。操作员确认后，`POST /api/arms/{side}/initialize` 核对反馈和固件，发送关节清错指令，按需使能七轴并请求切换到 CAN 和 MOVE_MIT，按实测姿态发送 MIT 持位目标约 1 秒。

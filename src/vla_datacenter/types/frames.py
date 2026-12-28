@@ -17,6 +17,8 @@ class CameraFrame:
 
     received_ns: int
     streams: tuple[StreamFrame, ...]
+    # 仅供放大预览和手动快照，录制器仍只遍历 streams。
+    full_view: StreamFrame | None = None
 
     def __post_init__(self) -> None:
         if not self.streams:

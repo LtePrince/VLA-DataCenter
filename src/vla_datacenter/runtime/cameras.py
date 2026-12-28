@@ -4,7 +4,7 @@ import threading
 import time
 from collections.abc import Iterator
 
-from vla_datacenter.inputs.cameras import CameraFactory, CameraFrame
+from vla_datacenter.inputs.cameras import CameraFactory, CameraFrame, StreamFrame
 from vla_datacenter.inputs.cameras.gemini import GeminiCamera, depth_preview
 from vla_datacenter.inputs.cameras.ownership import camera_lease
 from vla_datacenter.inputs.cameras.x3 import X3Camera
@@ -12,7 +12,24 @@ from vla_datacenter.runtime.devices import open_devices
 from vla_datacenter.runtime.resources import ResourceManager
 
 _NAMES = {"wrist": "X3", "gemini": "Gemini"}
+CAMERA_SOURCE = {
+    "wrist": "wrist",
+    "wrist-full": "wrist",
+    "gemini": "gemini",
+    "depth": "gemini",
+}
 _MAX_AGE_S = 2.0
+
+
+def camera_stream(frame: CameraFrame, camera: str) -> StreamFrame:
+    if camera == "wrist-full":
+        if frame.full_view is None:
+            raise RuntimeError("腕部完整鱼眼画面未就绪")
+        return frame.full_view
+    for stream in frame.streams:
+        if stream.name == camera:
+            return stream
+    raise RuntimeError("相机画面不完整")
 
 
 def camera_factory() -> CameraFactory:
@@ -120,10 +137,29 @@ class CameraHub:
                 "error": "，".join(failures) or None,
             }
 
+    def next_frame(self, camera: str) -> CameraFrame:
+        """等待请求之后收到的新帧，忽略已经缓存或仍在解码的旧画面。"""
+        kind = CAMERA_SOURCE[camera]
+        after = time.time_ns()
+        with self._changed:
+
+            def available():
+                if self._stop.is_set() or kind not in self._workers:
+                    raise RuntimeError("相机预览已关闭")
+                frame = self._latest.get(kind)
+                if frame and after <= frame.received_ns <= time.time_ns():
+                    return frame
+                return None
+
+            frame = self._changed.wait_for(available, timeout=1.0)
+            if frame is None:
+                raise RuntimeError("等待相机新画面超时")
+            return frame
+
     def mjpeg(self, camera: str) -> Iterator[bytes]:
         """仅消费预览，不启动硬件。每个 HTTP 写者只取最新帧，不积压录像。"""
-        kind = "gemini" if camera == "depth" else camera
-        if kind not in _NAMES:
+        kind = CAMERA_SOURCE.get(camera)
+        if kind is None:
             raise ValueError("不支持的相机画面")
         last = None
         while True:
@@ -140,7 +176,7 @@ class CameraHub:
                 if not ready or frame is None:
                     return
             last = frame
-            stream = next(s for s in frame.streams if s.name == camera)
+            stream = camera_stream(frame, camera)
             jpg = depth_preview(stream.data) if camera == "depth" else stream.data
             header = (
                 b"--frame\r\nContent-Type: image/jpeg\r\n"
@@ -171,6 +207,9 @@ class CameraManager:
 
     def status(self) -> dict:
         return self._hub.status()
+
+    def next_frame(self, camera: str) -> CameraFrame:
+        return self._hub.next_frame(camera)
 
     def mjpeg(self, camera: str) -> Iterator[bytes]:
         return self._hub.mjpeg(camera)

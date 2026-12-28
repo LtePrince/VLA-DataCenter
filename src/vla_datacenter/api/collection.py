@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vla_datacenter.api.dependencies import (
+    ArmDep,
     CameraDep,
     CollectionDep,
     MotionDep,
@@ -12,7 +13,9 @@ from vla_datacenter.api.dependencies import (
 )
 from vla_datacenter.api.validation import NO_STORE, validate, validate_post
 from vla_datacenter.drivers.arm.control import ArmBusy
+from vla_datacenter.runtime.cameras import CAMERA_SOURCE
 from vla_datacenter.runtime.resources import Conflict
+from vla_datacenter.runtime.snapshot import SnapshotCamera, capture_snapshot
 from vla_datacenter.runtime.status import collection_status
 
 router = APIRouter(prefix="/api/collection", tags=["数据采集"])
@@ -106,13 +109,39 @@ def submit(
 
 @router.get("/cameras/{camera}", summary="查看已开启的相机预览")
 def preview(
-    camera: Literal["wrist", "gemini", "depth"], request: Request, cameras: CameraDep
+    camera: Literal["wrist", "wrist-full", "gemini", "depth"],
+    request: Request,
+    cameras: CameraDep,
 ):
     validate(request)
-    if not cameras.status()["gemini" if camera == "depth" else camera]:
+    if not cameras.status()[CAMERA_SOURCE[camera]]:
         raise HTTPException(503, "相机画面未就绪", headers=NO_STORE)
     return StreamingResponse(
         cameras.mjpeg(camera),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers=NO_STORE,
+    )
+
+
+@router.get(
+    "/cameras/{camera}/snapshot",
+    summary="下载当前镜头的新画面和双臂七轴反馈",
+    response_class=Response,
+    responses={200: {"content": {"application/zip": {}}}},
+)
+def snapshot(
+    camera: SnapshotCamera, request: Request, cameras: CameraDep, arms: ArmDep
+) -> Response:
+    """腕部使用完整右侧鱼眼图。只被动监听 CAN，不开启设备或录制会话。"""
+    validate(request)
+    try:
+        name, archive = capture_snapshot(camera, cameras, arms)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc), headers=NO_STORE) from exc
+    except (ImportError, ValueError, OSError) as exc:
+        raise HTTPException(503, "快照图片或关节数据不可用", headers=NO_STORE) from exc
+    return Response(
+        archive,
+        media_type="application/zip",
+        headers={**NO_STORE, "Content-Disposition": f'attachment; filename="{name}"'},
     )
