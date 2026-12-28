@@ -4,8 +4,8 @@
   "servo_id": 1,
   "manage_follower": true,
   "open_on_start": true,
-  "speed": 200,
-  "acceleration": 10,
+  "speed": 400,
+  "acceleration": 20,
   "trigger": {
     "press_deg": 19.5,
     "release_deg": 24.26,

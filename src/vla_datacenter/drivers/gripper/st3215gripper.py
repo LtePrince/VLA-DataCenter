@@ -22,7 +22,7 @@ class ST3215Gripper:
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
     _CALIBRATION_STILL_FRAMES = 20  # 两个方向确认端点所需的连续相同位置帧数
-    _OPEN_MARGIN = 10  # 全开目标与实测张开极限之间预留的格数
+    _OPEN_MARGIN = 100  # 全开目标与实测张开极限之间预留的格数
     _CALIBRATION_SPAN = (600, 1300)  # 2080 夹爪的有效行程
     _CALIBRATION_TIMEOUT = 30.0  # 每个方向的最长寻端时间，单位为秒
 
@@ -189,7 +189,7 @@ class ST3215Gripper:
         on_phase: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[int, int]:
-        """空爪寻端，返回实测全闭点和距张开极限 10 格的全开目标，保持失能。
+        """空爪寻端，返回实测全闭点和距张开极限 100 格的全开目标，保持失能。
 
         只更新传入的内存配置。调用前须确保整个开合行程无遮挡。
         on_phase 在开始寻找全闭、全开端点前分别收到 closing、opening。
@@ -239,7 +239,8 @@ class ST3215Gripper:
         state = self.read()
         speed = min(self._config.speed or 100, 100)
         acceleration = min(self._config.acceleration or 5, 5)
-        travel = self._CALIBRATION_SPAN[1] + self._CALIBRATION_STEP
+        # 寻端覆盖完整机械行程，并留一步用于确认止挡。
+        travel = self._CALIBRATION_SPAN[1] + self._OPEN_MARGIN + self._CALIBRATION_STEP
         low = max(0, state.low, state.position - travel)
         high = min(4095, state.high, state.position + travel)
         target = None

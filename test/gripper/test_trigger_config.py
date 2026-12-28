@@ -23,7 +23,7 @@ def test_2080_trigger_and_independent_servo_settings(settings):
     assert config.calibration.width(1921) == 0
     assert config.calibration.width(2722) == 179
     params = config.servo_config()
-    assert params == ST3215GripperConfig(1921, 2722, 200, 10, 200)
+    assert params == ST3215GripperConfig(1921, 2722, 400, 20, 200)
     params.closed_count = 1910
     assert config.servo_config().closed_count == 1921
 
@@ -82,7 +82,7 @@ def test_reject_legacy_follow_fields(settings, field):
 def test_observe_needs_no_calibration_and_rejects_control(settings):
     raw = dict(mode="observe", port=settings["port"], servo_id=1)
     config = GripperConfig.model_validate(raw)
-    assert config.servo_config() == ST3215GripperConfig(0, 4095, 200, 10, 0)
+    assert config.servo_config() == ST3215GripperConfig(0, 4095, 400, 20, 0)
     for key in ("manage_follower", "open_on_start", "master_spring", "trigger"):
         with pytest.raises(ValidationError):
             GripperConfig.model_validate({**raw, key: settings[key]})

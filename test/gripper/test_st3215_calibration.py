@@ -101,12 +101,12 @@ def assert_restored(servo):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_calibrate_finds_both_stops(rig, reverse):
     gripper, config, servo = rig
-    closed, opened = servo.lower, servo.upper - 10
+    closed, opened = servo.lower, servo.upper - 100
     if reverse:
         config.closed_count, config.open_count = config.open_count, config.closed_count
-        closed, opened = servo.upper, servo.lower + 10
+        closed, opened = servo.upper, servo.lower + 100
     expected = replace(config, closed_count=closed, open_count=opened)
-    # 重复标定从实测止挡计算，不能在上次保存的全开点上再减 10 格。
+    # 重复标定从实测止挡计算，不能从上次保存的全开点再回退 100 格。
     for _ in range(2):
         assert gripper.calibrate() == (closed, opened)
         assert config == expected
@@ -145,7 +145,7 @@ def test_calibrate_needs_twenty_identical_positions_at_each_stop(rig, flags):
         return state
 
     with patch.object(servo, "read", side_effect=feedback):
-        assert gripper.calibrate() == (servo.lower, servo.upper - 10)
+        assert gripper.calibrate() == (servo.lower, servo.upper - 100)
     assert closing == opening == 19 + 20
     assert_restored(servo)
 
@@ -159,7 +159,7 @@ def test_calibration_updates_grip_goal_and_reports_each_phase(rig):
         phases.append((phase, servo.state.position))
 
     assert config.grip_count == 1800
-    assert gripper.calibrate(on_phase=report) == (2000, 2790)
+    assert gripper.calibrate(on_phase=report) == (2000, 2700)
     assert phases == [("closing", 2200), ("opening", 2000)]
     assert config.grip_count == 1900
     with patch.object(servo, "move") as command:
@@ -186,18 +186,31 @@ def test_calibration_cancel_stops_mid_motion_and_restores(rig, phase):
     assert_restored(servo)
 
 
-@pytest.mark.parametrize("travel", [610, 1310])
-def test_calibration_accepts_effective_span_at_both_limits(rig, travel):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("travel", "span"), [(700, 600), (1400, 1300)])
+def test_calibration_accepts_effective_span_at_both_limits(rig, travel, span, reverse):
     gripper, config, servo = rig
     servo.upper = servo.lower + travel
-    assert gripper.calibrate() == (servo.lower, servo.upper - 10)
-    assert config.open_count - config.closed_count == travel - 10
+    if reverse:
+        config.closed_count, config.open_count = config.open_count, config.closed_count
+    # 从张开止挡出发，闭合和张开两个方向都要走完实测行程。
+    servo.state = replace(servo.state, position=servo.lower if reverse else servo.upper)
+    closed, opened = gripper.calibrate()
+    assert (closed, opened) == (
+        (servo.upper, servo.lower + 100)
+        if reverse
+        else (servo.lower, servo.upper - 100)
+    )
+    assert abs(config.open_count - config.closed_count) == span
     assert_restored(servo)
 
 
-@pytest.mark.parametrize("travel", [609, 1311])
-def test_calibration_rejects_invalid_span_after_open_margin(rig, travel):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("travel", [699, 1401])
+def test_calibration_rejects_invalid_span_after_open_margin(rig, travel, reverse):
     gripper, config, servo = rig
+    if reverse:
+        config.closed_count, config.open_count = config.open_count, config.closed_count
     before = replace(config)
     servo.upper = servo.lower + travel
     with pytest.raises(RuntimeError, match="标定行程"):
@@ -240,7 +253,7 @@ def test_calibrate_starting_at_closed_stop(rig):
     gripper, config, servo = rig
     servo.state = replace(servo.state, position=servo.lower, enabled=False)
     config.torque_limit = 80
-    assert gripper.calibrate() == (servo.lower, servo.upper - 10)
+    assert gripper.calibrate() == (servo.lower, servo.upper - 100)
     assert config.torque_limit == 80
     assert_restored(servo)
 

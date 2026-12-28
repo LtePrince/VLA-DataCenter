@@ -128,7 +128,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 - `observe` 允许省略标定，只读取两爪。禁止托管、启动张开、回弹和触发配置。无标定时 `servo_config()` 用 0～4095 格与零限矩构造读取参数，采样层隐藏开度。
 - `follow` 保留对外模式名，要求 `manage_follower`、`open_on_start` 均为 `true`，并提供 `calibration`、`master_spring` 和 `trigger`。角度须满足 `master_closed_deg ≤ press_deg < release_deg ≤ rest_deg − 1°`。`trigger.release_delay_s` 指定松开等待秒数，须为非负数，2080 配置和默认值均为 `1.0`。旧版 `squeeze`、`fast_follow`、`grip_on_contact`、`position_enables_torque` 和标定中的 `master_travel_offset_mm` 都会被拒绝。迁移时请按 [2080 配置](../../configs/gripper_2080.json) 更新服务实际读取的文件。
-- `GripperConfig.servo_config()` 每次构造独立配置。2080 仓库示例的全闭和全开位置为 1921 和 2722 格，顶层 `speed=200`、`acceleration=10`，`calibration.max_torque_pct=20` 转换成限矩原值 200。影子模式、重连和回 HOME 均不会调用 `calibrate()`。
+- `GripperConfig.servo_config()` 每次构造独立配置。2080 仓库示例的全闭和全开位置为 1921 和 2722 格，日常开合的速度上限 `speed=400`、加速度 `acceleration=20`，与配置默认值一致，`calibration.max_torque_pct=20` 转换成限矩原值 200。影子模式、重连和回 HOME 均不会调用 `calibrate()`。
 
 [`ST3215GripperConfig`](../../src/vla_datacenter/configs/st3215gripper.py) 保存全闭和全开的编码器位置（`closed_count`、`open_count`），以及速度上限、加速度和运行限矩的寄存器原值（`speed`、`acceleration`、`torque_limit`）。五项均由调用方提供，可在运行时更新。更新配置只改变内存中的值。
 
@@ -163,9 +163,9 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 闭合和张开共用 `_seek_endpoint()`。使能和目标回读匹配后，同一步内连续 20 帧 `position` 完全一致即确认端点。变化 1 格就从新位置重新计数，换步、失能或反馈目标不符时清零。两个方向的端点判定均不依赖 `load`、`moving` 或 `speed`。
 
 - **全闭点** 取末帧位置作为 `closed_count`，随后换向。
-- **全开点** 取末帧位置作为张开极限，沿闭合方向预留 10 格得到 `open_count`。2080 的编码器读数随张开增加，因此实测 2921 格时保存 2911 格。仅计算目标，标定结束不额外发送回退动作。重复标定使用新实测值，`move(1.0)` 直接使用已保存的全开点。
+- **全开点** 取末帧位置作为张开极限，沿闭合方向预留 100 格得到 `open_count`。2080 的编码器读数随张开增加，因此实测 2921 格时保存 2821 格。仅计算目标，标定结束不额外发送回退动作。重复标定使用新实测值，`move(1.0)` 直接使用已保存的全开点。
 
-换向前先失能。结束时驱动尝试失能并恢复先前的速度、加速度和运行限矩，成功后保持失能。只有恢复回读通过且预留 10 格后的有效行程在 600～1300 格内，才更新内存配置和当前快照的开度，并返回两个端点。失败会抛出异常，原标定保留。驱动不写配置文件或 EEPROM，是否保存由上层决定。见[自动标定离线测试](../../test/gripper/test_st3215_calibration.py)。
+换向前先失能。结束时驱动尝试失能并恢复先前的速度、加速度和运行限矩，成功后保持失能。只有恢复回读通过且预留 100 格后的有效行程在 600～1300 格内，才更新内存配置和当前快照的开度，并返回两个端点。失败会抛出异常，原标定保留。驱动不写配置文件或 EEPROM，是否保存由上层决定。见[自动标定离线测试](../../test/gripper/test_st3215_calibration.py)。
 
 `enable()` 和 `disable()` 各写一次扭矩开关，随后通过 `read()` 更新快照并确认 `enabled`。首次回读不符时，等待 3 ms 再读一次，仍不符则抛出 `RuntimeError` 并保留最后一次实测快照。读写通信失败时清空快照并向上传递异常，不重发指令。使能沿用舵机已有的目标位置和限矩，调用方需在使能前核对这两项。失能后串口保持连接。
 

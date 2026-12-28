@@ -147,8 +147,8 @@ def _until(pair, done):
     pytest.fail("未在截止时间内收到预期反馈")
 
 
-_OPEN = struct.pack("<BBHHH", 41, 10, 2722, 0, 200)
-_GRIP = struct.pack("<BBHHH", 41, 10, _GRIP_GOAL, 0, 200)
+_OPEN = struct.pack("<BBHHH", 41, 20, 2722, 0, 400)
+_GRIP = struct.pack("<BBHHH", 41, 20, _GRIP_GOAL, 0, 400)
 _DISABLE = bytes((40, 0))
 
 
@@ -160,7 +160,7 @@ def test_trigger_on_real_driver_and_protocol(station):
     assert sample["grip_requested"] is False and sample["follower_opening"] == 1
     writes = rig.port.writes
     assert bytes((48, 200, 0)) in writes
-    assert bytes((41, 10)) in writes and bytes((46, 200, 0)) in writes
+    assert bytes((41, 20)) in writes and struct.pack("<BH", 46, 400) in writes
     assert writes[-1] == _OPEN
     assert rig.sdk.move_gripper_deg.called
     rig.sdk.move_gripper_deg.assert_called_with(63.985, force=0.3)

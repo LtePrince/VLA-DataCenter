@@ -84,8 +84,8 @@ class GripperConfig(BaseModel):
     open_on_start: bool = False
     master_spring: MasterSpring | None = None
     trigger: Trigger | None = None
-    speed: int = Field(default=200, ge=1, le=32767)
-    acceleration: int = Field(default=10, ge=1, le=254)
+    speed: int = Field(default=400, ge=1, le=32767)
+    acceleration: int = Field(default=20, ge=1, le=254)
 
     @model_validator(mode="after")
     def validate_mode(self) -> Self:
