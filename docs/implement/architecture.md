@@ -28,6 +28,7 @@ src/vla_datacenter/
 │   ├── gripper.py           左夹爪标定、预览与保存接口
 │   ├── collection.py、home.py  采集命令、流和配置
 │   ├── data.py              采集记录列表、下载与删除接口
+│   ├── replay.py            左臂和左夹爪回放的启动、查询与停止
 │   └── health.py            进程健康检查
 ├── runtime/
 │   ├── core.py              Runtime 装配管理器并协调退出
@@ -35,11 +36,20 @@ src/vla_datacenter/
 │   ├── status.py            汇总采集台只读状态
 │   ├── devices.py           显式连接与逆序释放
 │   ├── arm/                 单臂访问、初始化、持位、模式切换与就绪检查
-│   ├── motion/              双臂连接与控制、影子跟随、回 HOME 与轨迹
+│   ├── motion/              统一调度影子跟随、回 HOME 与左臂回放
+│   │   ├── manager.py       运动任务、启动停止、控制锁与状态
+│   │   ├── pair.py          双臂连接与锁的管理
+│   │   ├── control.py       单臂和双臂的 MIT 控制、反馈确认与低速移动
+│   │   ├── trajectory.py    轨迹插值与 50 Hz 帧调度
+│   │   ├── home.py          回 HOME 流程
+│   │   ├── home_config.py   HOME 配置读写与版本核对
+│   │   ├── shadow.py        影子跟随流程
+│   │   ├── gravity.py       主臂重力补偿
+│   │   └── replay.py        左臂轨迹检查、首帧接近与逐帧回放
 │   ├── gripper/             标定、手柄同步、左爪执行线程与回位配合
 │   ├── camera/              相机启停、共享帧与画面流
 │   ├── collection/          快照、录制会话、样本组装与写线程
-│   └── data/                已采集会话的查询、回放、标签、下载与删除
+│   └── data/                已采集会话查询、轨迹读取、视频、标签、下载与删除
 ├── types/
 │   ├── arm.py               控制状态与采样、关节反馈、参数、快照角度组
 │   ├── nero.py              NERO 状态枚举、现场限位与控制值
@@ -96,18 +106,18 @@ with Runtime() as runtime:
 | Runtime 属性 | 职责 |
 | --- | --- |
 | [arm_manager](../../src/vla_datacenter/runtime/arm/manager.py) | 分别管理 `left` 和 `right`，按侧读取反馈、查询参数、初始化和切换模式。双臂任务使用同一组配置检查就绪条件 |
-| [gripper_manager](../../src/vla_datacenter/runtime/gripper/manager.py) | 管理左爪标定，按任务创建跟随或回位所需的夹爪对象，发布最新的左爪反馈 |
+| [gripper_manager](../../src/vla_datacenter/runtime/gripper/manager.py) | 管理左爪标定，按需创建双爪跟随、回位或左爪独立控制所需的对象，发布最新的左爪反馈 |
 | [camera_manager](../../src/vla_datacenter/runtime/camera/manager.py) | 管理预览启停，向网页和录制会话提供同一个 `CameraHub` 的帧 |
-| [motion_manager](../../src/vla_datacenter/runtime/motion/manager.py) | 管理 HOME 配置、回位和影子模式，调度唯一的双臂运动线程 |
+| [motion_manager](../../src/vla_datacenter/runtime/motion/manager.py) | 管理 HOME 配置和运动任务。影子跟随、回 HOME 与左臂回放共用运动线程入口和停止信号 |
 | [collection_manager](../../src/vla_datacenter/runtime/collection/manager.py) | 生成单次快照，启停录制，接收运动样本并配对相机帧，跟踪保存结果 |
-| [data_manager](../../src/vla_datacenter/runtime/data/manager.py) | 接收采集状态查询函数和 Storage 实例，协调会话查询、回放、标签修改、下载与删除 |
+| [data_manager](../../src/vla_datacenter/runtime/data/manager.py) | 接收采集状态查询函数和 Storage 实例，协调会话查询、轨迹读取、视频回放、标签修改、下载与删除 |
 | [resource_manager](../../src/vla_datacenter/runtime/resources.py) | 协调互斥操作，检查任务占用和 CAN 控制锁归属。跨进程锁由 [control_session](../../src/vla_datacenter/utils/control_lock.py) 管理 |
 
 HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/api/app.py) 启动时创建一个 `Runtime`，通过 lifespan 让不同请求共享该实例。[get_runtime](../../src/vla_datacenter/api/dependencies.py) 从 `request.state.runtime` 取得运行环境，路由用 `Depends` 声明所需管理器。服务退出时拒绝新操作，通知运动和录制线程结束，等待归档后释放相机。各进程的运行环境彼此独立，CLI 无法直接读取服务的线程或录制会话。
 
 ### 按操作查找代码
 
-各业务包以 `manager.py` 为入口。单臂与双臂任务共用机械臂配置，双臂运动只使用一个运动线程。要跟踪一次页面操作，可以从相应的管理器方法往下读。
+各业务包以 `manager.py` 为入口。单臂与双臂任务共用机械臂配置，任一时刻只运行一个运动线程。要跟踪一次页面操作，可以从相应的管理器方法往下读。
 
 | 操作 | 入口 | 后续调用 |
 | --- | --- | --- |
@@ -119,6 +129,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 | 预览、下载快照 | `CameraManager.set_preview()`、`mjpeg()`、`CollectionManager.snapshot()` | [CameraHub](../../src/vla_datacenter/runtime/camera/hub.py) 维护相机线程和最新帧，[preview](../../src/vla_datacenter/runtime/camera/preview.py) 输出画面流，[snapshot](../../src/vla_datacenter/runtime/collection/snapshot.py) 将新画面与双臂反馈打包 |
 | 开始、停止采集 | `CollectionManager.start()`、`stop()` | [Recording](../../src/vla_datacenter/runtime/collection/recording.py) 管理队列与写线程，[sampling](../../src/vla_datacenter/runtime/collection/sampling.py) 校验帧龄、组装样本、按路去重。[StorageWriter](../../src/vla_datacenter/utils/storage/writer.py) 创建目录并写入清单、图像和样本 |
 | 管理已采集数据 | `DataManager` 的会话操作 | [playback](../../src/vla_datacenter/runtime/data/playback.py) 生成回放时间轴。文件访问、归档和删除交给 [Storage](../../src/vla_datacenter/utils/storage/storage.py) |
+| 左臂关节回放 | `MotionManager.start_replay()`、`replay_status()`、`stop_replay()` | [回放流程](../../src/vla_datacenter/runtime/motion/replay.py) 复用 [MotionControl](../../src/vla_datacenter/runtime/motion/control.py) 和 [GripperWorker](../../src/vla_datacenter/runtime/gripper/worker.py)，只连接左臂和左夹爪 |
 
 影子模式中执行回位时，`MotionManager` 把请求交给正在跟随的线程。`HomeController` 先调用 `ShadowController.pause()`，复用原有连接、控制锁和夹爪线程。到位并处理完左爪后，复核双臂对齐，再调用 `resume()` 恢复跟随。独立回位使用同一套轨迹算法，完成后结束运动任务。
 
@@ -452,6 +463,23 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 [Storage](../../src/vla_datacenter/utils/storage/storage.py) 负责磁盘访问，通过目录描述符遍历，拒绝路径穿越、链接和特殊文件。[ZIP 流](../../src/vla_datacenter/utils/storage/archive.py) 使用 ZIP_STORED 和按需 ZIP64，保留会话目录和相对路径，不创建临时压缩包。响应完成或客户端断开时关闭迭代器，释放会话占用。
 
+## 左臂回放 API
+
+[回放路由](../../src/vla_datacenter/api/replay.py) 只接收会话编号和人工确认，目标角度与夹爪动作均从本机归档读取。三个接口均返回 `state`、`session_id`、`job_id`、`sent`、`total`、`error`，禁止缓存。
+
+| 请求 | 语义 |
+| --- | --- |
+| `GET /api/replay` | 读取当前或最近一次任务。初始状态 `idle`，编号为空，计数为零，不打开设备 |
+| `POST /api/replay/start` | 提交 `{"session_id":"20261228T090148Z-4192bc75a1","confirmed":true}`。整条记录预读成功并取得左臂锁后启动线程，返回 202 |
+| `POST /api/replay/stop` | 提交当前任务的 `job_id`，格式为 32 位小写十六进制字符串。返回 202 后继续查询至终态，旧任务编号返回 409 |
+
+任务从 `starting` 进入 `running`，手动停止时显示 `stopping`。终态为 `completed`、`stopped` 或 `failed`。`sent` 仅统计七轴指令均已发出的归档帧，不表示物理到位。启动、执行和停止过程中，`/api/collection/state` 报告 `replaying`，不能同时接管其他运动、开始录制或标定。原有相机预览保持原状。关闭页面不取消任务，服务退出会通知运动线程停止并等待清理。停止请求只对当前回放编号生效，迟到的请求不能中止后续跟随、回位或回放。
+
+1. `DataManager.load_trajectory()` 在任务期间禁止删除记录或改写清单，允许下载和独立播放视频。[轨迹读取](../../src/vla_datacenter/utils/storage/replay.py) 要求已完整保存的 50 Hz、rad 记录。按行检查 `time_ns`、清单帧数、`joints.left` 七轴有限值和跟随模式下的夹爪意图。缺帧、乱序或损坏时拒绝整条记录。
+2. [MotionManager](../../src/vla_datacenter/runtime/motion/manager.py) 使用单个左臂控制租约，通过和双臂任务相同的 `_launch()` 启动运动线程，关闭 SDK 自动模式切换。左臂沿用 CAN 下 MOVE_J 或 MOVE_MIT 的反馈规则。发出动作前按 SDK 和现场限位交集保留 2° 余量，逐帧检查相邻角度变化不超过 0.04 rad。反馈过期、失锁、控制周期超时、跟踪误差超过 5° 或夹爪故障都会中止。
+3. 建立实测位置持位后，先令空爪张开，再用 `MotionControl.move_to()` 按回 HOME 使用的限速曲线靠近首帧。正式回放逐行直接发送左臂 MIT 目标。[scheduled_frames()](../../src/vla_datacenter/runtime/motion/trajectory.py) 按单调时钟每 20 ms 调度一帧，迟到超过半个周期时重设下次发送时间。保留重复帧，既不插值也不按录像时间戳追发。
+4. `gripper.grip_requested` 为真时为 0 夹取，否则为 1 张开。`release_pending` 为真时沿用上一帧，首帧不能处于等待松开状态。`GripperManager.open_follower()` 打开左爪，`GripperWorker.set_target()` 按当前标定和限矩执行二值目标，不重放历史格数。末帧后停止下发关节目标，若夹爪刚切换动作，最多等 100 ms 确认指令发出。关闭串口、断开左臂并释放租约，不追加回位、持位或卸力命令。
+
 ## 数据采集 API
 
 [采集路由](../../src/vla_datacenter/api/collection.py) 和 [HOME 路由](../../src/vla_datacenter/api/home.py) 的前缀均为 `/api/collection`。预览动作由 `CameraManager` 处理，影子模式和 HOME 由 `MotionManager` 处理，录制启停由 `CollectionManager` 处理。状态接口通过 [collection_status](../../src/vla_datacenter/runtime/status.py) 合并各管理器的快照，页面可以一次读取当前任务和设备状态。录制中断后若机械臂又发生故障，优先显示运动错误。
@@ -541,7 +569,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
 
-`MotionManager` 通过 `MotionSink` 协议向 `CollectionManager` 通知运动开始、采样和中断。每个跟随周期只传入关节快照的读取函数和当前夹爪样本。仅在录制中，`CollectionManager.on_sample()` 才读取关节快照和三路相机帧并提交写入队列。结束录制后，运动线程可以继续跟随。
+双臂任务中，`MotionManager` 通过 `MotionSink` 协议向 `CollectionManager` 通知运动开始、采样和中断。左臂回放单独保留进度与错误，不向录制流程发送通知。每个跟随周期只传入关节快照的读取函数和当前夹爪样本。仅在录制中，`CollectionManager.on_sample()` 才读取关节快照和三路相机帧并提交写入队列。结束录制后，运动线程可以继续跟随。
 
 [Recording](../../src/vla_datacenter/runtime/collection/recording.py) 以影子控制周期为采样时机，目标 50 Hz。每个样本关联最近帧，使用主机 Unix 纳秒时间和各设备时间戳，不假定两台相机硬件同步。写线程按帧时间去重，队列上限 50，帧龄上限 500 ms，磁盘预留 1 GiB。每个会话包含 `manifest.json`、`samples.jsonl` 和 `wrist/`、`gemini/`、`depth/`。每行记录 time_ns、joints（左右七轴弧度）、arm_timestamps、gripper 和 images。只有清单状态 complete 才表示完整保存，incomplete 表示中断，recording 也可能是进程被强制退出后的残留。
 

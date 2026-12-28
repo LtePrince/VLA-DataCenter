@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from threading import Lock, RLock
 from typing import Protocol
 
-from vla_datacenter.configs import get_arms
+from vla_datacenter.configs import Side, get_arms
 from vla_datacenter.utils.control_lock import observe_control_lock
 
 _BUSY = "采集台忙，请等待当前操作完成"
@@ -34,6 +34,7 @@ class ResourceManager:
         self.closed = False
         self.calibrating = False
         self._motion: MotionOwner | None = None
+        self._motion_sides: tuple[Side, ...] = ()
         self._session: str | None = None
 
     @contextmanager
@@ -71,7 +72,7 @@ class ResourceManager:
         if self.calibrating:
             return "左夹爪正在标定"
         if self._session is not None or self._motion is not None:
-            return "请先停止采集、影子模式和回 HOME"
+            return "请先停止采集、影子模式、回 HOME 或左臂回放"
         return None
 
     def check_session(self, session: str | None, *, stopping: bool = False) -> None:
@@ -98,15 +99,19 @@ class ResourceManager:
         if self._motion is not None and not self.following:
             raise Conflict(_BUSY)
 
-    def claim_motion(self, owner: MotionOwner) -> None:
+    def claim_motion(
+        self, owner: MotionOwner, *, sides: tuple[Side, ...] = ("left", "right")
+    ) -> None:
         if self.calibrating or self._motion is not None or self._session is not None:
             raise Conflict(_BUSY)
         self._motion = owner
+        self._motion_sides = sides
 
     def release_motion(self, owner: MotionOwner) -> None:
         if self._motion is not owner:
             raise RuntimeError("运动任务与资源持有者不符")
         self._motion = None
+        self._motion_sides = ()
 
     def controls(self) -> dict:
         with self.lock:
@@ -117,7 +122,10 @@ class ResourceManager:
                 arms[side] = {
                     "held": held,
                     "pid": pid,
-                    "owned": connected and held is True and pid == os.getpid(),
+                    "owned": connected
+                    and side in self._motion_sides
+                    and held is True
+                    and pid == os.getpid(),
                 }
             return arms
 
@@ -134,6 +142,7 @@ class ResourceManager:
         if self.calibrating:
             raise Conflict("左夹爪正在标定")
         if self._motion is not None:
+            self.require_shareable()
             self.require_owned()
         else:
             self.require_free()

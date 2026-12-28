@@ -1,7 +1,9 @@
-"""双臂共用的插值计算。位置与速度均使用弧度制。"""
+"""单臂与双臂共用的轨迹计算和周期调度。位置与速度均使用弧度制。"""
 
 import math
-from collections.abc import Iterator
+import time
+from collections.abc import Iterable, Iterator
+from threading import Event
 
 PERIOD = 1 / 50
 _HOME_SPEED = math.radians(15)
@@ -39,3 +41,19 @@ def interpolate(origin: Poses, goal: Position, progress: float) -> Poses:
         side: tuple(x + (y - x) * progress for x, y in zip(q, goal, strict=True))
         for side, q in origin.items()
     }
+
+
+def scheduled_frames[T](
+    frames: Iterable[T], last_start: float, stop: Event
+) -> Iterator[T]:
+    """按 50 Hz 依次返回所有帧，首帧接在上一条运动指令之后。"""
+    deadline = last_start + PERIOD
+    for frame in frames:
+        if stop.wait(max(0, deadline - time.monotonic())):
+            return
+        # 抵消正常唤醒抖动。迟到超过半个周期时，从实际启动时刻算下一拍。
+        started = time.monotonic()
+        if started - deadline > PERIOD / 2:
+            deadline = started
+        deadline += PERIOD
+        yield frame

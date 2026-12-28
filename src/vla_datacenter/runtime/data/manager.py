@@ -17,7 +17,7 @@ from vla_datacenter.types.data import (
     RecordingList,
     RecordingManifest,
 )
-from vla_datacenter.utils.storage import Storage
+from vla_datacenter.utils.storage import ReplayFrame, Storage, read_left_trajectory
 
 _SESSION = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}")
 
@@ -51,6 +51,7 @@ class DataManager:
         self._lock = Lock()
         self._downloads: Counter[str] = Counter()
         self._mutating: set[str] = set()
+        self._replaying: set[str] = set()
 
     def disk_usage(self) -> DiskUsage:
         usage = self._storage.disk_usage()
@@ -93,6 +94,7 @@ class DataManager:
         with self._lock:
             downloading = key in self._downloads
             mutating = key in self._mutating
+            replaying = key in self._replaying
 
         size = 0
         try:
@@ -143,8 +145,8 @@ class DataManager:
             error=error,
             downloading=downloading,
             can_download=available,
-            can_delete=available and not downloading,
-            can_edit_product=available and not downloading,
+            can_delete=available and not downloading and not replaying,
+            can_edit_product=available and not downloading and not replaying,
             product=meta.product,
             config=_saved_config(raw) if detail else None,
         )
@@ -176,6 +178,8 @@ class DataManager:
             if self._mutating.intersection(ids):
                 raise Conflict("所选采集记录正在编辑或删除")
             if exclusive:
+                if self._replaying.intersection(ids):
+                    raise Conflict("正在回放左臂，不能编辑或删除这条记录")
                 if any(key in self._downloads for key in ids):
                     raise Conflict("所选采集记录正在下载，不能编辑或删除")
                 self._mutating.update(ids)
@@ -203,6 +207,23 @@ class DataManager:
                         self._downloads[key] -= 1
                         if not self._downloads[key]:
                             del self._downloads[key]
+
+    @contextmanager
+    def load_trajectory(self, session_id: str) -> Iterator[tuple[ReplayFrame, ...]]:
+        """只读占用至运动结束。允许同时查看视频或下载，不允许删除或改写清单。"""
+        _check_ids([session_id])
+        with self._lock:
+            if session_id in self._mutating or session_id in self._replaying:
+                raise Conflict("采集记录正在编辑、删除或回放")
+            self._replaying.add(session_id)
+        try:
+            if self._collection_status()["session"] == session_id:
+                raise Conflict("采集中或保存中的记录暂不可回放")
+            self._storage.validate_directory(session_id)
+            yield read_left_trajectory(self._storage, session_id)
+        finally:
+            with self._lock:
+                self._replaying.remove(session_id)
 
     @contextmanager
     def download(self, session_ids: list[str]) -> Iterator[Iterator[bytes]]:

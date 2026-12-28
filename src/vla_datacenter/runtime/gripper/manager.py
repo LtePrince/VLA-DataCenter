@@ -2,16 +2,17 @@
 
 import math
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 
-from vla_datacenter.configs.gripper import gripper_status
+from vla_datacenter.configs.gripper import gripper_status, load_gripper_config
 from vla_datacenter.drivers.arm import Arm
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 
 from .calibration import GripperCalibration
 from .home import HomeGripper, open_home_release
 from .pair import GripperPair, create_gripper_pair
+from .worker import GripperWorker, create_follower
 
 _GRIP_MAX_AGE_S = 0.1
 
@@ -34,6 +35,23 @@ class GripperManager:
         self, check: Callable[[], None]
     ) -> AbstractContextManager[HomeGripper | None]:
         return open_home_release(check)
+
+    @contextmanager
+    def open_follower(self, check: Callable[[], None]) -> Iterator[GripperWorker]:
+        """独立接管左爪。进入时只读取反馈，退出时关闭串口并保留夹持状态。"""
+        config = load_gripper_config()
+        if not config or not config.manage_follower or not config.calibration:
+            raise RuntimeError("单爪控制需要已托管且完成标定的左夹爪")
+        check()
+        follower = create_follower(config)
+        worker = GripperWorker(follower, config, check)
+        follower.open()
+        try:
+            worker.start()
+            check()
+            yield worker
+        finally:
+            worker.disconnect()
 
     def publish(self, sample: dict | None) -> None:
         # 运动线程只替换快照引用。状态查询不访问设备，不刷新采样时间。

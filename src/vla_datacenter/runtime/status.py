@@ -22,6 +22,9 @@ def collection_status(
             )
         elif motion.homing:
             state, text = "homing", "正在回 HOME"
+        elif motion.replaying:
+            state, text = "replaying", "左臂回放中"
+            error = None
         elif error:
             state, text = "error", "任务中断"
         else:

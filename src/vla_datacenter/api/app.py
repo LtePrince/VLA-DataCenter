@@ -5,7 +5,16 @@ from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
 
 from vla_datacenter import __version__
-from vla_datacenter.api import arm_mode, collection, data, gripper, health, home, joints
+from vla_datacenter.api import (
+    arm_mode,
+    collection,
+    data,
+    gripper,
+    health,
+    home,
+    joints,
+    replay,
+)
 from vla_datacenter.runtime import Runtime
 
 
@@ -31,4 +40,5 @@ def create_app(*, runtime_factory: Callable[[], Runtime] = Runtime) -> FastAPI:
     app.include_router(gripper.router)
     app.include_router(collection.router)
     app.include_router(data.router)
+    app.include_router(replay.router)
     return app

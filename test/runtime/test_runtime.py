@@ -30,6 +30,7 @@ from vla_datacenter.runtime import Runtime
 with Runtime() as runtime:
     assert runtime.arm_manager.left.side == 'left'
     assert runtime.arm_manager.right.side == 'right'
+    assert runtime.motion_manager.replay_status()['state'] == 'idle'
 unused = {'fastapi', 'uvicorn', 'can', 'pyagxarm', 'pyorbbecsdk', 'serial', 'cv2'}
 assert not unused & sys.modules.keys()
 """,
@@ -91,6 +92,10 @@ def test_lifespan_reuses_runtime_across_requests_and_replaces_it_on_restart():
         runtime.camera_manager.set_preview(True)
     with pytest.raises(Conflict, match="关闭"):
         runtime.motion_manager.start_shadow(confirmed=True)
+    with pytest.raises(Conflict, match="关闭"):
+        runtime.motion_manager.start_replay(
+            "20261228T090148Z-4192bc75a1", confirmed=True
+        )
     with pytest.raises(Conflict, match="关闭"):
         runtime.collection_manager.start()
     with pytest.raises(Conflict, match="关闭"):

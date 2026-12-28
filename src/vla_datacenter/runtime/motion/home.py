@@ -8,11 +8,10 @@ from threading import Event
 from vla_datacenter.drivers.arm import ArmNotReady
 from vla_datacenter.runtime.arm.feedback import MATCH_RAD, aligned, max_joint_distance
 from vla_datacenter.runtime.gripper import GripperManager, HomeGripper
-from vla_datacenter.types.nero import WORK_LIMITS_DEG
 
-from .control import MotionControl
+from .control import MotionControl, in_work_area
 from .shadow import ShadowController
-from .trajectory import Poses, Position, home_progress, interpolate
+from .trajectory import Position
 
 
 def _angles(values: list[float]) -> Position:
@@ -23,46 +22,10 @@ def _angles(values: list[float]) -> Position:
     return tuple(map(math.radians, values))
 
 
-def _in_work_area(poses: Poses) -> bool:
-    return all(
-        math.radians(lo) <= angle <= math.radians(hi)
-        for q in poses.values()
-        for angle, (lo, hi) in zip(q, WORK_LIMITS_DEG, strict=True)
-    )
-
-
 class HomeController:
     def __init__(self, control: MotionControl, grippers: GripperManager):
         self._control = control
         self._gripper_manager = grippers
-
-    def move_segment(self, goal: Position, stop: Event, *, retreat: bool = False):
-        origin = self._control.last_targets
-        distance = max(max_joint_distance(q, goal) for q in origin.values())
-        if not retreat and distance <= math.radians(0.1):
-            return
-        for scale in home_progress(distance):
-            start = time.monotonic()
-            self._control.drive(
-                interpolate(origin, goal, scale), stop=stop, retreat=retreat
-            )
-            self._control.pause(start)
-        deadline = time.monotonic() + 1.5
-        stable = None
-        while time.monotonic() < deadline:
-            start = time.monotonic()
-            actual = self._control.hold(stop=stop)
-            if all(
-                max_joint_distance(q, goal) <= MATCH_RAD for q in actual.values()
-            ) and (not retreat or _in_work_area(actual)):
-                if stable is None:
-                    stable = start
-                elif start - stable >= 0.16:
-                    return
-            else:
-                stable = None
-            self._control.pause(start)
-        raise ArmNotReady("未到达目标位置，停止后续轨迹")
 
     def _open_at_home(self, reset: HomeGripper, goal: Position, stop: Event):
         """仅在确认到位后张开左爪，期间持续驱动双臂持位。"""
@@ -107,7 +70,7 @@ class HomeController:
             self._control.check_home(stop)
             # 仅独立回位的原位持位和首段插值可从 2° 余量区起步。
             # 途经点和 HOME 均已校验，首段各轴从实测角单调移向工作区内。
-            retreat = not resuming and not _in_work_area(current)
+            retreat = not resuming and not in_work_area(current)
             near = all(
                 max_joint_distance(q, goal) <= MATCH_RAD for q in current.values()
             )
@@ -126,9 +89,9 @@ class HomeController:
                     retreat=retreat,
                 )
                 if not near:
-                    self.move_segment(via, stop, retreat=retreat)
+                    self._control.move_to(via, stop, retreat=retreat)
                     retreat = False
-                self.move_segment(goal, stop, retreat=retreat)
+                self._control.move_to(goal, stop, retreat=retreat)
             if reset is not None or resuming:
                 current = self._control.stationary(hold_stop=stop)
                 if any(

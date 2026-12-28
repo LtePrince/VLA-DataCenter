@@ -40,6 +40,7 @@ class Runtime:
             self.arm_manager,
             self.gripper_manager,
             self.collection_manager,
+            self.data_manager,
             pair_factory,
         )
 

@@ -1,4 +1,4 @@
-"""单次连接共用的反馈确认、双臂 MIT 控制与重力补偿。"""
+"""左臂回放和双臂任务共用的反馈确认、MIT 控制与重力补偿。"""
 
 import math
 import time
@@ -7,16 +7,28 @@ from threading import Event
 
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm import Arm, ArmNotReady, ArmSample
-from vla_datacenter.runtime.arm.feedback import max_joint_distance
+from vla_datacenter.runtime.arm.feedback import MATCH_RAD, max_joint_distance
 from vla_datacenter.runtime.arm.readiness import motion_mode_issue
-from vla_datacenter.types.nero import MARGIN_DEG
+from vla_datacenter.types.nero import MARGIN_DEG, WORK_LIMITS_DEG
 
-from .trajectory import PERIOD, Poses, Position
+from .trajectory import PERIOD, Poses, Position, home_progress, interpolate
 
 TIMEOUT = 0.15
 _TRACKING = math.radians(5)
 MARGIN = math.radians(MARGIN_DEG)
 _ZERO = (0.0,) * 7
+
+
+class MotionCancelled(ArmNotReady):
+    """本地停止请求中断发送，区别于设备故障或关闭失败。"""
+
+
+def in_work_area(poses: Poses) -> bool:
+    return all(
+        math.radians(lo) <= angle <= math.radians(hi)
+        for q in poses.values()
+        for angle, (lo, hi) in zip(q, WORK_LIMITS_DEG, strict=True)
+    )
 
 
 def _require_motion_modes(samples: dict[Side, ArmSample]) -> None:
@@ -33,12 +45,16 @@ def _gravity():
 
 
 class MotionControl:
-    """由 MotionPair 在持有双臂控制权期间调用，不另建连接或线程。"""
+    """使用任务已连接并持锁的机械臂，不另建连接或线程。"""
 
     def __init__(self, arms: Mapping[Side, Arm], verify: Callable[[], None]):
         self._arms = arms
         self.verify = verify
         self.reset()
+
+    @property
+    def _label(self) -> str:
+        return "双臂" if "right" in self._arms else "左臂"
 
     def reset(self) -> None:
         self._first: float | None = None
@@ -46,6 +62,7 @@ class MotionControl:
         self._pending: dict[Side, ArmSample] = {}
         self.confirmed = False
         self.last_targets: Poses = {}
+        self.command_starts: tuple[float, ...] = ()
         self._model = None
         self.gravity_gain = 0.0
         self._measurement: tuple[float, dict[Side, ArmSample]] | None = None
@@ -96,7 +113,7 @@ class MotionControl:
             if hold_stop is not None:
                 self.hold(stop=hold_stop)
             self.pause(tick)
-        raise ArmNotReady("等待双臂持续、完整的反馈超时")
+        raise ArmNotReady(f"等待{self._label}持续、完整的反馈超时")
 
     def _confirmation_timeout(self) -> ArmNotReady:
         # 仅解释控制周期内已经读到的反馈，超时后不再发送或补读。
@@ -116,7 +133,8 @@ class MotionControl:
                 details.append(f"{label}已确认")
             notes.append(f"{arm.channel} {mode} {delay * 1000:+.1f} ms")
         error = ArmNotReady(
-            f"双臂反馈确认超时（{TIMEOUT * 1000:.0f} ms），" + "，".join(details)
+            f"{self._label}反馈确认超时（{TIMEOUT * 1000:.0f} ms），"
+            + "，".join(details)
         )
         if notes:
             error.add_note(
@@ -158,6 +176,33 @@ class MotionControl:
             raise ArmNotReady("主臂重力补偿超出 MIT 范围")
         return load
 
+    def move_to(self, goal: Position, stop: Event, *, retreat: bool = False) -> None:
+        """从上次指令位置低速移动到公共目标，等待所有受控关节稳定。"""
+        origin = self.last_targets
+        distance = max(max_joint_distance(q, goal) for q in origin.values())
+        if not retreat and distance <= math.radians(0.1):
+            return
+        for scale in home_progress(distance):
+            start = time.monotonic()
+            self.drive(interpolate(origin, goal, scale), stop=stop, retreat=retreat)
+            self.pause(start)
+        deadline = time.monotonic() + 1.5
+        stable = None
+        while time.monotonic() < deadline:
+            start = time.monotonic()
+            actual = self.hold(stop=stop)
+            if all(
+                max_joint_distance(q, goal) <= MATCH_RAD for q in actual.values()
+            ) and (not retreat or in_work_area(actual)):
+                if stable is None:
+                    stable = start
+                elif start - stable >= 0.16:
+                    return
+            else:
+                stable = None
+            self.pause(start)
+        raise ArmNotReady("未到达目标位置，停止后续轨迹")
+
     def hold(
         self, *, stop: Event | None = None, kp: float = 10.0, kd: float = 0.8
     ) -> Poses:
@@ -189,12 +234,12 @@ class MotionControl:
 
         def check():
             if stop is not None and stop.is_set():
-                raise ArmNotReady("回 HOME 已取消")
+                raise MotionCancelled("运动已取消")
             self.verify()
             if time.monotonic() - started > TIMEOUT:
-                raise ArmNotReady("双臂控制周期超时")
+                raise ArmNotReady(f"{self._label}控制周期超时")
             if not 0 <= time.time() - oldest <= TIMEOUT:
-                raise ArmNotReady("双臂反馈过期")
+                raise ArmNotReady(f"{self._label}反馈过期")
 
         if before_send is not None:
             # 两臂测量与目标均通过后才能补读。两臂发包之间不插入串口操作。
@@ -205,22 +250,24 @@ class MotionControl:
                 raise
         left_start = time.monotonic()
         self._arms["left"].move_mit(targets["left"], check=check)
-        right_start = time.monotonic()
-        self._arms["right"].move_mit(
-            targets["right"], check=check, kp=kp, kd=kd, torque=effort
-        )
-        self.command_starts = left_start, right_start
+        if "right" in self._arms:
+            right_start = time.monotonic()
+            self._arms["right"].move_mit(
+                targets["right"], check=check, kp=kp, kd=kd, torque=effort
+            )
+            self.command_starts = left_start, right_start
+        else:
+            self.command_starts = (left_start,)
         if self._first is None:
             self._first = time.time()
             self._first_duration = time.monotonic() - started
         self.last_targets = targets
         return measured
 
-    @staticmethod
-    def pause(start: float):
+    def pause(self, start: float):
         elapsed = time.monotonic() - start
         if elapsed > TIMEOUT:
-            raise ArmNotReady("双臂控制周期超时")
+            raise ArmNotReady(f"{self._label}控制周期超时")
         time.sleep(max(0.0, PERIOD - elapsed))
 
     def establish(self, q: Poses, stop: Event | None = None, *, retreat: bool = False):

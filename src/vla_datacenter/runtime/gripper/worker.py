@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable
 from threading import Event, Thread
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from vla_datacenter.configs.gripper import GripperConfig
 from vla_datacenter.drivers.gripper.base import ServoState
@@ -14,6 +14,7 @@ from vla_datacenter.drivers.gripper.st3215gripper import (
 from vla_datacenter.types.st3215 import ServoMode
 
 _POLL = 0.02
+_REQUEST_TTL = 0.1
 _OPEN_TIMEOUT = 12.0
 _RELEASE_LOAD = 50  # 卸力后的首帧可能仍是夹持负载，等负载降至 5% 再张开。
 
@@ -72,6 +73,8 @@ class GripperWorker:
         self._opening_since: float | None = None
         self._during_move: FollowerSample | None = None
         self._applied: bool | None = None
+        self._issuing: bool | None = None
+        self._opened = False
         self._owned = False
 
     def start(self) -> None:
@@ -105,6 +108,55 @@ class GripperWorker:
         if state is not None and state is not old.state:
             self._during_move = FollowerSample(state, time.time(), None)
         return self._during_move or self._latest
+
+    def check_feedback(self) -> None:
+        """检查串口线程和反馈时效，不在运动循环内访问串口。"""
+        sample = self.sample()
+        if not 0 <= time.time() - sample.timestamp <= _REQUEST_TTL:
+            raise RuntimeError("左夹爪反馈超时")
+
+    def set_target(self, opening: Literal[0, 1]) -> bool:
+        """0 夹取，1 张开。首次张开到位后才允许夹取，返回动作是否已执行。"""
+        if type(opening) is not int or opening not in (0, 1):
+            raise ValueError("左夹爪目标只能为 0 或 1")
+        self._check()
+        self.check_feedback()
+        pressed = opening == 0
+        if pressed and not self._opened:
+            raise RuntimeError("夹持前必须先完成左夹爪张开")
+        self.request(pressed, _REQUEST_TTL)
+        applied = self.sample().applied is pressed
+        if applied and not pressed:
+            self._opened = True
+        return applied
+
+    def wait_for_target(self) -> None:
+        """只确认最后一次目标已下发，不等待行程结束或补发动作。"""
+        pressed, deadline = self._target
+        while pressed is not None:
+            self._check()
+            if self._sent(pressed):
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("未确认左夹爪目标下发")
+            time.sleep(0.002)
+
+    def _sent(self, pressed: bool) -> bool:
+        """判断意图是否已下发。张开时只等目标回读，不等行程结束。"""
+        self.check()
+        if self._issuing is None:
+            return self._applied is pressed
+        if pressed or self._issuing:
+            return False
+        # move 等到位期间仍在回读。卸力阶段不能把旧的张开目标当作新指令。
+        state = self.follower.state
+        if state is None or not state.enabled:
+            return False
+        validate_follower(state, self._config)
+        return (
+            state.goal == self._config.servo_config().target_open_count
+            and state.load <= MOVE_LOAD_LIMIT_PCT * 10
+        )
 
     def _read(self) -> ServoState:
         state = self.follower.read()
@@ -168,7 +220,9 @@ class GripperWorker:
                 if target is None or target == self._applied or not self._permitted():
                     continue
                 # 核对控制权期间手柄可能已松开，取最新意图。
-                if target != self._target[0]:
+                self._issuing = target
+                if self._stop.is_set() or target != self._target[0]:
+                    self._issuing = None
                     continue
                 if target:
                     self.follower.grip()
@@ -176,8 +230,24 @@ class GripperWorker:
                     self._read()
                 else:
                     self._open(state)
+                self._issuing = None
         except Exception as exc:
             self._error = exc
+
+    def disconnect(self) -> None:
+        """取消待发动作并关闭独占串口，让阻塞的 move 在下次回读时退出。"""
+        self._stop.set()
+        self._wake.set()
+        try:
+            # SerialLink 只等待正在进行的一次串口事务完成。
+            self.follower.close()
+        except OSError as exc:
+            raise RuntimeError(f"关闭左夹爪串口失败，{exc}") from exc
+        finally:
+            if self._thread.is_alive():
+                self._thread.join(timeout=0.1)
+            if self._thread.is_alive():
+                raise RuntimeError("左夹爪串口关闭后执行线程未退出")
 
     def stopping(self) -> bool:
         """取消尚未执行的意图，让调用方在 move 返回前继续给双臂发持位目标。"""
