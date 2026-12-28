@@ -4,8 +4,8 @@ import argparse
 import sys
 
 from vla_datacenter.configs import get_arms
-from vla_datacenter.drivers.arm import ArmBusy
 from vla_datacenter.runtime.arm import probe_left_mit
+from vla_datacenter.utils.control_lock import ArmBusy
 
 
 def main(argv: list[str] | None = None) -> int:

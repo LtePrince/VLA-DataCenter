@@ -23,6 +23,8 @@ uv run vla-datacenter serve --reload
 uv pip install --reinstall-package pyagxarm -r requirements-arm.txt
 ```
 
+[NERO 通信与控制](docs/implement/architecture.md#nero-通信与控制) 说明 SDK 控制连接、被动反馈和参数查询的区别。驱动层的七轴使能与失能可用[虚拟 CAN 测试](test/arm/test_nero_power.py)验证，服务没有新增独立的使能或失能接口。
+
 ## 左右臂配置
 
 与 `src/` 同级的 [configs/](configs/) 存放现场配置。[配置包](src/vla_datacenter/configs/) 统一读取和校验。每侧只需设置 `channel` 和 `firmware_version`，固件版本要保留引号。

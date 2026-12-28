@@ -6,9 +6,9 @@ from typing import Final
 
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm import Arm, ArmNotReady, ArmSample
-from vla_datacenter.drivers.arm.control import ControlLease, control_session
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.gripper import GripperManager
+from vla_datacenter.utils.control_lock import ControlLease, control_session
 
 from .control import MotionControl
 from .home import HomeController

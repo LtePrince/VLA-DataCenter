@@ -10,9 +10,9 @@ from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
 from vla_datacenter.configs.gripper import load_gripper_config
-from vla_datacenter.drivers.arm import control
 from vla_datacenter.runtime.devices import open_devices
 from vla_datacenter.runtime.gripper.worker import create_follower, validate_follower
+from vla_datacenter.utils import control_lock as control
 
 from .test_gripper_2080 import _CONFIG, MemoryPort
 

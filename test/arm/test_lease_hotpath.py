@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from vla_datacenter.drivers.arm.control import ArmBusy, control_lock
+from vla_datacenter.utils.control_lock import ArmBusy, control_lock
 
 CHANNEL = "sim_lease"
 

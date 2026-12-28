@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from vla_datacenter.drivers.arm import control
+from vla_datacenter.utils import control_lock as control
 
 _CHANNEL = "vla_test"
 _DEGREES = (5, -10, 15, 20, -25, 30, -35)
@@ -114,7 +114,7 @@ def virtual_sdk(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("code", [errno.ENOBUFS, errno.ENETDOWN])
 def test_sdk_cannot_hide_send_failure(virtual_sdk, monkeypatch, code):
-    from vla_datacenter.drivers.arm.nero import ArmNotReady, NeroArm
+    from vla_datacenter.drivers.arm import ArmNotReady, NeroArm
 
     _, can, virtual_bus = virtual_sdk
     attempted = []
@@ -128,7 +128,7 @@ def test_sdk_cannot_hide_send_failure(virtual_sdk, monkeypatch, code):
     arm = NeroArm(_CHANNEL, firmware="v121")
     try:
         arm.open()
-        comm = arm._robot._ctx.get_comm()
+        comm = arm._sdk._robot._ctx.get_comm()
         frame = can.Message(arbitration_id=0x4AF, is_extended_id=False)
         comm.send(frame)  # SDK 将这两类错误视为可恢复。
         comm.last_error = None  # 收到下一帧时 SDK 会清空错误。
@@ -146,6 +146,7 @@ def test_sdk_cannot_hide_send_failure(virtual_sdk, monkeypatch, code):
 )
 def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
     from vla_datacenter.drivers.arm.nero import NeroArm
+    from vla_datacenter.runtime.arm.hold import hold_current
 
     sdk, can, VirtualBus = virtual_sdk
     arm = NeroArm(_CHANNEL, firmware=profile)
@@ -154,11 +155,11 @@ def test_hold_current_nero_virtual_can(virtual_sdk, minor, profile):
         controller = pool.submit(_controller, can, peer, stop, minor, initial_mode=6)
         try:
             arm.open()
-            assert type(arm._robot).__module__.endswith(f".{profile}.driver")
+            assert type(arm._sdk._robot).__module__.endswith(f".{profile}.driver")
             assert (
                 sdk.resolve_firmware_profile(sdk.ArmModel.NERO, f"1.{minor}") == profile
             )
-            target = arm.hold_current(duration_s=0.2)
+            target = hold_current(arm, duration_s=0.2)
         finally:
             stop.set()
             arm.close()
@@ -237,6 +238,7 @@ def test_explicit_left_mit_only_sends_one_mode_request(
 )
 def test_initialize_real_sdk_virtual_can(virtual_sdk, minor, web, enabled, push, mode):
     from vla_datacenter.drivers.arm.nero import NeroArm
+    from vla_datacenter.runtime.arm.initialization import initialize
 
     _, can, virtual_bus = virtual_sdk
     arm = NeroArm(_CHANNEL, firmware="v111" if minor == 11 else "v121")
@@ -255,7 +257,7 @@ def test_initialize_real_sdk_virtual_can(virtual_sdk, minor, web, enabled, push,
         )
         try:
             arm.open(manual_mode=False)
-            arm.initialize(f"1.{minor}")
+            initialize(arm, f"1.{minor}")
         finally:
             stop.set()
             arm.close()

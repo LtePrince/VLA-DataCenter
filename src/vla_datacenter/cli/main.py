@@ -8,9 +8,10 @@ import os
 import sys
 
 from vla_datacenter import __version__
-from vla_datacenter.drivers.arm import FIRMWARE, ArmBusy
+from vla_datacenter.drivers.arm import FIRMWARE
 from vla_datacenter.runtime import Runtime
 from vla_datacenter.runtime.arm import endpoint
+from vla_datacenter.utils.control_lock import ArmBusy
 
 
 def _duration(text: str) -> float:

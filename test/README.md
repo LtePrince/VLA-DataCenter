@@ -37,6 +37,12 @@ uv run pytest -q -rs test/interfaces/test_parameter_api.py test/arm/test_paramet
 
 第四组检查手动读取的路由、按臂限频、控制锁独立性和异常恢复。模拟总线逐字节比对 16 帧与 SDK 打包的查询帧，验证参数单位、时间戳、缺帧、过期帧、超时及套接字关闭。
 
+[CAN 链路测试](utils/test_can_link.py) 检查过滤、默认只读和释放行为。[NERO 协议测试](utils/test_nero_protocol.py) 核对不同固件解析的关节角与快照一致。[七轴使能与失能测试](arm/test_nero_power.py) 在内存总线上验证两个现场 SDK 版本，每次调用只发送一帧 `0x471`，逐轴反馈由虚拟控制器独立提供。测试还覆盖控制锁丢失、断连、发送错误和重复调用。
+
+```sh
+.venv/bin/python -m pytest -q -rs test/utils/test_can_link.py test/utils/test_nero_protocol.py test/arm/test_nero_power.py
+```
+
 [运行环境测试](runtime/test_runtime.py) 验证 Runtime 实例及其生命周期。[机械臂管理器测试](arm/test_arm_manager.py) 验证左右臂的配置和访问。[夹爪管理器测试](gripper/test_gripper_manager.py) 验证配置异常、状态可见性和反馈快照时效。
 
 ```sh

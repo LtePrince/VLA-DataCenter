@@ -3,11 +3,11 @@
 import time
 from collections.abc import Callable
 
-from vla_datacenter.drivers.arm.home import HomeSnapshot
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.camera import CameraManager
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 from vla_datacenter.types.data import ProductTag
+from vla_datacenter.types.home import HomeSnapshot
 
 from .recording import Recording
 from .sampling import validate_frames

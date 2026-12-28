@@ -6,14 +6,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
-from vla_datacenter.drivers.arm.control import control_lock
-from vla_datacenter.drivers.arm.parameters import (
-    FlangeLimits,
-    JointLimits,
-    MotorParameters,
-    ParameterUnavailable,
-)
+from vla_datacenter.drivers.arm import ParameterUnavailable
 from vla_datacenter.runtime.arm import parameters
+from vla_datacenter.types.arm import FlangeLimits, JointLimits, MotorParameters
+from vla_datacenter.utils.control_lock import control_lock
 
 _PATH = "/api/arms/left/parameters"
 

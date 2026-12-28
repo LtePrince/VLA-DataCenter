@@ -24,6 +24,13 @@ def test_unconfigured_and_invalid_port_do_not_connect(station, monkeypatch):
     assert not station.port.is_open
 
 
+def test_configured_gripper_requires_a_right_arm_effector(station):
+    with pytest.raises(RuntimeError, match="右臂驱动不支持连接主夹爪"):
+        create_gripper_pair(object(), lambda: None)
+    assert not station.port.is_open
+    assert not station.port.writes
+
+
 def test_changed_configuration_blocks_start(station):
     pair = create_gripper_pair(station.sdk, lambda: None)
     config = json.loads(station.path.read_bytes())

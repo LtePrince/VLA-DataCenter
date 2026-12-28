@@ -8,14 +8,11 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from vla_datacenter.drivers.arm import parameters
-from vla_datacenter.drivers.arm.control import control_lock
-from vla_datacenter.drivers.arm.parameters import (
-    FlangeLimits,
-    JointLimits,
-    ParameterUnavailable,
-    read_parameters,
-)
+from vla_datacenter.drivers.arm import ParameterUnavailable
+from vla_datacenter.drivers.arm.nero import parameters
+from vla_datacenter.drivers.arm.nero.parameters import read_parameters
+from vla_datacenter.types.arm import FlangeLimits, JointLimits
+from vla_datacenter.utils.control_lock import control_lock
 
 
 @pytest.fixture

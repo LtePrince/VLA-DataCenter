@@ -4,9 +4,10 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.cli.main import main
-from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control
-from vla_datacenter.drivers.arm.control import control_lock
+from vla_datacenter.drivers.arm import ArmNotReady
 from vla_datacenter.runtime.arm import hold_current
+from vla_datacenter.utils import control_lock as control
+from vla_datacenter.utils.control_lock import ArmBusy, control_lock
 
 CHANNEL = "can_test"
 

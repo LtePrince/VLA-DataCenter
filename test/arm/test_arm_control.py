@@ -5,9 +5,9 @@ import os
 import pytest
 
 from vla_datacenter.cli.main import main
-from vla_datacenter.drivers.arm import ArmBusy, NeroArm
-from vla_datacenter.drivers.arm.control import control_lock
+from vla_datacenter.drivers.arm import NeroArm
 from vla_datacenter.runtime.arm import check_control
+from vla_datacenter.utils.control_lock import ArmBusy, control_lock
 
 CHANNEL = "can_test"
 

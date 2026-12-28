@@ -6,10 +6,10 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.configs import ArmConfig, get_arms, load_arms, sdk_profile_for
-from vla_datacenter.drivers.arm.control import control_lock
 from vla_datacenter.runtime import Runtime
 from vla_datacenter.runtime.arm import feedback, parameters
 from vla_datacenter.runtime.resources import Conflict
+from vla_datacenter.utils.control_lock import control_lock
 
 
 def test_2080_defaults_outside_working_directory(tmp_path, monkeypatch):

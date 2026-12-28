@@ -6,10 +6,10 @@ from collections.abc import Callable
 from threading import Event, Thread
 from typing import Protocol
 
-from vla_datacenter.drivers.arm.home import HomeAngles, HomeSnapshot
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.gripper import GripperManager
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
+from vla_datacenter.types.home import HomeAngles, HomeSnapshot
 
 from .home_config import apply_home, get_home
 from .pair import MotionPair

@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
-from vla_datacenter.drivers.arm.control import control_lock
+from vla_datacenter.utils.control_lock import control_lock
 
 
 def test_sdk_only_required_for_joint_requests(monkeypatch, tmp_path):

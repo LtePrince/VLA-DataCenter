@@ -5,8 +5,9 @@ import time
 from dataclasses import dataclass
 
 from vla_datacenter.configs import ArmConfig, Side
-from vla_datacenter.drivers.arm.control import observe_control_lock
-from vla_datacenter.drivers.arm.feedback import Feedback, read_feedback
+from vla_datacenter.drivers.arm.nero.feedback import read_feedback
+from vla_datacenter.types.arm import Feedback
+from vla_datacenter.utils.control_lock import observe_control_lock
 
 MATCH_RAD = math.radians(3)
 ALIGNMENT_HINT = "运动后跟随误差大于 3°，请回 HOME 校正"

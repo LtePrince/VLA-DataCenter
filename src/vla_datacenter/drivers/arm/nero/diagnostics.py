@@ -5,9 +5,10 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .base import ArmNotReady
-from .codec import is_standard_frame
-from .nero import NeroArm
+from vla_datacenter.utils.communication.can_link import is_standard_frame
+
+from ..base import Arm, ArmNotReady, ArmSample
+from .driver import NeroArm
 
 _MODE = bytes.fromhex("01 06 32 ad 00 00 00 00")
 _WINDOW = 0.150
@@ -66,17 +67,17 @@ class _ProbeBus:
 class NeroMITProbe(NeroArm):
     """仅供独立脚本使用，每次试验新建连接。"""
 
-    def run(self, expected_version: str, verify: Callable[[], None]) -> ModeReport:
-        robot = self._connected()
-        sender = robot._ctx.get_comm().send_bus
-        bus = _ProbeBus(sender._bus, verify)
-        sender._bus = bus
+    def run(
+        self,
+        expected_version: str,
+        verify: Callable[[], None],
+        stationary: Callable[[Arm], ArmSample],
+    ) -> ModeReport:
+        bus = self._sdk.wrap_sender(lambda inner: _ProbeBus(inner, verify))
         actual = self.verify_firmware()
         if actual != expected_version:
             raise ArmNotReady(f"实测固件 {actual} 与配置 {expected_version} 不符")
-        robot.set_auto_set_motion_mode_enabled(False)
-        if robot.get_auto_set_motion_mode_enabled() is not False:
-            raise ArmNotReady("SDK 自动模式切换未关闭")
+        self._sdk.disable_auto_mode()
 
         frames = deque(maxlen=128)
 
@@ -84,21 +85,20 @@ class NeroMITProbe(NeroArm):
             if msg.arbitration_id == 0x2A1 and msg.is_rx and is_standard_frame(msg, 8):
                 frames.append((msg.timestamp, bytes(msg.data)))
 
-        robot._ctx.register_parser_packet_fun(observe)
-        before = self._stationary_sample()
+        self._sdk.observe_frames(observe)
+        before = stationary(self)
         if before.mode_feedback != "MOVE_J":
             raise ArmNotReady(f"当前反馈 {before.mode_feedback}，跳过 J 到 MIT 测试")
         if not frames or frames[-1][1][2] != 1:
             raise ArmNotReady("请求前未观察到有效的 MOVE_J 原始状态帧")
         bus.allowed = (0x151, _MODE)
-        robot.set_motion_mode("mit")
-        self._connected()
+        self.select_mit()
         if bus.request is None:
             raise ArmNotReady("SDK 未发出 0x151")
 
         # 仅被动观察，不发送目标、不轮询请求、不自动切回。
         time.sleep(_WINDOW)
-        self._connected()
+        self._sdk.check_connection()
         verify()
         feedback = tuple(
             (round((ts - bus.sent_at) * 1000, 3), data)

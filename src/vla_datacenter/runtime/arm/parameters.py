@@ -6,7 +6,8 @@ from time import monotonic
 from typing import get_args
 
 from vla_datacenter.configs import ArmConfig, Side
-from vla_datacenter.drivers.arm.parameters import MotorParameters, read_parameters
+from vla_datacenter.drivers.arm.nero.parameters import read_parameters
+from vla_datacenter.types.arm import MotorParameters
 
 # 与 SDK 默认查询间隔一致。仅在本服务进程内协调，绝不排队补发。
 _MIN_INTERVAL = 1.0

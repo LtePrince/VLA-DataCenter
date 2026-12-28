@@ -12,13 +12,14 @@ from unittest.mock import Mock, call
 import pytest
 
 from vla_datacenter.configs import get_arms
-from vla_datacenter.drivers.arm import control, nero
+from vla_datacenter.drivers.arm.nero import sdk
 from vla_datacenter.drivers.gripper import ServoState, agx
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
 from vla_datacenter.runtime.gripper import pair as grippers
 from vla_datacenter.runtime.gripper import worker as gripper_worker
 from vla_datacenter.runtime.motion import control as motion_control
 from vla_datacenter.runtime.motion import home, shadow
+from vla_datacenter.utils import control_lock as control
 
 from ..gripper.test_gripper_2080 import _CLOSED, _CONFIG, _GRIP_GOAL, _OPEN_GOAL
 
@@ -120,7 +121,7 @@ def rig(robot, monkeypatch, tmp_path, make_motion_pair):
 
         arm.move_mit = move
     monkeypatch.setattr(
-        nero, "_create_robot", lambda channel, firmware: devices[channel]
+        sdk, "_create_robot", lambda channel, firmware: devices[channel]
     )
     path = tmp_path / "gripper.json"
     path.write_bytes(_CONFIG.read_bytes())

@@ -127,11 +127,14 @@ class FakeNero:
 
 @pytest.fixture
 def robot(monkeypatch, tmp_path):
-    from vla_datacenter.drivers.arm import control, nero
+    from vla_datacenter.drivers.arm.nero import sdk, state
+    from vla_datacenter.runtime.arm import hold
+    from vla_datacenter.utils import control_lock as control
 
     device = FakeNero()
     monkeypatch.setenv("STELLAR_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr(control, "_PROC", tmp_path)
-    monkeypatch.setattr(nero, "_create_robot", lambda *args: device)
-    monkeypatch.setattr(nero, "time", device.clock)
+    monkeypatch.setattr(sdk, "_create_robot", lambda *args: device)
+    monkeypatch.setattr(state, "time", device.clock)
+    monkeypatch.setattr(hold, "time", device.clock)
     return device

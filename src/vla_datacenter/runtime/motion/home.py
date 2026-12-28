@@ -6,9 +6,9 @@ from contextlib import ExitStack
 from threading import Event
 
 from vla_datacenter.drivers.arm import ArmNotReady
-from vla_datacenter.drivers.arm.home import LIMITS_DEG as WORK_LIMITS_DEG
 from vla_datacenter.runtime.arm.feedback import MATCH_RAD, aligned, max_joint_distance
 from vla_datacenter.runtime.gripper import GripperManager, HomeGripper
+from vla_datacenter.types.nero import WORK_LIMITS_DEG
 
 from .control import MotionControl
 from .shadow import ShadowController

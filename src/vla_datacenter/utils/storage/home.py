@@ -9,59 +9,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-from .nero import LIMITS_DEG as NERO_LIMITS_DEG
-from .nero import MARGIN_DEG
-
-LIMITS_DEG = tuple((lo + MARGIN_DEG, hi - MARGIN_DEG) for lo, hi in NERO_LIMITS_DEG)
-
-
-class HomeConflict(RuntimeError):
-    """原文件已变更或当前不允许切换。"""
-
-
-class HomeAngles(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-    home_deg: list[float] = Field(min_length=7, max_length=7)
-    via_deg: list[float] = Field(min_length=7, max_length=7)
-
-    @field_validator("home_deg", "via_deg")
-    @classmethod
-    def check_angles(cls, values: list[float]) -> list[float]:
-        for i, (angle, (low, high)) in enumerate(
-            zip(values, LIMITS_DEG, strict=True), 1
-        ):
-            if not low <= angle <= high or round(angle, 2) != angle:
-                raise ValueError(f"J{i} 应在 {low}° 到 {high}° 之间，最多两位小数")
-        return [angle or 0.0 for angle in values]  # 与 UMI 一致，-0.0 记为 0.0
-
-
-class HomePoint(HomeAngles):
-    name: str
-    label: str
-
-
-# umi/amper 的 stellar/oversea/home_versions.json，第 55–58 行。
-CAMDOWN = HomePoint(
-    name="camdown_20261202",
-    label="相机朝下 HOME",
-    home_deg=[-90.0, -63.85, 0.0, 110.23, 0.0, 0.0, 8.62],
-    via_deg=[-90.0, -72.08, 0.0, 109.45, 0.0, 0.0, 17.64],
-)
-
-
-class HomeSnapshot(BaseModel):
-    current: HomePoint
-    versions: list[HomePoint]
-    revision: str
-
-
-def _path() -> Path:
-    configured = os.getenv("VLA_HOME_FILE")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".config" / "vla-datacenter" / "home.json"
+from vla_datacenter.configs.home import CAMDOWN, home_path
+from vla_datacenter.types.home import HomeAngles, HomeConflict, HomePoint, HomeSnapshot
 
 
 def _point(angles: HomeAngles, name: str) -> HomePoint:
@@ -98,7 +47,7 @@ def _load(path: Path):
 
 
 def read_home() -> HomeSnapshot:
-    return _load(_path())[0]
+    return _load(home_path())[0]
 
 
 @contextmanager
@@ -106,7 +55,7 @@ def edit_home():
     """锁定配置目录，多个服务进程之间也能串行化，避免替换后丢锁。"""
     import fcntl
 
-    path = _path()
+    path = home_path()
     path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -149,7 +98,7 @@ def _install(path: Path, raw: bytes, *, mode=0o600, expected=None) -> None:
 
 
 def save_home(angles: HomeAngles, revision: str) -> HomeSnapshot:
-    path = _path()
+    path = home_path()
     current, data, raw, mode = _load(path)
     if current.revision != revision:
         raise HomeConflict("HOME 已变更，请刷新后重试")

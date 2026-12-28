@@ -3,9 +3,9 @@ from pydantic import Field, field_validator
 
 from vla_datacenter.api.dependencies import MotionDep
 from vla_datacenter.api.validation import NO_STORE, validate, validate_post
-from vla_datacenter.drivers.arm.home import HomeAngles, HomeConflict, HomeSnapshot
 from vla_datacenter.runtime.motion.home_config import HomeUnavailable
 from vla_datacenter.runtime.resources import Conflict
+from vla_datacenter.types.home import HomeAngles, HomeConflict, HomeSnapshot
 
 router = APIRouter(prefix="/api/collection", tags=["数据采集"])
 

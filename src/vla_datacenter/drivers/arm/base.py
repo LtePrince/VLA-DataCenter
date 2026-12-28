@@ -1,13 +1,11 @@
-"""单臂控制接口和同一轮反馈的只读快照。"""
+"""单臂控制、上电操作和末端设备的独立接口。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from vla_datacenter.configs import Side
 from vla_datacenter.drivers.base import DeviceDriver
-
-from .control import ControlLease
+from vla_datacenter.types.arm import ArmSample, ArmState
+from vla_datacenter.utils.control_lock import ControlLease
 
 if TYPE_CHECKING:
     from vla_datacenter.drivers.gripper import MasterGripper
@@ -17,17 +15,12 @@ class ArmNotReady(RuntimeError):
     """控制器或反馈不满足当前操作条件。"""
 
 
-@dataclass(frozen=True)
-class ArmSample:
-    angles: tuple[float, ...]
-    status_time: float
-    angle_times: tuple[float, ...]
-    oldest_time: float
-    mode_feedback: str
+class FeedbackUnavailable(RuntimeError):
+    """无法从指定通道取得完整、新鲜的七轴角度。"""
 
-    @property
-    def mit(self) -> bool:
-        return self.mode_feedback == "MOVE_MIT"
+
+class ParameterUnavailable(RuntimeError):
+    """无法取得任何有效的电机参数。"""
 
 
 @runtime_checkable
@@ -43,27 +36,43 @@ class Arm(DeviceDriver, Protocol):
         """借用的锁由调用方释放。manual_mode 禁止驱动自动切换运动模式。"""
         ...
 
-    def initialize(
-        self, expected_version: str, *, side: Side | None = None
-    ) -> ArmSample:
-        """按需使能并短时持位，返回最后一帧实测反馈。未指定侧别时执行严格检查。"""
-        ...
+    def verify_control(self) -> None: ...
 
     def verify_firmware(self) -> str: ...
 
+    def poll_state(self) -> ArmState | None:
+        """读取控制状态，未收到完整反馈时返回 None。"""
+        ...
+
+    def read(self) -> ArmState:
+        """读取完整控制状态，允许尚未使能。"""
+        ...
+
     def poll(self, *, allow_unreached_j: bool = False) -> ArmSample | None:
-        """反馈未到齐时返回 None。可按任务允许 MOVE_J 上报未到位。"""
+        """控制采样需要 CAN 来源和全轴使能。反馈未到齐时返回 None。"""
         ...
 
     def sample(self, *, allow_unreached_j: bool = False) -> ArmSample:
-        """要求本轮七轴反馈完整有效。"""
+        """要求本轮运动反馈完整有效。"""
         ...
+
+    def enable(self) -> None:
+        """发送一次全轴使能请求。通过 read().enabled 确认实际反馈。"""
+        ...
+
+    def disable(self) -> None:
+        """发送一次全轴失能请求。通过 read().enabled 确认实际反馈。"""
+        ...
+
+    def clear_error(self) -> None: ...
+
+    def auto_mode_enabled(self) -> bool: ...
 
     def validate_target(
         self, target: tuple[float, ...], margin: float = 0.0
     ) -> None: ...
 
-    def command(
+    def move_mit(
         self,
         target: tuple[float, ...],
         *,
@@ -75,8 +84,23 @@ class Arm(DeviceDriver, Protocol):
         """逐轴发送 MIT 目标，每轴发送前调用 check。"""
         ...
 
-    def check_control(self) -> tuple[float, ...]: ...
 
-    def hold_current(self, duration_s: float = 1.0) -> tuple[float, ...]: ...
+class InitializableArm(Arm, Protocol):
+    """仅单臂初始化需要的设备操作，接管顺序由运行层决定。"""
+
+    def prepare_initialization(self) -> None: ...
+
+    def request_feedback(self) -> bool: ...
+
+    def motor_velocities(self) -> tuple[tuple[float, float] | None, ...]:
+        """逐轴返回最近一次高速反馈的时间戳和角速度，未收到的轴为 None。"""
+        ...
+
+    def select_mit(self) -> None: ...
+
+
+@runtime_checkable
+class EffectorProvider(Protocol):
+    """允许末端设备借用已有连接，生命周期由机械臂管理。"""
 
     def create_master_gripper(self, check: Callable[[], None]) -> "MasterGripper": ...

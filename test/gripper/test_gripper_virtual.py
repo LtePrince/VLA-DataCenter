@@ -18,8 +18,8 @@ def test_right_gripper_v111_shared_virtual_can(virtual_sdk):
     with virtual_bus(channel=_CHANNEL) as peer, ExitStack() as devices:
         arm.open()
         devices.callback(arm.close)
-        assert type(arm._robot).__module__.endswith(".v111.driver")
-        assert arm._robot.get_auto_set_motion_mode_enabled() is False
+        assert type(arm._sdk._robot).__module__.endswith(".v111.driver")
+        assert arm._sdk._robot.get_auto_set_motion_mode_enabled() is False
 
         master = arm.create_master_gripper(lambda: None)
         master.open()
@@ -45,4 +45,4 @@ def test_right_gripper_v111_shared_virtual_can(virtual_sdk):
         # 角度模式使能，保持现有零点，不清错、不切换手臂运动模式。
         assert frame.data == struct.pack(">iHBB", 63985, 300, 0x05, 0)
         assert peer.recv(timeout=0.05) is None
-        assert arm._robot.get_auto_set_motion_mode_enabled() is False
+        assert arm._sdk._robot.get_auto_set_motion_mode_enabled() is False

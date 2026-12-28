@@ -9,8 +9,8 @@ from vla_datacenter.configs.gripper import (
     GripperConfig,
     load_gripper_config,
 )
-from vla_datacenter.drivers.arm import Arm
-from vla_datacenter.drivers.gripper import AgxGripper, MasterSample
+from vla_datacenter.drivers.arm import Arm, EffectorProvider
+from vla_datacenter.drivers.gripper import MasterGripper, MasterSample
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
 from vla_datacenter.runtime.devices import open_devices
 
@@ -28,6 +28,8 @@ def create_gripper_pair(
     config = load_gripper_config()
     if config is None:
         return None
+    if not isinstance(right_arm, EffectorProvider):
+        raise RuntimeError("当前右臂驱动不支持连接主夹爪")
     return GripperPair(
         right_arm.create_master_gripper(check), create_follower(config), config, check
     )
@@ -36,7 +38,7 @@ def create_gripper_pair(
 class GripperPair:
     def __init__(
         self,
-        master: AgxGripper,
+        master: MasterGripper,
         follower: ST3215Gripper,
         config: GripperConfig,
         check: Callable[[], None] | None = None,

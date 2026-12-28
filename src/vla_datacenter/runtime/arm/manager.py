@@ -1,8 +1,7 @@
 """管理左右臂和人工操作互斥，按需创建独立驱动连接。"""
 
 from vla_datacenter.configs import Side
-from vla_datacenter.drivers.arm import Arm, ArmNotReady, ArmSample
-from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
+from vla_datacenter.drivers.arm import Arm, ArmNotReady, ArmSample, FeedbackUnavailable
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 
 from . import readiness

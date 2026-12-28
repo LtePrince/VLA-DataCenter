@@ -3,9 +3,10 @@
 from dataclasses import dataclass
 
 from vla_datacenter.configs import ArmConfig, SDKProfile, Side
-from vla_datacenter.drivers.arm import Arm, create_arm
+from vla_datacenter.drivers.arm import InitializableArm, create_arm
 from vla_datacenter.runtime.devices import open_devices
 
+from . import hold
 from .feedback import JointSnapshot, read_joints
 from .parameters import ParameterSnapshot, query_parameters
 
@@ -17,7 +18,7 @@ class ArmEndpoint:
     side: Side
     config: ArmConfig
 
-    def create_driver(self) -> Arm:
+    def create_driver(self) -> InitializableArm:
         return create_arm(self.config.channel, firmware=self.config.sdk_profile)
 
     def read_joints(self) -> JointSnapshot:
@@ -36,7 +37,7 @@ class ArmEndpoint:
 def check_control(channel: str, firmware: SDKProfile) -> tuple[float, ...]:
     arm = create_arm(channel, firmware=firmware)
     with open_devices(arm):
-        return arm.check_control()
+        return hold.stationary_sample(arm).angles
 
 
 def hold_current(
@@ -44,4 +45,4 @@ def hold_current(
 ) -> tuple[float, ...]:
     arm = create_arm(channel, firmware=firmware)
     with open_devices(arm):
-        return arm.hold_current(duration_s)
+        return hold.hold_current(arm, duration_s)

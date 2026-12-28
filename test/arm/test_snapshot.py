@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.configs import ArmConfig
-from vla_datacenter.drivers.arm.feedback import FeedbackUnavailable
-from vla_datacenter.drivers.arm.snapshot import angle_capture
+from vla_datacenter.drivers.arm import FeedbackUnavailable
+from vla_datacenter.drivers.arm.nero.snapshot import angle_capture
 
 can = pytest.importorskip("can")
 _CONFIGS = {"left": ArmConfig("can_l", "1.23"), "right": ArmConfig("can_r", "1.11")}

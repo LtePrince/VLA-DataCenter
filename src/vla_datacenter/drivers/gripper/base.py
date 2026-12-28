@@ -1,5 +1,6 @@
 """夹爪通用驱动接口和各设备的状态快照。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -87,7 +88,18 @@ class Gripper[State](DeviceDriver, Protocol):
         ...
 
 
-# 兼容尚未迁移的包导出和调用方，两个角色共用同一个协议。
 MasterSample = AgxState
-MasterGripper = Gripper
 FollowerGripper = Gripper
+
+
+@runtime_checkable
+class MasterGripper(DeviceDriver, Protocol):
+    """影子模式手柄，复用机械臂连接读取反馈和设置回弹力。"""
+
+    def check(self) -> None: ...
+
+    def wait_for_update(self, previous: float, deadline: float) -> None: ...
+
+    def read(self) -> MasterSample: ...
+
+    def spring(self, angle: float, force: float, ready: Callable[[], None]) -> None: ...

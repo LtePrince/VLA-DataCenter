@@ -4,9 +4,9 @@ from vla_datacenter.api.dependencies import ArmDep
 from vla_datacenter.api.validation import NO_STORE, validate_post
 from vla_datacenter.configs import Side
 from vla_datacenter.drivers.arm.base import ArmNotReady
-from vla_datacenter.drivers.arm.control import ArmBusy
 from vla_datacenter.runtime.arm import ArmInitialization, ModeChange
 from vla_datacenter.runtime.resources import Conflict
+from vla_datacenter.utils.control_lock import ArmBusy
 
 router = APIRouter(tags=["人工控制"])
 

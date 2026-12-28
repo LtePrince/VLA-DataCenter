@@ -8,11 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vla_datacenter.configs import get_arms
 from vla_datacenter.drivers.arm.base import ArmNotReady
-from vla_datacenter.drivers.arm.control import control_session
-from vla_datacenter.drivers.arm.mit_probe import ModeReport, NeroMITProbe
-from vla_datacenter.drivers.arm.mode import send_mode
+from vla_datacenter.drivers.arm.nero.diagnostics import ModeReport, NeroMITProbe
+from vla_datacenter.drivers.arm.nero.mode import send_mode
+from vla_datacenter.utils.control_lock import control_session
 
 from .endpoint import ArmEndpoint
+from .hold import stationary_sample
 from .readiness import mode_issue
 
 Source = Literal["CAN_CTRL", "ETHERNET_CONTROL_MODE"]
@@ -93,6 +94,6 @@ def probe_left_mit() -> ModeReport:
         arm = NeroMITProbe(config.channel, firmware=config.sdk_profile)
         try:
             arm.open(lease=lease, manual_mode=False)
-            return arm.run(config.firmware_version, lease.verify)
+            return arm.run(config.firmware_version, lease.verify, stationary_sample)
         finally:
             arm.close()

@@ -6,11 +6,13 @@ from types import SimpleNamespace
 import pytest
 
 from vla_datacenter.configs import ArmConfig
-from vla_datacenter.drivers.arm import ArmNotReady, control, feedback, mode
+from vla_datacenter.drivers.arm import ArmNotReady
+from vla_datacenter.drivers.arm.nero import feedback, mode
 from vla_datacenter.runtime import resources
 from vla_datacenter.runtime.arm import ArmManager, ModeChange, readiness
 from vla_datacenter.runtime.arm import feedback as joints
 from vla_datacenter.runtime.arm import mode as arm_mode
+from vla_datacenter.utils import control_lock as control
 
 _MODES = {
     "can-j": ("CAN_CTRL", "MOVE_J", 1, 1),

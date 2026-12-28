@@ -121,7 +121,7 @@ def station(monkeypatch, tmp_path):
         return SimpleNamespace(msg=msg, timestamp=time.time())
 
     sdk.get_gripper_status.side_effect = frame
-    sdk.create_master_gripper.side_effect = lambda check: AgxGripper(sdk, check)
+    sdk.create_master_gripper = Mock(side_effect=lambda check: AgxGripper(sdk, check))
     rig = SimpleNamespace(
         path=path, msg=msg, sdk=sdk, port=port, pair=None, clock=clock
     )

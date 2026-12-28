@@ -5,7 +5,9 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.configs import ArmConfig
-from vla_datacenter.drivers.arm import ArmNotReady, mode
+from vla_datacenter.drivers.arm import ArmNotReady
+from vla_datacenter.drivers.arm.nero import mode
+from vla_datacenter.utils.protocol import nero_protocol
 
 
 @pytest.fixture
@@ -133,7 +135,7 @@ def test_final_verification_can_veto(line):
 
 
 def test_refuse_unexpected_sdk_encoding(line, monkeypatch):
-    parser = mode.create_parser("v121")
+    parser = nero_protocol.create_parser("v121")
     pack = parser.pack
 
     def incorrect(message):
@@ -143,7 +145,7 @@ def test_refuse_unexpected_sdk_encoding(line, monkeypatch):
         return frame
 
     monkeypatch.setattr(parser, "pack", incorrect)
-    monkeypatch.setattr(mode, "create_parser", lambda _: parser)
+    monkeypatch.setattr(nero_protocol, "create_parser", lambda _: parser)
     with pytest.raises(ArmNotReady, match="编码异常"):
         _send(line)
     line.factory_open.assert_not_called()

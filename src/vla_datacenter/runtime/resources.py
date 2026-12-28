@@ -7,7 +7,7 @@ from threading import Lock, RLock
 from typing import Protocol
 
 from vla_datacenter.configs import get_arms
-from vla_datacenter.drivers.arm.control import observe_control_lock
+from vla_datacenter.utils.control_lock import observe_control_lock
 
 _BUSY = "采集台忙，请等待当前操作完成"
 

@@ -8,8 +8,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
-from vla_datacenter.drivers.arm import home as store
+from vla_datacenter.configs.home import CAMDOWN
 from vla_datacenter.runtime import resources
+from vla_datacenter.types.nero import WORK_LIMITS_DEG
+from vla_datacenter.utils.storage import home as store
 
 URL = "/api/collection/home"
 
@@ -117,7 +119,7 @@ def test_strict_update(panel, patch):
 @pytest.mark.parametrize("field", ["home_deg", "via_deg"])
 def test_limits(panel, field):
     client, _, body = panel
-    for j, (lo, hi) in enumerate(store.LIMITS_DEG):
+    for j, (lo, hi) in enumerate(WORK_LIMITS_DEG):
         for value in (lo - 0.01, hi + 0.01):
             values = [0] * 7
             values[j] = value
@@ -198,7 +200,7 @@ def test_no_file_starts_with_builtin_and_never_uses_legacy(
     path.unlink()
     path.parent.rmdir()
     config = client.get(URL).json()
-    assert config["current"] == store.CAMDOWN.model_dump()
+    assert config["current"] == CAMDOWN.model_dump()
     assert not path.parent.exists()
     body["revision"] = config["revision"]
     assert client.post(URL, json=body).status_code == 200

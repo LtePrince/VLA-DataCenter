@@ -4,9 +4,8 @@ import math
 import time
 
 from vla_datacenter.configs import Side
-from vla_datacenter.drivers.arm.home import LIMITS_DEG as WORK_LIMITS_DEG
-from vla_datacenter.drivers.arm.nero import LIMITS_DEG as DRIVER_LIMITS_DEG
 from vla_datacenter.runtime.resources import Conflict
+from vla_datacenter.types.nero import LIMITS_DEG, WORK_LIMITS_DEG
 
 from .feedback import ALIGNMENT_HINT, JointSnapshot, aligned
 
@@ -44,7 +43,7 @@ def device_issue(
         return "请退出示教模式" if snapshot.teach_status else "缺少示教状态"
     if len(snapshot.joints) != 7:
         return "七轴反馈不完整"
-    limits = DRIVER_LIMITS_DEG if standalone_home else WORK_LIMITS_DEG
+    limits = LIMITS_DEG if standalone_home else WORK_LIMITS_DEG
     for i, joint in enumerate(snapshot.joints, 1):
         if joint.index != i or joint.flags is None or joint.enabled is None:
             return f"缺少 J{i} 驱动反馈"

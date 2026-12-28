@@ -4,50 +4,35 @@ import math
 from collections.abc import Iterator, Mapping
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 from threading import Event
 
 from vla_datacenter.configs import ArmConfig, Side
+from vla_datacenter.types.arm import AngleGroup
+from vla_datacenter.types.nero import MAX_AGE_S
+from vla_datacenter.utils.communication.can_link import CANLink, is_standard_frame
+from vla_datacenter.utils.protocol.nero_protocol import ANGLE_GROUPS, NeroProtocol
 
-from .codec import create_parser, is_standard_frame
-from .feedback import _ANGLES, _MAX_AGE, FeedbackUnavailable
-
-
-@dataclass(frozen=True)
-class AngleGroup:
-    can_id: int
-    group: str
-    timestamp_s: float
-    payload: bytes
-    angles: tuple[float, ...]
+from ..base import FeedbackUnavailable
 
 
-def _decode(parser, frames, target: float) -> tuple[AngleGroup, ...]:
+def _decode(protocol: NeroProtocol, frames, target: float) -> tuple[AngleGroup, ...]:
     groups = []
-    for index, (can_id, name) in enumerate(_ANGLES.items()):
+    for can_id, name in ANGLE_GROUPS.items():
         frame = min(
             frames[can_id], key=lambda f: abs(f.timestamp - target), default=None
         )
         if (
             frame is None
-            or not target - _MAX_AGE <= frame.timestamp <= target + _MAX_AGE
+            or not target - MAX_AGE_S <= frame.timestamp <= target + MAX_AGE_S
         ):
             raise FeedbackUnavailable(f"图像前后 150 ms 内缺少 {name} 角度反馈")
-        parser.parse_packet(frame)
-        msg = getattr(parser, name).msg
-        start = index * 2 + 1
-        angles = tuple(
-            getattr(msg, f"joint_{i}") for i in range(start, min(start + 2, 8))
-        )
-        groups.append(
-            AngleGroup(can_id, name, frame.timestamp, bytes(frame.data), angles)
-        )
+        groups.append(protocol.decode_angle(frame))
     return tuple(groups)
 
 
 class _AngleCapture:
-    def __init__(self, stack: ExitStack, parsers, buses):
-        self._parsers = parsers
+    def __init__(self, stack: ExitStack, protocols, buses):
+        self._protocols = protocols
         self._stop = Event()
         self._target: float | None = None
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=2))
@@ -56,9 +41,9 @@ class _AngleCapture:
             side: pool.submit(self._read, bus) for side, bus in buses.items()
         }
 
-    def _read(self, bus):
+    def _read(self, bus: CANLink):
         # 等待相机期间持续排空 SocketCAN 队列，以免相机慢帧时丢失后续反馈。
-        frames = {key: [] for key in _ANGLES}
+        frames = {key: [] for key in ANGLE_GROUPS}
         while not self._stop.is_set():
             target = self._target
             if target is not None and all(
@@ -68,7 +53,7 @@ class _AngleCapture:
             frame = bus.recv(timeout=0.01)
             if (
                 frame is not None
-                and frame.arbitration_id in _ANGLES
+                and frame.arbitration_id in ANGLE_GROUPS
                 and frame.is_rx
                 and is_standard_frame(frame, 8)
                 and math.isfinite(frame.timestamp)
@@ -79,14 +64,14 @@ class _AngleCapture:
     def nearest(self, received_ns: int) -> dict[Side, tuple[AngleGroup, ...]]:
         """每次快照只调用一次。等两臂各组都越过图像时间，最长再等 150 ms。"""
         self._target = received_ns / 1e9
-        wait(self._readers.values(), timeout=_MAX_AGE, return_when=FIRST_EXCEPTION)
+        wait(self._readers.values(), timeout=MAX_AGE_S, return_when=FIRST_EXCEPTION)
         self._stop.set()
         frames, samples = {}, {}
         try:
             for side, reader in self._readers.items():
                 frames[side] = reader.result()
             for side, groups in frames.items():
-                samples[side] = _decode(self._parsers[side], groups, self._target)
+                samples[side] = _decode(self._protocols[side], groups, self._target)
         except Exception as exc:
             arm = "左臂" if side == "left" else "右臂"
             raise FeedbackUnavailable(f"{arm}角度采样失败，{exc}") from exc
@@ -98,26 +83,14 @@ def angle_capture(configs: Mapping[Side, ArmConfig]) -> Iterator[_AngleCapture]:
     """在两臂接收套接字就绪后交给相机取帧，退出时先停接收再关闭总线。"""
     with ExitStack() as stack:
         try:
-            import can
-
-            parsers = {
-                side: create_parser(cfg.sdk_profile) for side, cfg in configs.items()
+            protocols = {
+                side: NeroProtocol(cfg.sdk_profile) for side, cfg in configs.items()
             }
-            filters = [
-                {"can_id": key, "can_mask": 0x7FF, "extended": False} for key in _ANGLES
-            ]
             buses = {
-                side: stack.enter_context(
-                    can.Bus(
-                        interface="socketcan",
-                        channel=cfg.channel,
-                        ignore_config=True,
-                        can_filters=filters,
-                    )
-                )
+                side: stack.enter_context(CANLink.open(cfg.channel, ANGLE_GROUPS))
                 for side, cfg in configs.items()
             }
-            capture = _AngleCapture(stack, parsers, buses)
+            capture = _AngleCapture(stack, protocols, buses)
         except Exception as exc:
             raise FeedbackUnavailable(f"无法启动双臂角度采样，{exc}") from exc
         yield capture

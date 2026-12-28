@@ -6,9 +6,10 @@ from collections.abc import Callable, Mapping
 from threading import Event
 
 from vla_datacenter.configs import Side
-from vla_datacenter.drivers.arm import MARGIN_DEG, Arm, ArmNotReady, ArmSample
+from vla_datacenter.drivers.arm import Arm, ArmNotReady, ArmSample
 from vla_datacenter.runtime.arm.feedback import max_joint_distance
 from vla_datacenter.runtime.arm.readiness import motion_mode_issue
+from vla_datacenter.types.nero import MARGIN_DEG
 
 from .trajectory import PERIOD, Poses, Position
 
@@ -26,7 +27,7 @@ def _require_motion_modes(samples: dict[Side, ArmSample]) -> None:
 
 
 def _gravity():
-    from vla_datacenter.drivers.arm.gravity import Gravity
+    from .gravity import Gravity
 
     return Gravity()
 
@@ -203,9 +204,9 @@ class MotionControl:
                 exc.add_note("双臂指令发送前夹爪检查失败，本轮未下发关节目标")
                 raise
         left_start = time.monotonic()
-        self._arms["left"].command(targets["left"], check=check)
+        self._arms["left"].move_mit(targets["left"], check=check)
         right_start = time.monotonic()
-        self._arms["right"].command(
+        self._arms["right"].move_mit(
             targets["right"], check=check, kp=kp, kd=kd, torque=effort
         )
         self.command_starts = left_start, right_start

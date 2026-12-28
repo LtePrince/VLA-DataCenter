@@ -11,14 +11,17 @@ from unittest.mock import ANY, Mock, call
 import pytest
 
 from vla_datacenter.configs import ArmConfig, get_arms
-from vla_datacenter.drivers.arm import ArmBusy, ArmNotReady, control, nero
-from vla_datacenter.drivers.arm.home import LIMITS_DEG
+from vla_datacenter.drivers.arm import ArmNotReady
+from vla_datacenter.drivers.arm.nero import sdk
 from vla_datacenter.runtime import resources
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.gripper import GripperPair
 from vla_datacenter.runtime.gripper import manager as gripper_manager
 from vla_datacenter.runtime.motion import MotionPair, home, shadow
 from vla_datacenter.runtime.motion import control as motion_control
+from vla_datacenter.types.nero import WORK_LIMITS_DEG
+from vla_datacenter.utils import control_lock as control
+from vla_datacenter.utils.control_lock import ArmBusy
 
 from ..arm.test_nero_virtual import _controller
 
@@ -57,7 +60,7 @@ def rig(robot, monkeypatch, tmp_path, make_motion_pair):
             assert control.observe_control_lock(name) == (True, os.getpid())
         return left if channel == CHANNELS["left"] else right
 
-    monkeypatch.setattr(nero, "_create_robot", Mock(side_effect=create))
+    monkeypatch.setattr(sdk, "_create_robot", Mock(side_effect=create))
     for module in (motion_control, home, shadow):
         monkeypatch.setattr(module, "time", left.clock)
     model = Mock()
@@ -76,7 +79,7 @@ def test_busy_second_lock_opens_neither_sdk(rig):
     with control.control_lock(CHANNELS["right"]):
         with pytest.raises(ArmBusy):
             pair.open()
-        nero._create_robot.assert_not_called()
+        sdk._create_robot.assert_not_called()
         assert control.observe_control_lock(CHANNELS["left"]) == (False, None)
     assert not left.sent and not right.sent
 
@@ -185,7 +188,7 @@ def test_configured_firmware_snapshot_and_smooth_home(rig, gripper):
     pair, left, right = rig
     pair.open()
     assert not left.sent and not right.sent
-    assert [call.args for call in nero._create_robot.call_args_list] == [
+    assert [call.args for call in sdk._create_robot.call_args_list] == [
         (CHANNELS["left"], "v121"),
         (CHANNELS["right"], "v111"),
     ]
@@ -507,7 +510,7 @@ def test_conflict_checked_under_both_locks_before_sdk(rig, tmp_path, monkeypatch
     monkeypatch.setattr(control, "check_old_controllers", check)
     with pytest.raises(ArmBusy, match=name):
         pair.open()
-    nero._create_robot.assert_not_called()
+    sdk._create_robot.assert_not_called()
     assert not left.sent and not right.sent
     for channel in CHANNELS.values():
         assert control.observe_control_lock(channel) == (False, None)
@@ -522,7 +525,7 @@ def test_reservation_continues_until_disconnect_without_rescans(
     monkeypatch.setattr(control, "check_old_controllers", scan)
     pair.reserve()
     scan.assert_called_once()
-    nero._create_robot.assert_not_called()
+    sdk._create_robot.assert_not_called()
     leases = pair._leases
     for channel in CHANNELS.values():
         with pytest.raises(ArmBusy), control.control_lock(channel):
@@ -696,7 +699,7 @@ def test_shadow_home_preserves_holds_and_gravity_without_reopening(
         assert b == (a[0] + 7, a[1] + 7)
     pair._shadow._restore_hold.assert_called_once()
     gripper.assert_called_once()
-    assert pair._leases is leases and nero._create_robot.call_count == 2
+    assert pair._leases is leases and sdk._create_robot.call_count == 2
     assert max(b - a for a, b in zip(times, times[1:])) <= 0.021
     sent = right.sent[first:]
     assert [c["p_des"] for c in sent[:7]] == [c["p_des"] for c in prior]
@@ -890,7 +893,7 @@ def test_dual_firmware_virtual_can(monkeypatch, tmp_path, left_mode, make_motion
             if left_mode in (1, 6):
                 pair.open()
                 for arm in pair._arms.values():
-                    for bound in zip(*LIMITS_DEG, strict=True):
+                    for bound in zip(*WORK_LIMITS_DEG, strict=True):
                         arm.validate_target(
                             tuple(map(math.radians, bound)), motion_control.MARGIN
                         )
@@ -930,7 +933,7 @@ def test_bad_left_version_aborts_before_right_connection(rig, reply, message):
     left.get_firmware = Mock(return_value=reply)
     with pytest.raises(ArmNotReady, match=message):
         pair.open()
-    nero._create_robot.assert_called_once_with(CHANNELS["left"], "v121")
+    sdk._create_robot.assert_called_once_with(CHANNELS["left"], "v121")
     assert not left.connected and not right.connected
     assert not left.sent and not right.sent
     for channel in CHANNELS.values():

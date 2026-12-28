@@ -6,8 +6,8 @@ from unittest.mock import Mock
 import pytest
 
 from vla_datacenter.drivers.arm import ArmNotReady
-from vla_datacenter.drivers.arm.control import control_lock
-from vla_datacenter.drivers.arm.mit_probe import ModeReport, _ProbeBus
+from vla_datacenter.drivers.arm.nero.diagnostics import ModeReport, _ProbeBus
+from vla_datacenter.utils.control_lock import control_lock
 
 from .. import probe_left_mit
 

@@ -13,21 +13,17 @@ from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
 from vla_datacenter.configs import get_arms
-from vla_datacenter.drivers.arm import ArmSample, control
-from vla_datacenter.drivers.arm.control import control_lock
-from vla_datacenter.drivers.arm.feedback import (
-    DriverFlags,
-    Feedback,
-    FeedbackUnavailable,
-    Joint,
-)
-from vla_datacenter.drivers.arm.gravity import Gravity
-from vla_datacenter.drivers.arm.home import CAMDOWN
+from vla_datacenter.configs.home import CAMDOWN
+from vla_datacenter.drivers.arm import ArmSample, FeedbackUnavailable
 from vla_datacenter.runtime import Runtime, resources
 from vla_datacenter.runtime.arm import feedback as joints
 from vla_datacenter.runtime.collection.recording import Recording
 from vla_datacenter.runtime.motion import manager as motion_manager
+from vla_datacenter.runtime.motion.gravity import Gravity
+from vla_datacenter.types.arm import DriverFlags, Feedback, Joint
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
+from vla_datacenter.utils import control_lock as control
+from vla_datacenter.utils.control_lock import control_lock
 
 URL = "/api/collection/"
 CHANNELS = {side: arm.channel for side, arm in get_arms().items()}
@@ -1022,13 +1018,16 @@ def initialization_rig(mode_rig, monkeypatch):
     import sys
 
     from vla_datacenter.runtime.arm import endpoint as arm
+    from vla_datacenter.runtime.arm import initialization
 
     client, pair, modes = mode_rig
     # 旧版请求仅用于检验拒绝路径，禁止任何真实 CAN 访问。
     monkeypatch.setitem(sys.modules, "can", None)
-    device = Mock(spec_set=["open", "initialize", "close"])
-    device.initialize.return_value = pair.feedback_snapshot()["right"]
+
+    device = Mock(spec_set=["open", "close"])
     factory = Mock(return_value=device)
+    factory.initialize.return_value = pair.feedback_snapshot()["right"]
+    monkeypatch.setattr(initialization, "initialize", factory.initialize)
     monkeypatch.setattr(arm, "create_arm", factory)
     return client, pair, modes, factory
 
@@ -1049,7 +1048,7 @@ def test_initialize_opens_only_selected_arm_under_lock(initialization_rig, side,
         lease.verify()
         return replace(pair.feedback_snapshot()[side], mode_feedback=mode)
 
-    device.initialize.side_effect = verify_lock
+    factory.initialize.side_effect = verify_lock
     device.close.side_effect = verify_lock
     response = client.post(f"/api/arms/{side}/initialize", json=_ENABLE_HOLD)
     assert response.status_code == 200
@@ -1061,9 +1060,11 @@ def test_initialize_opens_only_selected_arm_under_lock(initialization_rig, side,
         "mode_feedback": mode,
     }
     factory.assert_called_once_with(config.channel, firmware=config.sdk_profile)
+    factory.initialize.assert_called_once_with(
+        device, config.firmware_version, side=side
+    )
     assert device.method_calls == [
         call.open(lease=ANY, manual_mode=False),
-        call.initialize(config.firmware_version, side=side),
         call.close(),
     ]
     assert modes == pair.steps == []
@@ -1130,8 +1131,8 @@ def test_stationary_unreached_move_j_allows_manual_switch_and_initialization(
     }
     assert client.post("/api/arms/right/mode", json=command).status_code == 200
     assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 200
-    factory.return_value.initialize.assert_called_once_with(
-        get_arms()["right"].firmware_version, side="right"
+    factory.initialize.assert_called_once_with(
+        factory.return_value, get_arms()["right"].firmware_version, side="right"
     )
     assert modes == [
         (
@@ -1154,12 +1155,12 @@ def test_initialize_failure_releases_lock_without_retry(
     if failure == "open":
         device.open.side_effect = OSError("open failed")
     elif failure == "io":
-        device.initialize.side_effect = OSError("TX failed")
+        factory.initialize.side_effect = OSError("TX failed")
     else:
-        device.initialize.side_effect = ArmNotReady("未确认 MOVE_MIT")
+        factory.initialize.side_effect = ArmNotReady("未确认 MOVE_MIT")
     response = client.post(_INITIALIZE, json=_ENABLE_HOLD)
     assert response.status_code == status
-    assert device.initialize.call_count == (0 if failure == "open" else 1)
+    assert factory.initialize.call_count == (0 if failure == "open" else 1)
     factory.assert_called_once()
     device.open.assert_called_once()
     device.close.assert_called_once()
@@ -1173,9 +1174,9 @@ def test_initialize_rejects_lost_lease_before_reporting_success(
     client, _, _, factory = initialization_rig
     device = factory.return_value
     lock_path = tmp_path / "locks" / f"{CHANNELS['right']}.lock"
-    device.initialize.side_effect = lambda _version, *, side: lock_path.unlink()
+    factory.initialize.side_effect = lambda _arm, _version, *, side: lock_path.unlink()
     assert client.post(_INITIALIZE, json=_ENABLE_HOLD).status_code == 409
-    device.initialize.assert_called_once()
+    factory.initialize.assert_called_once()
     device.close.assert_called_once()
 
 
@@ -1185,12 +1186,12 @@ def test_initialize_excludes_motion_and_mode_changes(initialization_rig):
     client, pair, modes, factory = initialization_rig
     checking, release = Event(), Event()
 
-    def wait_for_feedback(version, *, side):
+    def wait_for_feedback(arm, version, *, side):
         checking.set()
         assert release.wait(2)
         return pair.feedback_snapshot()[side]
 
-    factory.return_value.initialize.side_effect = wait_for_feedback
+    factory.initialize.side_effect = wait_for_feedback
     with ThreadPoolExecutor(1) as worker:
         outcome = worker.submit(client.post, _INITIALIZE, json=_ENABLE_HOLD)
         try:

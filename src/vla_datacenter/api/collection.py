@@ -11,12 +11,12 @@ from vla_datacenter.api.dependencies import (
     ResourceDep,
 )
 from vla_datacenter.api.validation import NO_STORE, validate, validate_post
-from vla_datacenter.drivers.arm.control import ArmBusy
 from vla_datacenter.runtime.camera import CAMERA_SOURCE
 from vla_datacenter.runtime.collection import SnapshotCamera
 from vla_datacenter.runtime.resources import Conflict
 from vla_datacenter.runtime.status import collection_status
 from vla_datacenter.types.data import ProductTag
+from vla_datacenter.utils.control_lock import ArmBusy
 
 router = APIRouter(prefix="/api/collection", tags=["数据采集"])
 Action = Literal[
