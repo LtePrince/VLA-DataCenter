@@ -7,7 +7,10 @@ from typing import NamedTuple
 
 from vla_datacenter.configs.gripper import GripperConfig
 from vla_datacenter.drivers.gripper.base import ServoState
-from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
+from vla_datacenter.drivers.gripper.st3215gripper import (
+    MOVE_LOAD_LIMIT_PCT,
+    ST3215Gripper,
+)
 from vla_datacenter.types.st3215 import ServoMode
 
 _POLL = 0.02
@@ -146,7 +149,9 @@ class GripperWorker:
         if not self.follower.move(1.0):
             # 驱动已经确认失能，不重复下发。
             self._owned = False
-            raise RuntimeError("左夹爪张开时负载持续超过 5%，已失能")
+            raise RuntimeError(
+                f"左夹爪张开时负载持续超过 {MOVE_LOAD_LIMIT_PCT}%，已失能"
+            )
         self._applied = False
         self._read()
         self._opening_since = None

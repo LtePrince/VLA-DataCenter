@@ -13,11 +13,13 @@ from .st3215servo import ST3215Servo
 
 _log = logging.getLogger(__name__)
 
+MOVE_LOAD_LIMIT_PCT = 10
+
 
 class ST3215Gripper:
     """管理单个夹爪的舵机连接、配置和状态快照。"""
 
-    _LOAD_LIMIT = 50  # 每格 0.1%，负载阈值为 5%
+    _LOAD_LIMIT = MOVE_LOAD_LIMIT_PCT * 10  # 负载反馈每格 0.1%
     _OVERLOAD_FRAMES = 3  # 连续超过阈值的反馈帧数
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
@@ -129,7 +131,7 @@ class ST3215Gripper:
         return self.read()
 
     def move(self, opening: float) -> bool:
-        """按标定开度运动，持续回读直到到位或连续 3 帧负载超过 5% 后失能。
+        """按标定开度运动，持续回读直到到位或连续 3 帧负载超过 10% 后失能。
 
         opening: 归一化开度，0.0 全闭，1.0 全开。写入位置可能使舵机上力。
         正常到位返回 True，超载并确认失能后返回 False。
