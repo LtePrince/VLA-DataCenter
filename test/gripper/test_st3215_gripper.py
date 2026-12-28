@@ -279,11 +279,11 @@ def test_switch_clears_state_on_io_failure(gripper, switch, read_count):
 
 
 @pytest.mark.parametrize(("opening", "goal"), [(0.0, 1921), (0.5, 2322), (1.0, 2722)])
-def test_move_uses_calibration_and_allows_exactly_ten_percent(
+def test_move_uses_calibration_and_allows_exactly_fifteen_percent(
     gripper, sample, opening, goal
 ):
     servo = gripper._servo
-    after = replace(sample, goal=goal, position=goal, speed=0, moving=False, load=100)
+    after = replace(sample, goal=goal, position=goal, speed=0, moving=False, load=150)
     servo.read.side_effect = [sample, after]
     assert gripper.move(opening) is True
     assert servo.mock_calls == [
@@ -301,9 +301,9 @@ def test_move_disables_on_third_overload_after_delayed_start(
 ):
     servo = gripper._servo
     start = replace(sample, goal=1921, load=0, moving=False, speed=0)
-    moving = replace(start, position=2100, load=100, moving=True, speed=-100)
-    contact = replace(start, position=1930, load=101, load_reverse=reverse)
-    last = replace(contact, load=128, current=-63, speed=-7, position=1928)
+    moving = replace(start, position=2100, load=149, moving=True, speed=-100)
+    contact = replace(start, position=1930, load=151, load_reverse=reverse)
+    last = replace(contact, load=178, current=-63, speed=-7, position=1928)
     servo.read.side_effect = [
         start,
         start,
@@ -326,7 +326,7 @@ def test_move_disables_on_third_overload_after_delayed_start(
         call.read(),
     ]
     assert gripper.state.enabled is False
-    assert "load=128 current=-63 speed=-7 position=1928 goal=1921" in caplog.text
+    assert "load=178 current=-63 speed=-7 position=1928 goal=1921" in caplog.text
 
 
 @pytest.mark.parametrize("spike_frames", [1, 2])
@@ -335,21 +335,21 @@ def test_move_ignores_short_load_spike_at_target(gripper, sample, spike_frames):
     at_target = replace(sample, position=2722, goal=2722, moving=False, speed=0)
     servo.read.side_effect = [
         sample,
-        *[replace(at_target, load=101)] * spike_frames,
-        replace(at_target, load=100),
+        *[replace(at_target, load=151)] * spike_frames,
+        replace(at_target, load=149),
     ]
     assert gripper.move(1.0) is True
-    assert gripper.state.load == 100
+    assert gripper.state.load == 149
     servo.move.assert_called_once()
     servo.disable.assert_not_called()
 
 
-def test_move_exactly_ten_percent_resets_overload_streak(gripper, sample):
+def test_move_exactly_fifteen_percent_resets_overload_streak(gripper, sample):
     servo = gripper._servo
     moving = replace(sample, goal=2722, moving=True, speed=100)
     servo.read.side_effect = [
         sample,
-        *(replace(moving, load=n) for n in (101, 122, 100, 101, 122)),
+        *(replace(moving, load=n) for n in (151, 172, 150, 151, 172)),
         replace(moving, position=2722, moving=False, speed=0, load=0),
     ]
     assert gripper.move(1.0) is True
@@ -357,12 +357,12 @@ def test_move_exactly_ten_percent_resets_overload_streak(gripper, sample):
     servo.disable.assert_not_called()
 
 
-def test_move_allows_sustained_load_between_five_and_ten_percent(gripper, sample):
+def test_move_allows_sustained_load_above_previous_ten_percent_limit(gripper, sample):
     servo = gripper._servo
     moving = replace(sample, goal=2722)
     servo.read.side_effect = [
         sample,
-        *(replace(moving, load=n) for n in (51, 75, 99)),
+        *(replace(moving, load=n) for n in (104, 116, 132, 112, 149, 150, 150, 150)),
         replace(moving, position=2722, moving=False, speed=0, load=99),
     ]
     assert gripper.move(1.0) is True
@@ -372,7 +372,7 @@ def test_move_allows_sustained_load_between_five_and_ten_percent(gripper, sample
 
 def test_move_checks_load_even_on_arrival(gripper, sample):
     servo = gripper._servo
-    contact = replace(sample, position=2722, goal=2722, moving=False, speed=0, load=101)
+    contact = replace(sample, position=2722, goal=2722, moving=False, speed=0, load=151)
     servo.read.side_effect = [
         sample,
         contact,
@@ -388,7 +388,7 @@ def test_move_checks_load_even_on_arrival(gripper, sample):
 
 def test_move_raises_when_overload_disable_is_unconfirmed(gripper, sample):
     servo = gripper._servo
-    contact = replace(sample, goal=1921, load=101, enabled=True)
+    contact = replace(sample, goal=1921, load=151, enabled=True)
     servo.read.side_effect = [sample] + [contact] * 5  # 3 帧超载、2 帧失能确认
     with pytest.raises(RuntimeError, match="失能"):
         gripper.move(0.0)
@@ -398,7 +398,7 @@ def test_move_raises_when_overload_disable_is_unconfirmed(gripper, sample):
 
 def test_move_read_timeout_during_overload_check_is_not_a_third_frame(gripper, sample):
     servo = gripper._servo
-    high = replace(sample, load=101)
+    high = replace(sample, load=151)
     servo.read.side_effect = [sample, high, high, TimeoutError("应答超时")]
     with pytest.raises(TimeoutError, match="应答超时"):
         gripper.move(1.0)

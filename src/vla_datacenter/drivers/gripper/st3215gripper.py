@@ -13,7 +13,7 @@ from .st3215servo import ST3215Servo
 
 _log = logging.getLogger(__name__)
 
-MOVE_LOAD_LIMIT_PCT = 10
+MOVE_LOAD_LIMIT_PCT = 15
 SPEED_CALIBRATION_LOAD = 200  # PRESENT_LOAD 每格 0.1%，20% 为夹紧计时终点
 
 
@@ -143,7 +143,7 @@ class ST3215Gripper:
         return self.read()
 
     def move(self, opening: float) -> bool:
-        """按标定开度运动，持续回读直到到位或连续 3 帧负载超过 10% 后失能。
+        """按标定开度运动，持续回读直到到位或连续 3 帧负载超过 15% 后失能。
 
         opening: 归一化工作开度，0.0 全闭，1.0 张开到配置的指尖间距。
         写入位置可能使舵机上力。
@@ -260,7 +260,7 @@ class ST3215Gripper:
             check(self.state)
             started = time.monotonic()
             deadline = started + self._SPEED_TIMEOUT
-            # 正常夹持越过全闭点加压。不能用 move(0)，它在 10% 负载时会卸力。
+            # 正常夹持越过全闭点加压，校正以首帧达到 20% 负载为计时终点。
             state = self._move_to(config.grip_count)
             while True:
                 elapsed = time.monotonic() - started

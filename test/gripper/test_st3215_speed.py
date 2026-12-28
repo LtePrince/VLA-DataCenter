@@ -129,7 +129,7 @@ def test_failure_releases_and_preserves_speed(rig, failure):
     def interrupt(goal, *args, **kwargs):
         move(goal, *args, **kwargs)
         if failure == "opening":
-            update(load=101)
+            update(load=151)
         elif goal == cfg.grip_count:
             if failure == "missing_load":
                 update(load=199)

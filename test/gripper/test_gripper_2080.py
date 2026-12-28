@@ -80,7 +80,7 @@ class MemoryPort:
                 else:
                     assert _CLOSED <= goal <= _MAX_OPEN
                     assert not self.unload_reads and self.reg[60] == 0
-                    load = 101 if self.obstruct_open else 0
+                    load = 151 if self.obstruct_open else 0
                     struct.pack_into("<HHH", self.reg, 56, goal, 0, load)
         else:
             assert opcode == 1 and not params
