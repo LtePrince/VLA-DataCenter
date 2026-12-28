@@ -50,6 +50,7 @@ class RecordingInfo:
     can_delete: bool
     can_edit_product: bool
     product: ProductTag | None
+    config: dict | None = None
 
 
 Camera = Literal["wrist", "gemini", "depth"]

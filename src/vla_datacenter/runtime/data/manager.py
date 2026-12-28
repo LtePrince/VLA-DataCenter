@@ -29,6 +29,21 @@ def _check_ids(ids: list[str]) -> None:
         raise ValueError("采集编号重复")
 
 
+def _saved_config(manifest: dict) -> dict | None:
+    """只取本次采集生效的配置，不返回 HOME 历史版本。"""
+    config = {}
+    if "target_hz" in manifest:
+        config["target_hz"] = manifest["target_hz"]
+    units = manifest.get("units")
+    if isinstance(units, dict):
+        config["units"] = {k: units[k] for k in ("joints", "depth") if k in units}
+    home = manifest.get("home")
+    if isinstance(home, dict) and isinstance(current := home.get("current"), dict):
+        fields = ("name", "label", "home_deg", "via_deg")
+        config["home"] = {k: current[k] for k in fields if k in current}
+    return config or None
+
+
 class DataManager:
     def __init__(self, storage: Storage, collection_status: Callable[[], dict]):
         self._storage = storage
@@ -58,9 +73,9 @@ class DataManager:
 
     def get_recording(self, session_id: str) -> RecordingInfo:
         _check_ids([session_id])
-        return self._info(session_id, self._collection_status())
+        return self._info(session_id, self._collection_status(), detail=True)
 
-    def _manifest(self, key: str) -> RecordingManifest:
+    def _manifest(self, key: str) -> tuple[RecordingManifest, dict]:
         try:
             raw = self._storage.read_json(key, "manifest.json")
             meta = RecordingManifest.model_validate(raw)
@@ -72,9 +87,9 @@ class DataManager:
             meta.ended_ns is None or meta.ended_ns < meta.started_ns
         ):
             raise Conflict("采集清单的结束时间无效")
-        return meta
+        return meta, raw
 
-    def _info(self, key: str, active: dict) -> RecordingInfo:
+    def _info(self, key: str, active: dict, *, detail: bool = False) -> RecordingInfo:
         with self._lock:
             downloading = key in self._downloads
             mutating = key in self._mutating
@@ -82,7 +97,7 @@ class DataManager:
         size = 0
         try:
             size = self._storage.directory_size(key)
-            meta = self._manifest(key)
+            meta, raw = self._manifest(key)
         except FileNotFoundError:
             raise
         except (Conflict, OSError, ValueError) as exc:
@@ -131,13 +146,15 @@ class DataManager:
             can_delete=available and not downloading,
             can_edit_product=available and not downloading,
             product=meta.product,
+            config=_saved_config(raw) if detail else None,
         )
 
     def _check_playback(self, key: str) -> None:
         _check_ids([key])
         if self._collection_status()["session"] == key:
             raise Conflict("采集中或保存中的记录暂不可回放")
-        if self._manifest(key).status == "recording":
+        meta, _ = self._manifest(key)
+        if meta.status == "recording":
             raise Conflict("录制未正常结束，请先检查采集清单")
 
     def playback(self, session_id: str) -> Playback:
@@ -173,7 +190,8 @@ class DataManager:
                     self._storage.validate_directory(key)
                 except ValueError as exc:
                     raise Conflict("采集目录包含链接或无效文件") from exc
-                if self._manifest(key).status == "recording":
+                meta, _ = self._manifest(key)
+                if meta.status == "recording":
                     raise Conflict("录制未正常结束，请先检查采集清单")
             yield
         finally:

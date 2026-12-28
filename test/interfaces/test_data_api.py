@@ -232,6 +232,38 @@ def test_deletion_is_explicit_same_origin_and_rechecks_whole_batch(rig):
     assert delete(client).status_code == 404
 
 
+def test_detail_shows_only_saved_settings_and_keeps_them_after_tag_update(rig):
+    client, root, _ = rig
+    path = record(root) / "manifest.json"
+    home = {
+        "name": "v3",
+        "label": "自定义 HOME",
+        "home_deg": [1] * 7,
+        "via_deg": [2] * 7,
+    }
+    units = {"joints": "rad", "depth": "mm"}
+    saved = json.loads(path.read_text())
+    saved.update(
+        target_hz=40,
+        master="right",
+        follower="left",
+        units=units,
+        home={"current": home, "versions": [{"name": "v2"}]},
+    )
+    path.write_text(json.dumps(saved))
+    before = path.read_bytes()
+    url = f"{URL}/{FIRST}"
+    expected = {"target_hz": 40, "home": home, "units": units}
+    assert client.get(url).json()["config"] == expected
+    assert client.get(URL).json()["recordings"][0].get("config") is None
+    assert path.read_bytes() == before
+    tag = {"id": "P001", "name": "午餐肉"}
+    assert (
+        client.put(url + "/product", json={"product": tag}).json()["config"] == expected
+    )
+    assert json.loads(path.read_text()) == {**saved, "product": tag}
+
+
 @pytest.mark.parametrize("status", ["complete", "incomplete"])
 def test_detail_can_set_change_and_clear_product_without_replacing_other_data(
     rig, status

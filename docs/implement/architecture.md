@@ -391,6 +391,8 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 列表从清单取得 `started_ns`、`ended_ns`、`samples` 和错误原因，用起止时间计算 `duration_s`。当前会话优先采用 `CollectionManager.status()` 中的进度和 `closing` 标志，区分 `recording` 和 `saving`。已结束的 `complete`、`incomplete` 可以操作，其他异常显示为 `abnormal`。页面按 `can_download`、`can_delete` 和 `can_edit_product` 展示操作，服务端执行前独立复核。
 
+单条详情和标签更新的响应通过 `config` 返回已有的 `target_hz`、`units.joints`、`units.depth` 与 `home.current` 中的名称、标签和两组角度。响应将当前点放在 `config.home`，省略历史版本。列表和没有配置的记录返回 `config: null`。数据管理复用读取到的清单，不额外查询设备。
+
 列表与详情的 `product` 返回商品编号和名称，旧记录或未设置时为 null。编辑标签与删除、下载、其他编辑互斥。存储层在会话目录内先写临时文件，刷盘后原子替换 `manifest.json`，保留清单中的其他字段。清除时移除 `product` 键。
 
 [回放时间轴](../../src/vla_datacenter/runtime/data/playback.py) 读取 `samples.jsonl`，从首个有效画面开始按 `time_ns` 计算 `at_ms`。每项含 `wrist`、`gemini`、`depth`，取对应归档文件名的 1 至 19 位十进制纳秒字符串，避免 JavaScript 整数精度损失。缺失镜头为 null，非法路径不进入时间轴。跳过损坏行、非递增时间和连续重复画面，时长按最后采样时间加末次间隔计算。无有效画面时返回空数组和零时长。单帧读取只校验会话清单和目标文件，固定按镜头与时间戳定位图像，深度 PNG 通过 `depth_preview` 转为伪彩 JPEG。每次读取都独立完成，无需保持连接或长期占用控制锁。
