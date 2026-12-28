@@ -62,7 +62,7 @@ def test_initial_position_and_old_goal_need_not_match(station, enabled):
 def test_initial_open_overload_never_arms(station):
     station.port.obstruct_open = True
     pair = station.connect()
-    with pytest.raises(RuntimeError, match="负载持续超过 15%，已失能"):
+    with pytest.raises(RuntimeError, match="负载持续超过 30%，已失能"):
         _until(pair, lambda s: pair.ready)
     assert not pair.ready and not station.port.reg[40]
     assert station.port.writes[-2:] == [_OPEN, _DISABLE]
