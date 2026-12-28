@@ -175,11 +175,11 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 ### ST3215 速度校正
 
-`ST3215Gripper.calibrate_speed(distance_mm, target_speed_mm_s)` 由设置页单独触发。站点传入 `calibration.target_open_mm` 和 `target_speed_mm_s`，分别为工作间距和两指总间距的目标平均变化速度。驱动按当前标定换算张开目标，沿用普通张开的到位条件和连续 3 帧超载保护。
+`ST3215Gripper.calibrate_speed(distance_mm, *, target_close_s)` 由设置页单独触发。站点传入 `calibration.target_open_mm` 和 `target_close_s`，分别为工作间距和目标闭合耗时（默认 1 秒）。驱动按当前标定换算张开目标，沿用普通张开的到位条件和连续 3 帧超载保护。
 
 张开到位后，用单调时钟从下发 `grip_count` 开始计时。夹紧时持续回读，首次收到 `load >= 200` 且 `position <= closed_count + 3` 的反馈即结束计时。这里使用 `PRESENT_LOAD` 幅值作为夹紧判据，`torque` 是运行限矩的设定值，运动前就可等于 200。提前达到负载阈值、单程超过 12 秒或收到停止请求时，驱动尝试失能并中止校正。
 
-确认失能后按 `round(old_speed * elapsed_s * target_speed_mm_s / distance_mm)` 计算新速度上限，写入 RAM 并回读。结果须在 1～32767 内。加速度沿用配置值，全程只测一次，不追加验证动作。示例中 110 mm 的目标耗时是 0.55 秒，若原速度为 400，实测耗时为 1.10 秒，校正值为 800。全程平均速度包含加减速和夹紧时间，比例换算只能估计新设定。见[驱动计时测试](../../test/gripper/test_st3215_speed.py)和[速度校正全流程测试](../../test/gripper/test_speed_calibration_pipeline.py)。
+确认失能后按 `round(old_speed * elapsed_s / target_close_s)` 计算新速度上限，写入 RAM 并回读。结果须在 1～32767 内。加速度沿用配置值，全程只测一次，不追加验证动作。以 110 mm 的行程为例，目标耗时为 1 秒，若原速度为 400，实测耗时为 0.60 秒，校正值为 240。行程只用于定位和显示实测平均速度，调整工作间距后仍按目标耗时计算。加减速和夹紧过程会影响实际耗时，比例换算只能估计新设定。见[驱动计时测试](../../test/gripper/test_st3215_speed.py)和[速度校正全流程测试](../../test/gripper/test_speed_calibration_pipeline.py)。
 
 ### 左夹爪标定接口
 
@@ -196,7 +196,7 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 行程标定（`kind=position`）按 `idle → starting → closing → opening → ready → saved` 变化。放弃后回到 `idle`，中止或失败分别为 `cancelled`、`failed`。`current` 和 `result` 分别表示现场值和待确认值，含机械端点 `closed_count`、`open_count`、最大指尖间距 `open_mm`、工作张开间距 `target_open_mm`、对应的编码器目标 `target_open_count`、夹持目标 `grip_count` 和零点偏移 `offset_raw`。响应另含 `servo_id`、`job_id`、`error` 和 `blocked_reason`。未确认操作、任务冲突或旧任务编号返回 409，手动保存失败返回 503。每个运行实例只保留一个预览，刷新页面不影响任务。
 
-速度校正（`kind=speed`）与行程标定共用任务和停止接口。有待处理的行程预览时不能启动。查询返回当前 `speed`、`target_speed_mm_s` 和 `speed_blocked_reason`。校正流程为 `starting → opening → closing → saved`，取消或失败分别进入 `cancelled` 或 `failed`。成功后 `speed_result` 返回 `distance_mm`、`elapsed_s`、`measured_mm_s`、`end_load`、`old_speed` 和 `new_speed`，同时写入程序日志。页面结果保留至下次启动标定或服务重启。
+速度校正（`kind=speed`）与行程标定共用任务和停止接口。有待处理的行程预览时不能启动。查询返回当前 `speed`、`target_close_s` 和 `speed_blocked_reason`。校正流程为 `starting → opening → closing → saved`，取消或失败分别进入 `cancelled` 或 `failed`。成功后 `speed_result` 返回 `distance_mm`、`elapsed_s`、`measured_mm_s`、`end_load`、`old_speed` 和 `new_speed`，同时写入程序日志。页面结果保留至下次启动标定或服务重启。
 
 启动和保存与双臂任务、单臂人工控制和录制互斥。寻端前检查型号、ID、故障、模式和电压，允许重装导致旧标定失效。恢复参数并确认失能后，复核零点在标定过程中未改变，且舵机限位覆盖夹持目标与两个端点。取消与服务退出均通知驱动停止寻端，待失能、恢复和关闭串口后释放占用。清理失败时报告错误。
 

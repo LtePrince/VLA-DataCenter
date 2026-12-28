@@ -207,20 +207,20 @@ class ST3215Gripper:
     def calibrate_speed(
         self,
         distance_mm: float,
-        target_speed_mm_s: float,
         *,
+        target_close_s: float,
         on_phase: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> SpeedCalibration:
         """空爪从工作开度夹紧一次，失能后校正速度上限并回读。
 
-        distance_mm 为当前工作张开距离，target_speed_mm_s 为目标全程平均速度。
+        distance_mm 为当前工作张开距离，target_close_s 为目标闭合耗时（秒）。
         计时从下发夹持指令到首次读到全闭附近的 20% 负载，包含加减速。
         """
         config = self._config
         old_speed = config.speed
-        if distance_mm <= 0 or target_speed_mm_s <= 0 or old_speed <= 0:
-            raise ValueError("校正距离和速度须为正数")
+        if distance_mm <= 0 or target_close_s <= 0 or old_speed <= 0:
+            raise ValueError("校正距离、目标耗时和速度须为正数")
         if config.target_open_count <= config.closed_count + self._POSITION_TOLERANCE:
             raise ValueError("校正需要有效的张开行程")
         if config.torque_limit != SPEED_CALIBRATION_LOAD:
@@ -284,7 +284,7 @@ class ST3215Gripper:
             if not released:
                 self.disable()
 
-        new_speed = round(old_speed * elapsed * target_speed_mm_s / distance_mm)
+        new_speed = round(old_speed * elapsed / target_close_s)
         if not 1 <= new_speed <= 32767:
             raise ValueError("校正速度超出舵机可用范围")
         if cancelled and cancelled():

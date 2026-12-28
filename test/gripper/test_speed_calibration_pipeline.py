@@ -93,14 +93,14 @@ def test_speed_calibration_waits_for_load_and_reuses_saved_speed(site):
     original = json.loads(path.read_bytes())
     status = _run()
     assert status["state"] == "saved", status
-    assert status["target_speed_mm_s"] == 200
+    assert status["target_close_s"] == 1.0
     result = status["speed_result"]
     assert result["distance_mm"] == 110 and result["old_speed"] == 400
     assert result["end_load"] == 200 and port.limit_reads == 1
     elapsed = result["elapsed_s"]
     assert elapsed >= 0.6
     assert result["measured_mm_s"] == pytest.approx(110 / elapsed)
-    speed = round(400 * elapsed * 200 / 110)
+    speed = round(400 * elapsed / 1.0)
     assert result["new_speed"] == status["speed"] == speed
     assert not port.is_open and not port.reg[40]
     assert port.writes[port.writes.index(_OPEN) :] == [

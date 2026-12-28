@@ -66,13 +66,14 @@ def test_save_speed_only_updates_top_level_speed(site, initial_speed):
     expected = json.loads(site.read_bytes())
     if initial_speed is not None:
         expected["speed"] = initial_speed
-    del expected["calibration"]["target_open_mm"]
+    del expected["calibration"]["target_open_mm"], expected["target_close_s"]
     site.write_text(json.dumps(expected))
     site.chmod(0o640)
     before = site.stat()
     snapshot = read_gripper_config_snapshot()
     saved = save_gripper_speed(snapshot, speed=1050)
     assert saved == read_gripper_config_snapshot()
+    assert saved.config.target_close_s == 1.0
     assert saved.config.servo_config().speed == 1050
     assert saved.revision != snapshot.revision
     assert json.loads(site.read_bytes()) == {**expected, "speed": 1050}

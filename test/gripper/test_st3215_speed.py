@@ -64,12 +64,12 @@ def rig(monkeypatch):
     return driver.ST3215Gripper("sim", 1, cfg), cfg, servo, clock, update
 
 
-@pytest.mark.parametrize("elapsed,new_speed", [(1.1, 800), (0.55, 400), (0.275, 200)])
+@pytest.mark.parametrize("elapsed,new_speed", [(1.5, 600), (1.0, 400), (0.6, 240)])
 def test_one_cycle_scales_only_speed_and_does_not_retest(rig, elapsed, new_speed):
     gripper, cfg, servo, clock, _ = rig
     clock.close_s = elapsed
     phases = []
-    result = gripper.calibrate_speed(110, 200, on_phase=phases.append)
+    result = gripper.calibrate_speed(110, target_close_s=1.0, on_phase=phases.append)
     assert phases == ["opening", "closing"]
     assert result.elapsed_s == pytest.approx(elapsed)
     assert result.measured_mm_s == pytest.approx(110 / elapsed)
@@ -86,13 +86,15 @@ def test_one_cycle_scales_only_speed_and_does_not_retest(rig, elapsed, new_speed
     servo.set_acceleration.assert_not_called()
 
 
-def test_speed_uses_new_distance_and_calibration(rig):
+@pytest.mark.parametrize("target_close_s,expected", [(1.0, 356), (2.0, 178)])
+def test_speed_scales_by_time_after_recalibration(rig, target_close_s, expected):
     gripper, cfg, servo, clock, _ = rig
     cfg.target_opening = 0.5
     cfg.closed_count, cfg.open_count = 400, 1200
     clock.close_s = 0.89
-    result = gripper.calibrate_speed(89, 150)
-    assert result.new_speed == 600
+    result = gripper.calibrate_speed(89, target_close_s=target_close_s)
+    assert result.measured_mm_s == pytest.approx(100)
+    assert result.new_speed == expected
     assert servo.move.call_args_list == [
         call(800, 400, 20, mode=0),
         call(300, 400, 20, mode=0),
@@ -109,7 +111,9 @@ def test_cancel_stops_without_applying_speed(rig, phase):
         cancelled = name == phase
 
     with pytest.raises(InterruptedError):
-        gripper.calibrate_speed(110, 200, on_phase=stop, cancelled=lambda: cancelled)
+        gripper.calibrate_speed(
+            110, target_close_s=1.0, on_phase=stop, cancelled=lambda: cancelled
+        )
     assert servo.move.call_count == (0 if phase == "opening" else 1)
     assert not gripper.state.enabled and cfg.speed == 400
     servo.set_speed.assert_not_called()
@@ -141,7 +145,7 @@ def test_failure_releases_and_preserves_speed(rig, failure):
 
     servo.move.side_effect = interrupt
     with pytest.raises((TimeoutError, RuntimeError)):
-        gripper.calibrate_speed(110, 200)
+        gripper.calibrate_speed(110, target_close_s=1.0)
     servo.disable.assert_called_once()
     assert not gripper.state.enabled and cfg.speed == 400
     servo.set_speed.assert_not_called()
@@ -151,5 +155,5 @@ def test_unconfirmed_speed_is_not_adopted(rig):
     gripper, cfg, servo, _, _ = rig
     servo.set_speed.side_effect = None
     with pytest.raises(RuntimeError, match="回读"):
-        gripper.calibrate_speed(110, 200)
+        gripper.calibrate_speed(110, target_close_s=1.0)
     assert cfg.speed == 400 and not gripper.state.enabled

@@ -103,7 +103,7 @@ def test_query_and_invalid_commands_do_not_access_device(rig):
         "state": "idle",
         "kind": "position",
         "speed": 400,
-        "target_speed_mm_s": 200.0,
+        "target_close_s": 1.0,
         "speed_blocked_reason": None,
         "speed_result": None,
         "error": None,
@@ -305,7 +305,7 @@ def test_shutdown_waits_for_driver_cleanup(rig):
 def test_speed_requires_confirmation_and_existing_20_percent_limit(rig):
     client = rig.client
     assert client.post(SPEED, json={"confirmed": False}).status_code == 409
-    for key in ("speed", "target_speed_mm_s", "acceleration"):
+    for key in ("speed", "target_close_s", "acceleration"):
         assert client.post(SPEED, json={**CONFIRM, key: 5}).status_code == 422
     data = json.loads(rig.path.read_bytes())
     data["calibration"]["max_torque_pct"] = 10
@@ -336,14 +336,14 @@ def measuring_speed(rig):
     rig.device.read.side_effect = lambda: rig.device.state
     rig.release.clear()
 
-    def measure(distance_mm, target_speed_mm_s, *, on_phase, cancelled):
-        assert (distance_mm, target_speed_mm_s) == (110, 200)
+    def measure(distance_mm, *, target_close_s, on_phase, cancelled):
+        assert (distance_mm, target_close_s) == (110, 1.0)
         on_phase("closing")
         while not rig.release.wait(0.005):
             if cancelled():
                 raise InterruptedError("已停止")
-        rig.device.state = replace(rig.device.state, goal_speed=800)
-        return SpeedCalibration(110, 1.1, 100, 400, 800, 200)
+        rig.device.state = replace(rig.device.state, goal_speed=440)
+        return SpeedCalibration(110, 1.1, 100, 400, 440, 200)
 
     rig.device.calibrate_speed.side_effect = measure
     response = rig.client.post(SPEED, json=CONFIRM)

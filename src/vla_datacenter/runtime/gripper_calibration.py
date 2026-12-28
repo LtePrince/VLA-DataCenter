@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import uuid4
 
 from vla_datacenter.configs.gripper import (
-    TARGET_SPEED_MM_S,
+    TARGET_CLOSE_S,
     Calibration,
     GripperConfig,
     GripperConfigChanged,
@@ -90,9 +90,7 @@ class GripperCalibration:
                 "state": self._state,
                 "kind": self._kind,
                 "speed": config.speed if config else None,
-                "target_speed_mm_s": config.target_speed_mm_s
-                if config
-                else TARGET_SPEED_MM_S,
+                "target_close_s": config.target_close_s if config else TARGET_CLOSE_S,
                 "speed_blocked_reason": _speed_issue(config),
                 "speed_result": asdict(self._speed_result)
                 if self._state == "saved" and self._speed_result
@@ -173,7 +171,7 @@ class GripperCalibration:
             validate_follower(follower.read(), config)
             result = follower.calibrate_speed(
                 config.calibration.target_open_mm,
-                config.target_speed_mm_s,
+                target_close_s=config.target_close_s,
                 on_phase=self._phase,
                 cancelled=self._cancel.is_set,
             )
@@ -194,11 +192,11 @@ class GripperCalibration:
                 raise
         _log.info(
             "左夹爪速度校正 %.2f mm，耗时 %.4f s，平均 %.2f mm/s，"
-            "目标 %.2f mm/s，触发负载 %d，speed %d → %d",
+            "目标耗时 %.3f s，触发负载 %d，speed %d → %d",
             result.distance_mm,
             result.elapsed_s,
             result.measured_mm_s,
-            config.target_speed_mm_s,
+            config.target_close_s,
             result.end_load,
             result.old_speed,
             result.new_speed,

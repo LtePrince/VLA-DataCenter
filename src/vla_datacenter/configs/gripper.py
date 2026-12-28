@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .st3215gripper import CALIBRATION_SPAN, ST3215GripperConfig
 
 REST_TOLERANCE_DEG = 1.0
-TARGET_SPEED_MM_S = 200.0
+TARGET_CLOSE_S = 1.0
 _MAX_CONFIG_BYTES = 16384
 _CALIBRATION_CONFIG = ConfigDict(
     frozen=True, strict=True, extra="forbid", allow_inf_nan=False
@@ -92,7 +92,7 @@ class GripperConfig(BaseModel):
     master_spring: MasterSpring | None = None
     trigger: Trigger | None = None
     speed: int = Field(default=400, ge=1, le=32767)
-    target_speed_mm_s: float = Field(default=TARGET_SPEED_MM_S, gt=0)
+    target_close_s: float = Field(default=TARGET_CLOSE_S, gt=0)
     acceleration: int = Field(default=20, ge=1, le=254)
 
     @model_validator(mode="after")
