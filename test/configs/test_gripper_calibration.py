@@ -13,6 +13,7 @@ from vla_datacenter.configs.gripper import (
     load_gripper_config,
     read_gripper_config_snapshot,
     save_gripper_calibration,
+    save_gripper_speed,
 )
 
 _RESULT = dict(closed_count=1800, open_count=2610, offset_raw=23)
@@ -58,6 +59,48 @@ def test_atomic_save_only_changes_three_fields(site, mode):
     assert list(site.parent.iterdir()) == [site]
     with pytest.raises(GripperConfigChanged):
         save_gripper_calibration(snapshot, **_RESULT)
+
+
+@pytest.mark.parametrize("initial_speed", [None, 400])
+def test_save_speed_only_updates_top_level_speed(site, initial_speed):
+    expected = json.loads(site.read_bytes())
+    if initial_speed is not None:
+        expected["speed"] = initial_speed
+    del expected["calibration"]["target_open_mm"]
+    site.write_text(json.dumps(expected))
+    site.chmod(0o640)
+    before = site.stat()
+    snapshot = read_gripper_config_snapshot()
+    saved = save_gripper_speed(snapshot, speed=1050)
+    assert saved == read_gripper_config_snapshot()
+    assert saved.config.servo_config().speed == 1050
+    assert saved.revision != snapshot.revision
+    assert json.loads(site.read_bytes()) == {**expected, "speed": 1050}
+    assert site.stat().st_ino != before.st_ino
+    assert stat.S_IMODE(site.stat().st_mode) == 0o640
+    assert list(site.parent.iterdir()) == [site]
+
+
+@pytest.mark.parametrize("speed", [0, -1, 32768, True, 500.5, "500", None])
+def test_invalid_speed_preserves_original(site, speed):
+    raw = site.read_bytes()
+    with pytest.raises(ValueError):
+        save_gripper_speed(read_gripper_config_snapshot(), speed=speed)
+    assert site.read_bytes() == raw
+    assert list(site.parent.iterdir()) == [site]
+
+
+def test_speed_and_position_saves_reject_each_others_stale_snapshots(site):
+    initial = read_gripper_config_snapshot()
+    measured = save_gripper_calibration(initial, **_RESULT)
+    with pytest.raises(GripperConfigChanged):
+        save_gripper_speed(initial, speed=1050)
+    assert read_gripper_config_snapshot() == measured
+    saved = save_gripper_speed(measured, speed=1050)
+    with pytest.raises(GripperConfigChanged):
+        save_gripper_calibration(measured, **_RESULT)
+    assert read_gripper_config_snapshot() == saved
+    assert saved.config.calibration == measured.config.calibration
 
 
 @pytest.mark.parametrize(
@@ -106,6 +149,8 @@ def test_directory_lock_conflict_rejects_concurrent_save(site):
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(GripperConfigChanged, match="正在保存"):
             save_gripper_calibration(snapshot, **_RESULT)
+        with pytest.raises(GripperConfigChanged, match="正在保存"):
+            save_gripper_speed(snapshot, speed=1050)
     finally:
         os.close(directory)
     assert read_gripper_config_snapshot() == snapshot
@@ -117,6 +162,8 @@ def test_save_respects_read_only_config_in_writable_directory(site, monkeypatch)
     monkeypatch.setattr(os, "access", lambda path, mode: False)
     with pytest.raises(PermissionError):
         save_gripper_calibration(snapshot, **_RESULT)
+    with pytest.raises(PermissionError):
+        save_gripper_speed(snapshot, speed=1050)
     assert read_gripper_config_snapshot() == snapshot
     assert list(site.parent.iterdir()) == [site]
 

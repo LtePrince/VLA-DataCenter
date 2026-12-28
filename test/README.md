@@ -63,9 +63,12 @@ uv run pytest -q test/gripper/ test/runtime/test_arm_gripper_integration.py
 
 [触发配置测试](gripper/test_trigger_config.py) 和[探测入口测试](gripper/test_probe_st3215_gripper.py) 检查配置兼容性、角度范围、文件权限及 `observe` 只读限制。[夹爪驱动测试](gripper/test_st3215_gripper.py) 和[标定测试](gripper/test_st3215_calibration.py) 使用模拟反馈，不连接设备。
 
+[速度校正测试](gripper/test_st3215_speed.py) 用可控时钟检查计时范围、比例换算和异常失能。[内存串口测试](gripper/test_speed_calibration_pipeline.py) 从 HTTP 触发一次空爪校正，验证全闭时负载从 19.9% 升至 20% 才停止计时、只保存速度，以及重连后沿用新速度。
+
 ```sh
 uv run pytest -q test/gripper/test_trigger_config.py test/gripper/test_probe_st3215_gripper.py
 uv run pytest -q test/gripper/test_st3215_gripper.py test/gripper/test_st3215_calibration.py
+uv run pytest -q test/gripper/test_st3215_speed.py test/gripper/test_speed_calibration_pipeline.py test/interfaces/test_gripper_calibration_api.py
 ```
 
 核对[跟随流程](../docs/implement/architecture.md#夹爪触发与执行)时，启动、重连和回 HOME 后恢复都应等待 5 秒和右爪回到 56.49° ± 1°，随后左爪初始化并张开。启动、回 HOME 和人工停止不额外等待松开计时。**这套控制流程尚未经过真机联调。**

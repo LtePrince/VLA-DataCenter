@@ -13,11 +13,13 @@ from fastapi.testclient import TestClient
 
 from vla_datacenter.api.app import create_app
 from vla_datacenter.drivers.gripper.base import ServoState
+from vla_datacenter.drivers.gripper.st3215gripper import SpeedCalibration
 from vla_datacenter.runtime import Runtime, gripper_calibration, joints
 from vla_datacenter.runtime.resources import Conflict
 
 URL = "/api/gripper/calibration"
 START = URL + "/start"
+SPEED = URL + "/speed"
 CONFIRM = {"confirmed": True}
 SITE = Path(__file__).resolve().parents[2] / "configs" / "gripper_2080.json"
 
@@ -99,6 +101,11 @@ def test_query_and_invalid_commands_do_not_access_device(rig):
     assert status.headers["cache-control"] == "no-store"
     assert status.json() == {
         "state": "idle",
+        "kind": "position",
+        "speed": 400,
+        "target_speed_mm_s": 200.0,
+        "speed_blocked_reason": None,
+        "speed_result": None,
         "error": None,
         "blocked_reason": None,
         "job_id": None,
@@ -160,6 +167,7 @@ def test_preview_discard_and_stale_job_cannot_overwrite(rig):
     assert rig.path.read_bytes() == original
     rig.device.close.assert_called_once()
     assert client.post(START, json=CONFIRM).status_code == 409
+    assert client.post(SPEED, json=CONFIRM).status_code == 409
     assert client.post(URL + "/save", json={**job, "open_count": 33}).status_code == 422
     assert client.post(URL + "/cancel", json=job).status_code == 409
     discarded = client.post(URL + "/discard", json=job).json()
@@ -290,5 +298,93 @@ def test_shutdown_waits_for_driver_cleanup(rig):
     wait(rig.client, "closing")
     rig.runtime.close()
     assert rig.runtime.gripper_manager.calibration.status()["state"] == "cancelled"
+    rig.device.close.assert_called_once()
+    assert not rig.resources.calibrating
+
+
+def test_speed_requires_confirmation_and_existing_20_percent_limit(rig):
+    client = rig.client
+    assert client.post(SPEED, json={"confirmed": False}).status_code == 409
+    for key in ("speed", "target_speed_mm_s", "acceleration"):
+        assert client.post(SPEED, json={**CONFIRM, key: 5}).status_code == 422
+    data = json.loads(rig.path.read_bytes())
+    data["calibration"]["max_torque_pct"] = 10
+    rig.path.write_text(json.dumps(data))
+    assert "20%" in client.get(URL).json()["speed_blocked_reason"]
+    assert client.post(SPEED, json=CONFIRM).status_code == 409
+    rig.factory.assert_not_called()
+
+
+def test_speed_requires_valid_mechanical_calibration(rig):
+    assert rig.client.post(SPEED, json=CONFIRM).status_code == 202
+    assert "零点" in wait(rig.client, "failed")["error"]
+    rig.device.calibrate_speed.assert_not_called()
+    rig.device.close.assert_called_once()
+
+
+@pytest.fixture
+def measuring_speed(rig):
+    rig.device.state = replace(
+        rig.device.state,
+        position=287,
+        goal=187,
+        offset=0,
+        low=0,
+        goal_speed=400,
+        acceleration=20,
+    )
+    rig.device.read.side_effect = lambda: rig.device.state
+    rig.release.clear()
+
+    def measure(distance_mm, target_speed_mm_s, *, on_phase, cancelled):
+        assert (distance_mm, target_speed_mm_s) == (110, 200)
+        on_phase("closing")
+        while not rig.release.wait(0.005):
+            if cancelled():
+                raise InterruptedError("已停止")
+        rig.device.state = replace(rig.device.state, goal_speed=800)
+        return SpeedCalibration(110, 1.1, 100, 400, 800, 200)
+
+    rig.device.calibrate_speed.side_effect = measure
+    response = rig.client.post(SPEED, json=CONFIRM)
+    assert response.status_code == 202 and response.json()["kind"] == "speed"
+    rig.job = {"job_id": response.json()["job_id"]}
+    wait(rig.client, "closing")
+    return rig
+
+
+def test_cancel_speed_excludes_other_jobs_and_preserves_file(measuring_speed):
+    rig = measuring_speed
+    original = rig.path.read_bytes()
+    for action in (START, SPEED):
+        assert rig.client.post(action, json=CONFIRM).status_code == 409
+    cancel = URL + "/cancel"
+    assert rig.client.post(cancel, json={"job_id": "0" * 32}).status_code == 409
+    assert rig.client.post(cancel, json=rig.job).status_code == 202
+    assert wait(rig.client, "cancelled")["speed_result"] is None
+    assert rig.path.read_bytes() == original
+    assert not rig.resources.calibrating
+    rig.device.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["changed", "unwritable"])
+def test_speed_save_failure_restores_old_ram_speed(
+    measuring_speed, failure, monkeypatch
+):
+    rig = measuring_speed
+    if failure == "changed":
+        data = json.loads(rig.path.read_bytes())
+        data["calibration"]["target_open_mm"] = 100
+        rig.path.write_text(json.dumps(data))
+    else:
+        monkeypatch.setattr(
+            gripper_calibration, "save_gripper_speed", Mock(side_effect=PermissionError)
+        )
+    original = rig.path.read_bytes()
+    rig.release.set()
+    status = wait(rig.client, "failed")
+    assert status["speed_result"] is None and status["speed"] == 400
+    assert rig.path.read_bytes() == original
+    rig.device.set_speed.assert_called_once_with(400)
     rig.device.close.assert_called_once()
     assert not rig.resources.calibrating

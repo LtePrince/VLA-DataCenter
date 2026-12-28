@@ -46,6 +46,22 @@ def start(body: StartCalibration, response: Response, grippers: GripperDep):
 
 
 @router.post(
+    "/speed",
+    dependencies=[Depends(validate_post)],
+    status_code=202,
+    summary="空爪测量闭合时间，校正并保存速度上限",
+)
+def speed(body: StartCalibration, response: Response, grippers: GripperDep):
+    response.headers.update(NO_STORE)
+    try:
+        return grippers.calibration.start(confirmed=body.confirmed, kind="speed")
+    except Conflict as exc:
+        raise HTTPException(409, str(exc), headers=NO_STORE) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, "无法启动速度校正", headers=NO_STORE) from exc
+
+
+@router.post(
     "/{action}",
     dependencies=[Depends(validate_post)],
     summary="停止寻端、保存标定结果或放弃预览",

@@ -39,7 +39,7 @@ src/vla_datacenter/
 │   ├── motion_manager.py    双臂运动任务、影子模式与回 HOME
 │   ├── home.py、motion.py   HOME 配置与双臂运动控制循环
 │   ├── gripper_manager.py   夹爪配置检查、对象创建与状态快照
-│   ├── gripper_calibration.py 左夹爪寻端任务和标定结果
+│   ├── gripper_calibration.py 左夹爪寻端、速度校正及结果保存
 │   ├── grippers.py          右爪回弹、触发判断与两爪采样
 │   ├── gripper_worker.py    左爪串口线程、动作执行与反馈快照
 │   ├── home_gripper.py      回 HOME 前卸力和到位后张开
@@ -173,6 +173,14 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 [左爪驱动探测脚本](../../test/gripper/probe_st3215_gripper.py) 复用站点配置的 `servo_config()`。`observe` 只允许 `read`，无标定时隐藏开度。托管模式下，`enable` 和 `disable` 只切换扭矩开关，允许目标与实测位置不同。`move-closed` 打开连接后直接调用一次 `ST3215Gripper.grip()`，打印即时回读后关闭连接。它沿用当前运行限矩，跳过初始化和卸力。见[现场操作说明](../../test/README.md#st3215-左爪驱动检查)。
 
+### ST3215 速度校正
+
+`ST3215Gripper.calibrate_speed(distance_mm, target_speed_mm_s)` 由设置页单独触发。站点传入 `calibration.target_open_mm` 和 `target_speed_mm_s`，分别为工作间距和两指总间距的目标平均变化速度。驱动按当前标定换算张开目标，沿用普通张开的到位条件和连续 3 帧超载保护。
+
+张开到位后，用单调时钟从下发 `grip_count` 开始计时。夹紧时持续回读，首次收到 `load >= 200` 且 `position <= closed_count + 3` 的反馈即结束计时。这里使用 `PRESENT_LOAD` 幅值作为夹紧判据，`torque` 是运行限矩的设定值，运动前就可等于 200。提前达到负载阈值、单程超过 12 秒或收到停止请求时，驱动尝试失能并中止校正。
+
+确认失能后按 `round(old_speed * elapsed_s * target_speed_mm_s / distance_mm)` 计算新速度上限，写入 RAM 并回读。结果须在 1～32767 内。加速度沿用配置值，全程只测一次，不追加验证动作。示例中 110 mm 的目标耗时是 0.55 秒，若原速度为 400，实测耗时为 1.10 秒，校正值为 800。全程平均速度包含加减速和夹紧时间，比例换算只能估计新设定。见[驱动计时测试](../../test/gripper/test_st3215_speed.py)和[速度校正全流程测试](../../test/gripper/test_speed_calibration_pipeline.py)。
+
 ### 左夹爪标定接口
 
 [标定路由](../../src/vla_datacenter/api/gripper.py) 通过 `GripperManager.calibration` 访问[后台任务](../../src/vla_datacenter/runtime/gripper_calibration.py)。下表路径均以 `/api/gripper/calibration` 为前缀。所有写请求均接受同源 JSON，响应包含最新状态。
@@ -181,15 +189,18 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 | --- | --- | --- |
 | GET | 无 | 仅查询配置与任务状态，不打开串口 |
 | POST `/start` | `{"confirmed":true}` | 202，独占左爪串口执行寻端 |
+| POST `/speed` | `{"confirmed":true}` | 202，独占左爪串口测量闭合时间并自动保存速度 |
 | POST `/cancel` | `{"job_id":"…"}` | 202，请求停止，继续轮询至结束 |
 | POST `/save` | `{"job_id":"…"}` | 200，只写当前任务在服务端产生的结果 |
 | POST `/discard` | `{"job_id":"…"}` | 200，丢弃预览，不访问设备或改写配置 |
 
-`state` 按 `idle → starting → closing → opening → ready → saved` 变化。放弃后回到 `idle`，中止或失败分别为 `cancelled`、`failed`。`current` 和 `result` 分别表示现场值和待确认值，含机械端点 `closed_count`、`open_count`、最大指尖间距 `open_mm`、工作张开间距 `target_open_mm`、对应的编码器目标 `target_open_count`、夹持目标 `grip_count` 和零点偏移 `offset_raw`。响应另含 `servo_id`、`job_id`、`error` 和 `blocked_reason`。未确认操作、任务冲突或旧任务编号返回 409，写入失败返回 503。每个运行实例只保留一个预览，刷新页面不影响任务。
+行程标定（`kind=position`）按 `idle → starting → closing → opening → ready → saved` 变化。放弃后回到 `idle`，中止或失败分别为 `cancelled`、`failed`。`current` 和 `result` 分别表示现场值和待确认值，含机械端点 `closed_count`、`open_count`、最大指尖间距 `open_mm`、工作张开间距 `target_open_mm`、对应的编码器目标 `target_open_count`、夹持目标 `grip_count` 和零点偏移 `offset_raw`。响应另含 `servo_id`、`job_id`、`error` 和 `blocked_reason`。未确认操作、任务冲突或旧任务编号返回 409，手动保存失败返回 503。每个运行实例只保留一个预览，刷新页面不影响任务。
+
+速度校正（`kind=speed`）与行程标定共用任务和停止接口。有待处理的行程预览时不能启动。查询返回当前 `speed`、`target_speed_mm_s` 和 `speed_blocked_reason`。校正流程为 `starting → opening → closing → saved`，取消或失败分别进入 `cancelled` 或 `failed`。成功后 `speed_result` 返回 `distance_mm`、`elapsed_s`、`measured_mm_s`、`end_load`、`old_speed` 和 `new_speed`，同时写入程序日志。页面结果保留至下次启动标定或服务重启。
 
 启动和保存与双臂任务、单臂人工控制和录制互斥。寻端前检查型号、ID、故障、模式和电压，允许重装导致旧标定失效。恢复参数并确认失能后，复核零点在标定过程中未改变，且舵机限位覆盖夹持目标与两个端点。取消与服务退出均通知驱动停止寻端，待失能、恢复和关闭串口后释放占用。清理失败时报告错误。
 
-保存时核对配置路径及内容版本，在原目录加锁，校验并原子替换 `VLA_GRIPPER_CONFIG` 指向的文件。仅更新 `calibration.closed_count`、`calibration.open_count` 和 `calibration.offset_raw`，保留原文件权限及其他字段。预览和保存均不写 EEPROM。见[接口测试](../../test/interfaces/test_gripper_calibration_api.py)和[内存串口全流程测试](../../test/gripper/test_calibration_pipeline.py)。
+保存时核对配置路径及内容版本，在原目录加锁，校验并原子替换 `VLA_GRIPPER_CONFIG` 指向的文件。行程标定仅更新 `calibration.closed_count`、`calibration.open_count` 和 `calibration.offset_raw`。速度校正仅更新顶层 `speed`，写回配置失败时尝试在已失能的舵机上恢复旧速度。两种操作均保留原文件权限及其他字段，不写 EEPROM。见[接口测试](../../test/interfaces/test_gripper_calibration_api.py)和[内存串口全流程测试](../../test/gripper/test_calibration_pipeline.py)。
 
 ### ST3215 寄存器
 

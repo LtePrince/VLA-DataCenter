@@ -5,6 +5,7 @@
   "manage_follower": true,
   "open_on_start": true,
   "speed": 400,
+  "target_speed_mm_s": 200.0,
   "acceleration": 20,
   "trigger": {
     "press_deg": 19.5,

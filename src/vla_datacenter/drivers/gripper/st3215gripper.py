@@ -3,7 +3,7 @@
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from vla_datacenter.configs.st3215gripper import CALIBRATION_SPAN, ST3215GripperConfig
 from vla_datacenter.types.st3215 import ServoMode
@@ -14,6 +14,19 @@ from .st3215servo import ST3215Servo
 _log = logging.getLogger(__name__)
 
 MOVE_LOAD_LIMIT_PCT = 10
+SPEED_CALIBRATION_LOAD = 200  # PRESENT_LOAD 每格 0.1%，20% 为夹紧计时终点
+
+
+@dataclass(frozen=True, slots=True)
+class SpeedCalibration:
+    """一次空爪闭合的实测值和按比例校正的速度上限。"""
+
+    distance_mm: float
+    elapsed_s: float
+    measured_mm_s: float
+    old_speed: int
+    new_speed: int
+    end_load: int
 
 
 class ST3215Gripper:
@@ -25,6 +38,7 @@ class ST3215Gripper:
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
     _CALIBRATION_STILL_FRAMES = 20  # 两个方向确认端点所需的连续相同位置帧数
     _CALIBRATION_TIMEOUT = 30.0  # 每个方向的最长寻端时间，单位为秒
+    _SPEED_TIMEOUT = 12.0  # 速度校正单程超时，单位为秒
 
     def __init__(
         self,
@@ -143,10 +157,16 @@ class ST3215Gripper:
         if span == 0:
             raise ValueError("夹爪全闭位置与张开目标重合")
         position = round(config.closed_count + opening * span)
+        return self._move_and_wait(position)
 
+    def _move_and_wait(
+        self, position: int, check: Callable[[ServoState], None] | None = None
+    ) -> bool:
         overload_frames = 0
         state = self._move_to(position)
         while True:
+            if check is not None:
+                check(state)
             overload_frames = (
                 overload_frames + 1 if state.load > self._LOAD_LIMIT else 0
             )
@@ -183,6 +203,101 @@ class ST3215Gripper:
         """张开夹爪，然后按配置同步一次运动参数。"""
         self.move(1.0)
         self.initialize()
+
+    def calibrate_speed(
+        self,
+        distance_mm: float,
+        target_speed_mm_s: float,
+        *,
+        on_phase: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> SpeedCalibration:
+        """空爪从工作开度夹紧一次，失能后校正速度上限并回读。
+
+        distance_mm 为当前工作张开距离，target_speed_mm_s 为目标全程平均速度。
+        计时从下发夹持指令到首次读到全闭附近的 20% 负载，包含加减速。
+        """
+        config = self._config
+        old_speed = config.speed
+        if distance_mm <= 0 or target_speed_mm_s <= 0 or old_speed <= 0:
+            raise ValueError("校正距离和速度须为正数")
+        if config.target_open_count <= config.closed_count + self._POSITION_TOLERANCE:
+            raise ValueError("校正需要有效的张开行程")
+        if config.torque_limit != SPEED_CALIBRATION_LOAD:
+            raise ValueError("速度校正需将运行限矩配置为 20%")
+        before = self.read()
+        if before.mode != ServoMode.POSITION or before.fault:
+            raise RuntimeError("速度校正需要舵机处于无故障的位置模式")
+
+        def check(state: ServoState) -> None:
+            if cancelled and cancelled():
+                raise InterruptedError("速度校正已停止")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("速度校正超时，未确认张开到位或夹紧负载")
+            if (
+                state.mode != ServoMode.POSITION
+                or state.fault
+                or state.torque != config.torque_limit
+                or state.offset != before.offset
+            ):
+                raise RuntimeError("速度校正期间舵机模式、故障状态或限矩异常")
+
+        if before.enabled:
+            self.disable()
+        if before.torque != config.torque_limit:
+            self.set_torque_limit(config.torque_limit)
+        if on_phase:
+            on_phase("opening")
+        deadline = time.monotonic() + self._SPEED_TIMEOUT
+        check(self.state)
+        released = False
+        try:
+            if not self._move_and_wait(config.target_open_count, check):
+                released = True  # 张开超载已由运动循环失能。
+                raise RuntimeError("速度校正张开时超载，已失能")
+            if on_phase:
+                on_phase("closing")
+            check(self.state)
+            started = time.monotonic()
+            deadline = started + self._SPEED_TIMEOUT
+            # 正常夹持越过全闭点加压。不能用 move(0)，它在 10% 负载时会卸力。
+            state = self._move_to(config.grip_count)
+            while True:
+                elapsed = time.monotonic() - started
+                check(state)
+                if state.load >= SPEED_CALIBRATION_LOAD:
+                    if state.position > config.closed_count + self._POSITION_TOLERANCE:
+                        raise RuntimeError(
+                            "夹爪未到全闭位置已达到 20% 负载，请检查遮挡"
+                        )
+                    if (
+                        not state.enabled
+                        or state.goal != config.grip_count
+                        or state.goal_speed != old_speed
+                        or state.acceleration != config.acceleration
+                    ):
+                        raise RuntimeError("夹持目标或运动参数回读不符")
+                    break
+                time.sleep(0.005)
+                state = self.read()
+        finally:
+            if not released:
+                self.disable()
+
+        new_speed = round(old_speed * elapsed * target_speed_mm_s / distance_mm)
+        if not 1 <= new_speed <= 32767:
+            raise ValueError("校正速度超出舵机可用范围")
+        if cancelled and cancelled():
+            raise InterruptedError("速度校正已停止")
+        self.set_speed(new_speed)
+        return SpeedCalibration(
+            distance_mm,
+            elapsed,
+            distance_mm / elapsed,
+            old_speed,
+            new_speed,
+            state.load,
+        )
 
     def calibrate(
         self,

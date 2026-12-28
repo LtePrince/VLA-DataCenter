@@ -1,22 +1,38 @@
-"""单次左夹爪标定。串口只由寻端线程持有，预览与保存均不访问设备。"""
+"""左夹爪行程标定与速度校正共用一个任务和串口。"""
 
 import logging
+from dataclasses import asdict
 from threading import Event, Thread
+from typing import Literal
 from uuid import uuid4
 
 from vla_datacenter.configs.gripper import (
+    TARGET_SPEED_MM_S,
     Calibration,
     GripperConfig,
     GripperConfigChanged,
     GripperConfigSnapshot,
     read_gripper_config_snapshot,
     save_gripper_calibration,
+    save_gripper_speed,
+)
+from vla_datacenter.drivers.gripper.st3215gripper import (
+    SPEED_CALIBRATION_LOAD,
+    SpeedCalibration,
 )
 from vla_datacenter.runtime.devices import open_devices
 from vla_datacenter.runtime.gripper_worker import create_follower, validate_follower
 from vla_datacenter.runtime.resources import Conflict, ResourceManager
 
 _log = logging.getLogger(__name__)
+
+
+def _speed_issue(config: GripperConfig | None) -> str | None:
+    if not config or not config.calibration:
+        return "请先完成左夹爪行程标定"
+    if config.calibration.max_torque_pct * 10 != SPEED_CALIBRATION_LOAD:
+        return "速度校正需要 20% 运行限矩"
+    return None
 
 
 def _configuration() -> tuple[GripperConfigSnapshot | None, str | None]:
@@ -55,6 +71,8 @@ class GripperCalibration:
         self._worker: Thread | None = None
         self._cancel = Event()
         self._state = "idle"
+        self._kind = "position"
+        self._speed_result: SpeedCalibration | None = None
         self._job_id: str | None = None
         self._error: str | None = None
         self._source: GripperConfigSnapshot | None = None
@@ -70,6 +88,15 @@ class GripperCalibration:
                 issue = issue or self._resources.manual_issue()
             return {
                 "state": self._state,
+                "kind": self._kind,
+                "speed": config.speed if config else None,
+                "target_speed_mm_s": config.target_speed_mm_s
+                if config
+                else TARGET_SPEED_MM_S,
+                "speed_blocked_reason": _speed_issue(config),
+                "speed_result": asdict(self._speed_result)
+                if self._state == "saved" and self._speed_result
+                else None,
                 "job_id": self._job_id,
                 "servo_id": config.servo_id if config else None,
                 "current": _values(config),
@@ -78,7 +105,9 @@ class GripperCalibration:
                 "blocked_reason": issue,
             }
 
-    def start(self, *, confirmed: bool) -> dict:
+    def start(
+        self, *, confirmed: bool, kind: Literal["position", "speed"] = "position"
+    ) -> dict:
         if confirmed is not True:
             raise Conflict("请确认左夹爪空载且整个开合行程无遮挡")
         with self._resources.manual_arm(), self._resources.lock:
@@ -87,14 +116,18 @@ class GripperCalibration:
             source, issue = _configuration()
             if issue:
                 raise Conflict(issue)
+            if kind == "speed" and (reason := _speed_issue(source.config)):
+                raise Conflict(reason)
             self._job_id = uuid4().hex
+            self._kind = kind
+            self._speed_result = None
             self._state = "starting"
             self._source = source
             self._error = None
             self._cancel.clear()
             self._resources.calibrating = True
             self._worker = Thread(
-                target=self._run, args=(source.config,), name="left-gripper-calibration"
+                target=self._run, args=(source,), name="left-gripper-calibration"
             )
             try:
                 self._worker.start()
@@ -133,22 +166,65 @@ class GripperCalibration:
             validate_follower(after, result)
             return result
 
-    def _run(self, config: GripperConfig) -> None:
+    def _calibrate_speed(self, source: GripperConfigSnapshot) -> None:
+        config = source.config
+        follower = create_follower(config)
+        with open_devices(follower):
+            validate_follower(follower.read(), config)
+            result = follower.calibrate_speed(
+                config.calibration.target_open_mm,
+                config.target_speed_mm_s,
+                on_phase=self._phase,
+                cancelled=self._cancel.is_set,
+            )
+            try:
+                after = follower.state
+                if after is None or after.enabled:
+                    raise RuntimeError("速度校正结束后未确认左夹爪失能")
+                validate_follower(after, config)
+                with self._resources.lock:
+                    if self._cancel.is_set():
+                        raise InterruptedError("速度校正已停止")
+                    save_gripper_speed(source, speed=result.new_speed)
+                    self._speed_result = result
+            except Exception:
+                # 取消或保存失败时，在已失能的舵机上恢复旧速度。
+                if follower.state is not None and not follower.state.enabled:
+                    follower.set_speed(result.old_speed)
+                raise
+        _log.info(
+            "左夹爪速度校正 %.2f mm，耗时 %.4f s，平均 %.2f mm/s，"
+            "目标 %.2f mm/s，触发负载 %d，speed %d → %d",
+            result.distance_mm,
+            result.elapsed_s,
+            result.measured_mm_s,
+            config.target_speed_mm_s,
+            result.end_load,
+            result.old_speed,
+            result.new_speed,
+        )
+
+    def _run(self, source: GripperConfigSnapshot) -> None:
         error = None
         result = None
         try:
-            result = self._measure(config)
+            if self._kind == "speed":
+                self._calibrate_speed(source)
+            else:
+                result = self._measure(source.config)
         except InterruptedError:
             if not self._cancel.is_set():
                 error = "左夹爪通信中断，请核对失能状态"
         except Exception as exc:
-            _log.exception("左夹爪自动标定失败")
+            _log.exception("左夹爪标定失败，类型 %s", self._kind)
             error = str(exc) or "左夹爪标定失败"
         with self._resources.lock:
             self._resources.calibrating = False
             self._worker = None
             if error:
                 self._state, self._error = "failed", error
+            elif self._speed_result is not None:
+                self._state = "saved"
             elif self._cancel.is_set():
                 self._state = "cancelled"
             else:
@@ -161,7 +237,7 @@ class GripperCalibration:
     def cancel(self, job_id: str) -> dict:
         with self._resources.lock:
             self._check_job(job_id)
-            if not self._resources.calibrating:
+            if not self._resources.calibrating or self._speed_result is not None:
                 raise Conflict("标定任务已结束，请刷新查看结果")
             self._cancel.set()
             return self.status()

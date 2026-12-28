@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Self
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .st3215gripper import CALIBRATION_SPAN, ST3215GripperConfig
 
 REST_TOLERANCE_DEG = 1.0
+TARGET_SPEED_MM_S = 200.0
 _MAX_CONFIG_BYTES = 16384
 _CALIBRATION_CONFIG = ConfigDict(
     frozen=True, strict=True, extra="forbid", allow_inf_nan=False
@@ -90,6 +92,7 @@ class GripperConfig(BaseModel):
     master_spring: MasterSpring | None = None
     trigger: Trigger | None = None
     speed: int = Field(default=400, ge=1, le=32767)
+    target_speed_mm_s: float = Field(default=TARGET_SPEED_MM_S, gt=0)
     acceleration: int = Field(default=20, ge=1, le=254)
 
     @model_validator(mode="after")
@@ -210,6 +213,28 @@ def save_gripper_calibration(
     offset_raw: int,
 ) -> GripperConfigSnapshot:
     """只写回左爪两端和零点偏移，现场文件省略的默认项仍然省略。"""
+
+    def update(data: dict) -> None:
+        if not data.get("calibration"):
+            raise ValueError("未配置夹爪标定参数")
+        data["calibration"].update(
+            closed_count=closed_count, open_count=open_count, offset_raw=offset_raw
+        )
+
+    return _save_config(snapshot, update)
+
+
+def save_gripper_speed(
+    snapshot: GripperConfigSnapshot, *, speed: int
+) -> GripperConfigSnapshot:
+    """只写回校正后的舵机速度上限原值。"""
+    return _save_config(snapshot, lambda data: data.update(speed=speed))
+
+
+def _save_config(
+    snapshot: GripperConfigSnapshot, update: Callable[[dict], None]
+) -> GripperConfigSnapshot:
+    """在原文件内容上修改指定字段，验证完整配置后原子替换。"""
     import fcntl
 
     path = snapshot.path
@@ -224,11 +249,7 @@ def save_gripper_calibration(
         if not os.access(path, os.W_OK):
             raise PermissionError("夹爪配置文件不可写")
         data = json.loads(raw)
-        if not data.get("calibration"):
-            raise ValueError("未配置夹爪标定参数")
-        data["calibration"].update(
-            closed_count=closed_count, open_count=open_count, offset_raw=offset_raw
-        )
+        update(data)
         encoded = (
             json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         ).encode()
