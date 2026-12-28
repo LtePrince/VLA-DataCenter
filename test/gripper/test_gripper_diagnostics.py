@@ -4,7 +4,7 @@ import pytest
 
 from vla_datacenter.runtime.gripper_manager import GripperManager
 
-from .test_gripper_2080 import _until
+from .test_gripper_2080 import _OPEN_MM, _until
 from .test_gripper_2080 import station as station
 
 
@@ -42,4 +42,6 @@ def test_temperature_is_sampled_without_controlling_motion(station):
     manager = GripperManager()
     manager.publish(sample)
     grip = manager.status(shadow="on", homing=False, closed=False)["follower_grip"]
-    assert grip == dict(width_mm=179, load=0, torque_limit=200, phase="following")
+    assert grip == dict(
+        width_mm=pytest.approx(_OPEN_MM), load=0, torque_limit=200, phase="following"
+    )

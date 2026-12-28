@@ -8,7 +8,7 @@ import pytest
 
 from vla_datacenter.runtime.home_gripper import open_home_release
 
-from .test_gripper_2080 import _DISABLE, _GRIP, _OPEN, _until
+from .test_gripper_2080 import _CONTACT, _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _until
 from .test_gripper_2080 import station as station
 from .test_home_gripper import _finish
 
@@ -17,8 +17,8 @@ from .test_home_gripper import _finish
 def test_standalone_home_first_disables_without_taking_over(station, enabled):
     port = station.port
     port.reg[40] = enabled
-    struct.pack_into("<H", port.reg, 42, 1700)
-    struct.pack_into("<H", port.reg, 56, 2015)
+    struct.pack_into("<H", port.reg, 42, _GRIP_GOAL)
+    struct.pack_into("<H", port.reg, 56, 381)
     with open_home_release(lambda: None):
         assert port.is_open and not port.reg[40]
         assert port.writes == [_DISABLE]
@@ -53,7 +53,7 @@ def test_shadow_home_waits_for_new_release_before_rearming(station):
     pair = station.connect()
     _until(pair, lambda _: pair.ready)
     station.msg.value = 18
-    _until(pair, lambda s: s["follower_count"] == 1928)
+    _until(pair, lambda s: s["follower_count"] == _CONTACT)
     writes = station.port.writes
     assert writes[-1] == _GRIP
     station.sdk.get_gripper_status.reset_mock()

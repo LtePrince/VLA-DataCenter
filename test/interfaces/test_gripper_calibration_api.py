@@ -105,10 +105,12 @@ def test_query_and_invalid_commands_do_not_access_device(rig):
         "servo_id": 1,
         "result": None,
         "current": dict(
-            closed_count=1921,
-            open_count=2722,
-            grip_count=1821,
-            open_mm=179.0,
+            closed_count=287,
+            open_count=1339,
+            grip_count=187,
+            open_mm=178.0,
+            target_open_mm=110,
+            target_open_count=937,
             offset_raw=0,
         ),
     }
@@ -146,7 +148,13 @@ def test_preview_discard_and_stale_job_cannot_overwrite(rig):
     preview = wait(client, "ready")
     assert preview["current"]["offset_raw"] == 0
     assert preview["result"] == dict(
-        closed_count=1940, open_count=2748, grip_count=1840, open_mm=179, offset_raw=7
+        closed_count=1940,
+        open_count=2748,
+        grip_count=1840,
+        open_mm=178,
+        offset_raw=7,
+        target_open_mm=110,
+        target_open_count=2439,
     )
     assert client.get(URL).json() == preview
     assert rig.path.read_bytes() == original

@@ -46,7 +46,7 @@ class ServoState:
     goal_speed: int = 0  # 46～47，运行速度设定原值，含方向位
     pending: bool = False  # 64，是否有待执行的异步写指令
     fault: int = 0  # 65，舵机故障位掩码，保留同时出现的各项故障
-    opening: float | None = None  # 归一化开度，0 全闭，1 全开，未换算时为 None
+    opening: float | None = None  # 工作开度，0 全闭，1 张开到目标，未换算时为 None
 
 
 @runtime_checkable
@@ -71,7 +71,7 @@ class Gripper[State](DeviceDriver, Protocol):
         ...
 
     def move(self, opening: float) -> bool:
-        """移动到指定开度（0.0 全闭，1.0 全开）。到位返回 True，超载失能返回 False。"""
+        """0.0 全闭，1.0 张开到目标。到位返回 True，超载失能返回 False。"""
         ...
 
     def grip(self) -> None:

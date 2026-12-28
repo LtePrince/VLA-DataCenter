@@ -5,7 +5,6 @@ import math
 import os
 import time
 from dataclasses import replace
-from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -18,7 +17,10 @@ from vla_datacenter.drivers.gripper import ServoState, agx
 from vla_datacenter.drivers.gripper.st3215gripper import ST3215Gripper
 from vla_datacenter.runtime import gripper_worker, grippers, motion
 
-_CONFIG = Path(__file__).resolve().parents[2] / "configs/gripper_2080.json"
+from ..gripper.test_gripper_2080 import _CLOSED, _CONFIG, _GRIP_GOAL, _OPEN_GOAL
+
+_INITIAL = _CLOSED + 260
+_OBJECT = _CLOSED + 179
 _HOME = [4.0] + [0.0] * 6
 _ZERO = [0.0] * 7
 
@@ -27,9 +29,9 @@ def _follower():
     # 接管时保留上次夹持的旧目标，实测位置已经不同。
     follower = Mock(spec=ST3215Gripper)
     follower.state = ServoState(
-        position=2181,
-        goal=1700,
-        feedback_goal=2181,
+        position=_INITIAL,
+        goal=_GRIP_GOAL,
+        feedback_goal=_INITIAL,
         enabled=False,
         torque=200,
         max_torque=1000,
@@ -42,7 +44,7 @@ def _follower():
         moving=False,
         model=2825,
         servo_id=1,
-        opening=(2181 - 1921) / (2722 - 1921),
+        opening=(_INITIAL - _CLOSED) / (_OPEN_GOAL - _CLOSED),
     )
 
     def update(**kwargs):
@@ -50,12 +52,24 @@ def _follower():
 
     def move(opening):
         assert opening == 1.0
-        update(position=2722, goal=2722, feedback_goal=2722, enabled=True, opening=1.0)
+        update(
+            position=_OPEN_GOAL,
+            goal=_OPEN_GOAL,
+            feedback_goal=_OPEN_GOAL,
+            enabled=True,
+            opening=1.0,
+        )
         return True
 
     def grip():
         # 模拟夹到物体，负载上升且实测位置没有达到目标。
-        update(position=2100, goal=1821, enabled=True, load=180, opening=179 / 801)
+        update(
+            position=_OBJECT,
+            goal=_GRIP_GOAL,
+            enabled=True,
+            load=180,
+            opening=(_OBJECT - _CLOSED) / (_OPEN_GOAL - _CLOSED),
+        )
 
     follower.read.side_effect = lambda: follower.state
     follower.move.side_effect = move
@@ -228,7 +242,7 @@ def test_release_does_not_block_arm_tracking_or_replay_intermediate_grips(manage
     rig = managed
     follower = rig.follower
     _tick(rig, 19.5)
-    sample = _until(rig, lambda s: s["follower_count"] == 2100)
+    sample = _until(rig, lambda s: s["follower_count"] == _OBJECT)
     assert sample["grip_requested"] and sample["follower_load"] == 180
     follower.grip.assert_called_once_with()
     # 暂停左爪张开，确认执行 move 的线程和双臂线程独立。
@@ -260,7 +274,7 @@ def test_release_does_not_block_arm_tracking_or_replay_intermediate_grips(manage
         assert not sample["grip_requested"]
     finally:
         resume.set()
-    _until(rig, lambda s: s["follower_count"] == 2722)
+    _until(rig, lambda s: s["follower_count"] == _OPEN_GOAL)
     follower.grip.assert_called_once_with()
     assert follower.move.call_args_list == [call(1.0), call(1.0)]
 
@@ -269,7 +283,7 @@ def test_release_does_not_block_arm_tracking_or_replay_intermediate_grips(manage
 def test_stop_keeps_arms_holding_until_open_is_done(managed, home):
     rig = managed
     _tick(rig, 18)
-    _until(rig, lambda s: s["follower_count"] == 2100)
+    _until(rig, lambda s: s["follower_count"] == _OBJECT)
     opening, held = Event(), Event()
     move, send = rig.follower.move.side_effect, rig.right.move_mit
 
@@ -305,7 +319,7 @@ def test_stop_keeps_arms_holding_until_open_is_done(managed, home):
 def test_gripper_failure_clears_snapshot_and_stops_both_arms(managed, fault):
     rig = managed
     _tick(rig, 18)
-    _until(rig, lambda s: s["follower_count"] == 2100)
+    _until(rig, lambda s: s["follower_count"] == _OBJECT)
     if fault == "master":
         rig.master.get_gripper_status.side_effect = lambda: None
     elif fault == "can":
@@ -398,12 +412,15 @@ def test_standalone_home_opens_left_only_after_arrival(rig, goal):
 @pytest.mark.parametrize("cancel", [False, True])
 def test_home_detects_overload_and_cancellation_during_opening(rig, cancel):
     stop = Event()
+    move = rig.follower.move.side_effect
 
     def interrupt(opening):
         assert opening == 1.0
         if cancel:
+            # 成功到位时先同步模拟舵机的目标和使能位，再通知双臂取消。
+            arrived = move(opening)
             stop.set()
-            return True
+            return arrived
         # move 遇阻会自行失能并返回 False。
         rig.follower.state = replace(rig.follower.state, enabled=False)
         return False
@@ -419,7 +436,7 @@ def test_home_detects_overload_and_cancellation_during_opening(rig, cancel):
 def test_shadow_home_reuses_connection_and_waits_for_new_release(managed):
     rig = managed
     _tick(rig, 18)
-    _until(rig, lambda s: s["follower_count"] == 2100)
+    _until(rig, lambda s: s["follower_count"] == _OBJECT)
     rig.master.get_gripper_status.reset_mock()
     rig.master.move_gripper_deg.reset_mock()
     rig.pair.home(_HOME, _ZERO, Event(), resume_shadow=True)
@@ -427,7 +444,7 @@ def test_shadow_home_reuses_connection_and_waits_for_new_release(managed):
     rig.master.move_gripper_deg.assert_not_called()
     assert not rig.pair.ready and rig.pair.gripper_snapshot is None
     rig.follower.close.assert_not_called()
-    assert not rig.follower.state.enabled and rig.follower.state.position == 2722
+    assert not rig.follower.state.enabled and rig.follower.state.position == _OPEN_GOAL
 
     for _ in range(270):
         _tick(rig, 18)

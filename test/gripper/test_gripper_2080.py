@@ -16,7 +16,13 @@ from vla_datacenter.runtime import grippers
 from .test_st3215_feedback import _REGISTERS
 
 _CONFIG = Path(__file__).resolve().parents[2] / "configs/gripper_2080.json"
-_GRIP_GOAL = 1921 - 100
+# 2080 全行程 287～1339 格对应 0～178 mm，110 mm 的工作目标取整到 937 格。
+_CLOSED = 287
+_MAX_OPEN = 1339
+_OPEN_GOAL = 937
+_OPEN_MM = (_OPEN_GOAL - _CLOSED) * 178 / (_MAX_OPEN - _CLOSED)
+_GRIP_GOAL = _CLOSED - 100
+_CONTACT = _CLOSED + 7
 
 
 class MemoryPort:
@@ -67,12 +73,12 @@ class MemoryPort:
                 self.reg[40] = 1
                 struct.pack_into("<H", self.reg, 67, goal)
                 if goal == _GRIP_GOAL:
-                    struct.pack_into("<HHH", self.reg, 56, 1928, 0, 200)
+                    struct.pack_into("<HHH", self.reg, 56, _CONTACT, 0, 200)
                     struct.pack_into("<H", self.reg, 69, 0x8000 | 47)
                     if self.reject_grip:
                         error = 0x20
                 else:
-                    assert goal == 2722
+                    assert _CLOSED <= goal <= _MAX_OPEN
                     assert not self.unload_reads and self.reg[60] == 0
                     load = 101 if self.obstruct_open else 0
                     struct.pack_into("<HHH", self.reg, 56, goal, 0, load)
@@ -147,7 +153,7 @@ def _until(pair, done):
     pytest.fail("未在截止时间内收到预期反馈")
 
 
-_OPEN = struct.pack("<BBHHH", 41, 20, 2722, 0, 400)
+_OPEN = struct.pack("<BBHHH", 41, 20, _OPEN_GOAL, 0, 400)
 _GRIP = struct.pack("<BBHHH", 41, 20, _GRIP_GOAL, 0, 400)
 _DISABLE = bytes((40, 0))
 
@@ -156,8 +162,9 @@ def test_trigger_on_real_driver_and_protocol(station):
     rig = station
     rig.port.reg[48] = 150
     pair = rig.connect()
-    sample = _until(pair, lambda s: pair.ready and s["follower_count"] == 2722)
+    sample = _until(pair, lambda s: pair.ready and s["follower_count"] == _OPEN_GOAL)
     assert sample["grip_requested"] is False and sample["follower_opening"] == 1
+    assert sample["follower_mm"] == pytest.approx(_OPEN_MM)
     writes = rig.port.writes
     assert bytes((48, 200, 0)) in writes
     assert bytes((41, 20)) in writes and struct.pack("<BH", 46, 400) in writes
@@ -170,20 +177,34 @@ def test_trigger_on_real_driver_and_protocol(station):
         rig.msg.value = angle
         assert pair.step()["grip_requested"] is False
     rig.msg.value = 19.5
-    sample = _until(pair, lambda s: s["follower_count"] == 1928)
+    sample = _until(pair, lambda s: s["follower_count"] == _CONTACT)
     assert sample["master_deg"] == 19.5 and sample["grip_requested"] is True
     assert sample["follower_goal"] == _GRIP_GOAL and sample["follower_load"] == 200
-    assert sample["follower_opening"] == pytest.approx(7 / 801)
+    assert sample["follower_opening"] == pytest.approx(7 / (_OPEN_GOAL - _CLOSED))
+    assert sample["follower_mm"] == pytest.approx(7 * 178 / (_MAX_OPEN - _CLOSED))
     assert sample["follower_current_raw"] == -47
 
     for angle in (17, 19.5, 21, 24.25):
         rig.msg.value = angle
         assert pair.step()["grip_requested"] is True
     rig.msg.value = 24.26
-    sample = _until(pair, lambda s: s["follower_count"] == 2722)
+    sample = _until(pair, lambda s: s["follower_count"] == _OPEN_GOAL)
     assert sample["grip_requested"] is False and sample["follower_load"] == 0
     assert writes[writes.index(_OPEN) :] == [_OPEN, _GRIP, _DISABLE, _OPEN]
     assert [w for w in writes if w[0] == 48] == [bytes((48, 200, 0))]
+
+
+def test_changing_open_width_reuses_measured_endpoints(station):
+    config = json.loads(station.path.read_bytes())
+    config["calibration"]["target_open_mm"] = 89
+    station.path.write_text(json.dumps(config))
+    pair = station.connect()
+    sample = _until(pair, lambda _: pair.ready)
+    # 89 mm 对应机械行程中点。只改变张开距离，速度与加速度保持原值。
+    assert station.port.writes[-1] == struct.pack("<BBHHH", 41, 20, 813, 0, 400)
+    assert sample["follower_count"] == 813
+    assert sample["follower_opening"] == 1
+    assert sample["follower_mm"] == 89
 
 
 def test_observe_without_calibration_does_not_write(station):
@@ -208,7 +229,7 @@ def test_failed_motion_is_not_replayed(station, fault):
     station.port.reject_grip = fault == "grip_error"
     station.msg.value = 18
     if fault == "blocked_open":
-        _until(pair, lambda s: s["follower_count"] == 1928)
+        _until(pair, lambda s: s["follower_count"] == _CONTACT)
         station.port.obstruct_open = True
         station.msg.value = 30
     with pytest.raises(RuntimeError):
@@ -245,7 +266,7 @@ def test_lost_trigger_is_not_a_release(station, fault):
     pair = station.connect()
     _until(pair, lambda s: pair.ready)
     station.msg.value = 16
-    _until(pair, lambda s: s["follower_count"] == 1928)
+    _until(pair, lambda s: s["follower_count"] == _CONTACT)
     before = station.port.writes.copy()
     if fault == "missing":
         station.sdk.get_gripper_status.side_effect = lambda: None

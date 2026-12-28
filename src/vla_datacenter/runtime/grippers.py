@@ -217,7 +217,7 @@ class GripperPair:
             "follower_opening": state.opening if calibrated else None,
             "follower_goal": state.goal,
             "follower_offset_raw": state.offset,
-            "follower_mm": cal.open_mm * state.opening if calibrated else None,
+            "follower_mm": cal.width(state.position) if calibrated else None,
             "follower_enabled": state.enabled,
             "follower_torque_limit": state.torque,
             "follower_load": state.load,

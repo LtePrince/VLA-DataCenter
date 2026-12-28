@@ -11,7 +11,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .st3215gripper import ST3215GripperConfig
+from .st3215gripper import CALIBRATION_SPAN, ST3215GripperConfig
 
 REST_TOLERANCE_DEG = 1.0
 _MAX_CONFIG_BYTES = 16384
@@ -30,7 +30,8 @@ class Calibration(BaseModel):
     master_min_deg: float | None = Field(default=None, ge=4)
     closed_count: int = Field(ge=0)
     open_count: int = Field(le=4095)
-    open_mm: float = Field(ge=100, le=200)
+    open_mm: float = Field(ge=100, le=200)  # 机械全开时的指尖间距
+    target_open_mm: float = Field(default=110.0, gt=0)  # 日常张开的指尖间距
     offset_raw: int = Field(ge=0, le=4095)
     max_torque_pct: int = Field(ge=1, le=20)
     min_voltage_v: float = Field(ge=5)
@@ -38,19 +39,23 @@ class Calibration(BaseModel):
 
     @model_validator(mode="after")
     def validate_span(self) -> Self:
+        minimum, maximum = CALIBRATION_SPAN
         if (
             self.master_open_deg - self.master_closed_deg < 20
             or (
                 self.master_min_deg is not None
                 and self.master_min_deg > self.master_closed_deg
             )
-            or not 600 <= self.open_count - self.closed_count <= 1300
+            or not minimum <= self.open_count - self.closed_count <= maximum
+            or self.target_open_mm > self.open_mm
             or self.min_voltage_v >= self.max_voltage_v
         ):
             raise ValueError("夹爪标定范围不符")
         return self
 
     def width(self, count: int) -> float:
+        """按完整机械行程换算实际指尖间距，夹持过行程按 0 mm 记录。"""
+        count = min(self.open_count, max(self.closed_count, count))
         return (
             self.open_mm
             * (count - self.closed_count)
@@ -121,6 +126,7 @@ class GripperConfig(BaseModel):
             speed=self.speed,
             acceleration=self.acceleration,
             torque_limit=cal.max_torque_pct * 10 if cal else 0,
+            target_opening=cal.target_open_mm / cal.open_mm if cal else 1.0,
         )
 
 

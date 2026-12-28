@@ -75,11 +75,14 @@ def test_calibrate_preview_save_and_grip(tmp_path, monkeypatch):
         assert status["job_id"] == response.json()["job_id"]
         assert not port.is_open and not port.reg[40]
         assert (port.reg[41], port.reg[46:50]) == settings
-        expected = dict(closed_count=2112, open_count=2821, offset_raw=37)
+        expected = dict(closed_count=2112, open_count=2921, offset_raw=37)
         assert (
             status["current"]["closed_count"] == config["calibration"]["closed_count"]
         )
         assert expected.items() <= status["result"].items()
+        assert status["current"]["target_open_count"] == 937
+        assert status["result"]["target_open_mm"] == 110
+        assert status["result"]["target_open_count"] == 2612
         assert status["result"]["grip_count"] == 2012
         assert json.loads(path.read_bytes()) == config
         writes = port.writes.copy()
@@ -96,7 +99,8 @@ def test_calibrate_preview_save_and_grip(tmp_path, monkeypatch):
     with open_devices(follower):
         validate_follower(follower.read(), current)
         assert follower.move(1.0)
-        assert follower.state.goal == follower.state.position == 2821
+        assert follower.state.goal == follower.state.position == 2612
+        assert port.writes[-1] == struct.pack("<BBHHH", 41, 20, 2612, 0, 400)
         follower.grip()
         assert port.writes[-1] == struct.pack("<BBHHH", 41, 20, 2012, 0, 400)
         assert follower.state.goal == 2012 and follower.state.position == 2112

@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 
-from vla_datacenter.configs.st3215gripper import ST3215GripperConfig
+from vla_datacenter.configs.st3215gripper import CALIBRATION_SPAN, ST3215GripperConfig
 from vla_datacenter.types.st3215 import ServoMode
 
 from .base import ServoState
@@ -24,8 +24,6 @@ class ST3215Gripper:
     _POSITION_TOLERANCE = 3  # 到位容差，单位为编码器格
     _CALIBRATION_STEP = 16  # 每次从实测位置向端点推进的格数
     _CALIBRATION_STILL_FRAMES = 20  # 两个方向确认端点所需的连续相同位置帧数
-    _OPEN_MARGIN = 100  # 全开目标与实测张开极限之间预留的格数
-    _CALIBRATION_SPAN = (600, 1300)  # 2080 夹爪的有效行程
     _CALIBRATION_TIMEOUT = 30.0  # 每个方向的最长寻端时间，单位为秒
 
     def __init__(
@@ -81,7 +79,7 @@ class ST3215Gripper:
     def _with_opening(self, sample: ServoState) -> ServoState:
         """用当前标定换算已有反馈的开度，不重新读取串口。"""
         closed = self._config.closed_count
-        span = self._config.open_count - closed
+        span = self._config.target_open_count - closed
         opening = None
         # 步进模式反馈的是步差，无法用于换算绝对开度。
         if sample.mode != ServoMode.STEP and span != 0:
@@ -133,16 +131,17 @@ class ST3215Gripper:
     def move(self, opening: float) -> bool:
         """按标定开度运动，持续回读直到到位或连续 3 帧负载超过 10% 后失能。
 
-        opening: 归一化开度，0.0 全闭，1.0 全开。写入位置可能使舵机上力。
+        opening: 归一化工作开度，0.0 全闭，1.0 张开到配置的指尖间距。
+        写入位置可能使舵机上力。
         正常到位返回 True，超载并确认失能后返回 False。
         """
         if not 0.0 <= opening <= 1.0:
             raise ValueError("目标开度须在 0.0～1.0 之间")
 
         config = self._config
-        span = config.open_count - config.closed_count
+        span = config.target_open_count - config.closed_count
         if span == 0:
-            raise ValueError("夹爪全闭与全开标定位置重合")
+            raise ValueError("夹爪全闭位置与张开目标重合")
         position = round(config.closed_count + opening * span)
 
         overload_frames = 0
@@ -191,7 +190,7 @@ class ST3215Gripper:
         on_phase: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[int, int]:
-        """空爪寻端，返回实测全闭点和距张开极限 100 格的全开目标，保持失能。
+        """空爪寻端，返回实测全闭点和机械全开点，保持失能。
 
         只更新传入的内存配置。调用前须确保整个开合行程无遮挡。
         on_phase 在开始寻找全闭、全开端点前分别收到 closing、opening。
@@ -219,13 +218,12 @@ class ST3215Gripper:
             self.disable()
             if on_phase is not None:
                 on_phase("opening")
-            open_stop = self._seek_endpoint(direction, limit, cancelled)
+            opened = self._seek_endpoint(direction, limit, cancelled)
         finally:
             self.disable()
             restored = self._restore_motion_settings(before)
 
-        opened = open_stop - direction * self._OPEN_MARGIN
-        minimum, maximum = self._CALIBRATION_SPAN
+        minimum, maximum = CALIBRATION_SPAN
         span = direction * (opened - closed)
         if not minimum <= span <= maximum:
             raise RuntimeError(f"标定行程 {span} 格超出 {minimum}～{maximum} 格")
@@ -242,7 +240,7 @@ class ST3215Gripper:
         speed = min(self._config.speed or 100, 100)
         acceleration = min(self._config.acceleration or 5, 5)
         # 寻端覆盖完整机械行程，并留一步用于确认止挡。
-        travel = self._CALIBRATION_SPAN[1] + self._OPEN_MARGIN + self._CALIBRATION_STEP
+        travel = CALIBRATION_SPAN[1] + self._CALIBRATION_STEP
         low = max(0, state.low, state.position - travel)
         high = min(4095, state.high, state.position + travel)
         target = None

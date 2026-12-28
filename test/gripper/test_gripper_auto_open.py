@@ -6,7 +6,15 @@ import pytest
 
 from vla_datacenter.runtime import grippers
 
-from .test_gripper_2080 import _DISABLE, _GRIP, _OPEN, _until
+from .test_gripper_2080 import (
+    _DISABLE,
+    _GRIP,
+    _GRIP_GOAL,
+    _OPEN,
+    _OPEN_GOAL,
+    _OPEN_MM,
+    _until,
+)
 from .test_gripper_2080 import station as station
 
 
@@ -41,11 +49,12 @@ def test_settling_does_not_remember_a_press(station, monkeypatch):
 @pytest.mark.parametrize("enabled", [0, 1])
 def test_initial_position_and_old_goal_need_not_match(station, enabled):
     station.port.reg[40] = enabled
-    struct.pack_into("<H", station.port.reg, 42, 1700)
-    struct.pack_into("<H", station.port.reg, 56, 2300)
+    struct.pack_into("<H", station.port.reg, 42, _GRIP_GOAL)
+    struct.pack_into("<H", station.port.reg, 56, 600)
     pair = station.connect()
     sample = _until(pair, lambda s: pair.ready)
-    assert sample["follower_count"] == 2722 and sample["follower_mm"] == 179
+    assert sample["follower_count"] == _OPEN_GOAL
+    assert sample["follower_mm"] == pytest.approx(_OPEN_MM)
     assert station.port.writes.count(_DISABLE) == enabled
     assert _GRIP not in station.port.writes
 

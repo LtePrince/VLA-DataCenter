@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from .test_gripper_2080 import _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _until
+from .test_gripper_2080 import _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _OPEN_GOAL, _until
 from .test_gripper_2080 import station as station
 
 
@@ -25,7 +25,7 @@ def test_trigger_uses_inclusive_configured_thresholds(station, press, release):
         station.msg.value = angle
         assert pair.step()["grip_requested"] is True
     station.msg.value = release
-    _until(pair, lambda s: s["follower_count"] == 2722)
+    _until(pair, lambda s: s["follower_count"] == _OPEN_GOAL)
     assert station.port.writes[-4:] == [_OPEN, _GRIP, _DISABLE, _OPEN]
 
 

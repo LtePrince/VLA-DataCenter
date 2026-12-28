@@ -1,6 +1,6 @@
 """持续按住只回读，不追加加压指令或重复闭合。"""
 
-from .test_gripper_2080 import _DISABLE, _GRIP, _OPEN, _until
+from .test_gripper_2080 import _DISABLE, _GRIP, _OPEN, _OPEN_GOAL, _until
 from .test_gripper_2080 import station as station
 
 
@@ -19,5 +19,5 @@ def test_each_squeeze_writes_one_grip_and_one_release(station):
             assert sample["grip_requested"] is True
             assert sample["follower_torque_limit"] == 200
         station.msg.value = 30
-        _until(pair, lambda s: s["follower_count"] == 2722)
+        _until(pair, lambda s: s["follower_count"] == _OPEN_GOAL)
     assert writes[start:] == [_GRIP, _DISABLE, _OPEN] * 3

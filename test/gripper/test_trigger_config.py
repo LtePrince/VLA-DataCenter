@@ -20,12 +20,29 @@ def test_2080_trigger_and_independent_servo_settings(settings):
     config = GripperConfig.model_validate(settings)
     assert (config.trigger.press_deg, config.trigger.release_deg) == (19.5, 24.26)
     assert config.trigger.release_delay_s == 1.0
-    assert config.calibration.width(1921) == 0
-    assert config.calibration.width(2722) == 179
+    assert config.calibration.width(287) == 0
+    assert config.calibration.width(1339) == 178
     params = config.servo_config()
-    assert params == ST3215GripperConfig(1921, 2722, 400, 20, 200)
+    assert params == ST3215GripperConfig(287, 1339, 400, 20, 200, 110 / 178)
+    assert params.target_open_count == 937
+    assert params.grip_count == 187
     params.closed_count = 1910
-    assert config.servo_config().closed_count == 1921
+    assert config.servo_config().closed_count == 287
+
+
+@pytest.mark.parametrize("target, expected", [(89, 813), (110, 937), (178, 1339)])
+def test_working_open_target_tracks_configured_width(settings, target, expected):
+    settings["calibration"]["target_open_mm"] = target
+    config = GripperConfig.model_validate(settings)
+    assert config.servo_config().target_open_count == expected
+    assert config.calibration.width(expected) == pytest.approx(target, abs=0.1)
+
+
+@pytest.mark.parametrize("target", [-1, 0, 178.1])
+def test_reject_working_target_outside_mechanical_range(settings, target):
+    settings["calibration"]["target_open_mm"] = target
+    with pytest.raises(ValidationError):
+        GripperConfig.model_validate(settings)
 
 
 @pytest.mark.parametrize(

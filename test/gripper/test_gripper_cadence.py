@@ -8,7 +8,7 @@ import pytest
 
 from vla_datacenter.runtime import grippers
 
-from .test_gripper_2080 import _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _until
+from .test_gripper_2080 import _DISABLE, _GRIP, _GRIP_GOAL, _OPEN, _OPEN_GOAL, _until
 from .test_gripper_2080 import station as station
 
 
@@ -106,7 +106,7 @@ def test_hold_until_strictly_over_one_second_and_cancel_on_press(station):
             assert station.port.writes == writes
     clock.now += 0.001
     assert not pair.step()["release_pending"]
-    _until(pair, lambda s: s["follower_count"] == 2722)
+    _until(pair, lambda s: s["follower_count"] == _OPEN_GOAL)
     assert pair.ready and station.port.writes == [*writes, _DISABLE, _OPEN]
 
 
@@ -145,4 +145,4 @@ def test_duplicate_release_frame_cannot_fire_timer(station):
     assert station.port.reg[40] == 1 and _DISABLE not in station.port.writes
     station.sdk.get_gripper_status.side_effect = fresh
     assert not pair.step()["release_pending"]
-    _until(pair, lambda s: s["follower_count"] == 2722)
+    _until(pair, lambda s: s["follower_count"] == _OPEN_GOAL)

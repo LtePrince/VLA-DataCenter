@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from .test_gripper_2080 import _GRIP, _GRIP_GOAL, _OPEN, _until
+from .test_gripper_2080 import _GRIP, _GRIP_GOAL, _OPEN, _OPEN_GOAL, _until
 from .test_gripper_2080 import station as station
 
 
@@ -18,7 +18,7 @@ def test_deep_squeeze_keeps_configured_limit(station):
     sample = _until(pair, lambda s: s["follower_goal"] == _GRIP_GOAL)
     assert sample["follower_torque_limit"] == 150
     station.msg.value = 56.49
-    _until(pair, lambda s: s["follower_count"] == 2722)
+    _until(pair, lambda s: s["follower_count"] == _OPEN_GOAL)
     pair.close()
     limits = [data for data in station.port.writes if data[0] == 48]
     assert limits == [bytes((48, 150, 0))]

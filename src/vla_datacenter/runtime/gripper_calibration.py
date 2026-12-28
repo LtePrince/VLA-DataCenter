@@ -35,10 +35,13 @@ def _values(config: GripperConfig | None) -> dict | None:
     if not config or not config.calibration:
         return None
     cal = config.calibration
+    servo = config.servo_config()
     return {
         "closed_count": cal.closed_count,
         "open_count": cal.open_count,
-        "grip_count": config.servo_config().grip_count,
+        "target_open_count": servo.target_open_count,
+        "target_open_mm": cal.target_open_mm,
+        "grip_count": servo.grip_count,
         "offset_raw": cal.offset_raw,
         "open_mm": cal.open_mm,
     }

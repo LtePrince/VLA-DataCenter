@@ -7,7 +7,14 @@ import pytest
 
 from vla_datacenter.runtime.home_gripper import open_home_release
 
-from .test_gripper_2080 import _DISABLE, _OPEN
+from .test_gripper_2080 import (
+    _CONTACT,
+    _DISABLE,
+    _GRIP_GOAL,
+    _MAX_OPEN,
+    _OPEN,
+    _OPEN_GOAL,
+)
 from .test_gripper_2080 import station as station
 
 
@@ -20,11 +27,11 @@ def _finish(home):
     pytest.fail("未在期限内完成 HOME 张开")
 
 
-@pytest.mark.parametrize("position", [1928, 2181, 2722])
+@pytest.mark.parametrize("position", [_CONTACT, 547, _OPEN_GOAL, _MAX_OPEN])
 def test_only_open_after_home_and_confirm_release(station, position):
     port = station.port
     port.reg[40] = 1
-    struct.pack_into("<H", port.reg, 42, 1700)
+    struct.pack_into("<H", port.reg, 42, _GRIP_GOAL)
     struct.pack_into("<H", port.reg, 60, 200)
     with open_home_release(lambda: None) as home:
         # 卸力后开度可以变化。张开时不应重新使能原有夹持目标。
