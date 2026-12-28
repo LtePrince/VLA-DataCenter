@@ -3,13 +3,16 @@
 from collections.abc import Callable
 from typing import Self
 
+from vla_datacenter.configs.data import recordings_dir
 from vla_datacenter.runtime.arm import ArmManager
 from vla_datacenter.runtime.cameras import CameraHub, CameraManager
 from vla_datacenter.runtime.collection import CollectionManager
+from vla_datacenter.runtime.data import DataManager
 from vla_datacenter.runtime.gripper_manager import GripperManager
 from vla_datacenter.runtime.motion import MotionPair
 from vla_datacenter.runtime.motion_manager import MotionManager
 from vla_datacenter.runtime.resources import ResourceManager
+from vla_datacenter.utils.storage import Storage
 
 
 class Runtime:
@@ -25,6 +28,9 @@ class Runtime:
         self.camera_manager = CameraManager(self.resource_manager, cameras)
         self.collection_manager = CollectionManager(
             self.resource_manager, self.arm_manager, self.camera_manager
+        )
+        self.data_manager = DataManager(
+            Storage(recordings_dir()), self.collection_manager.status
         )
         self.motion_manager = MotionManager(
             self.resource_manager,

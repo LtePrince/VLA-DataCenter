@@ -12,6 +12,7 @@ from threading import Event, RLock, Thread
 from uuid import uuid4
 
 from vla_datacenter.configs import Side
+from vla_datacenter.configs.data import recordings_dir
 from vla_datacenter.drivers.arm import ArmSample
 from vla_datacenter.types.frames import CameraFrame
 
@@ -40,14 +41,7 @@ class Recording:
     def __init__(self, home: dict, done: Callable):
         self.started = time.monotonic()
         self.id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:10]
-        self.path = (
-            Path(
-                os.environ.get(
-                    "VLA_DATA_DIR", "~/.local/share/vla-datacenter/recordings"
-                )
-            ).expanduser()
-            / self.id
-        )
+        self.path = recordings_dir() / self.id
         self.meta = {
             "format": 1,
             "session": self.id,

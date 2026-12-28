@@ -14,6 +14,7 @@ configs/
 src/vla_datacenter/
 ├── __main__.py              python -m vla_datacenter
 ├── configs/arms.py          读取左右臂配置、校验通道及选择 SDK 驱动
+├── configs/data.py          录制与数据管理共用的采集根目录
 ├── configs/gripper.py       可选的夹爪配置与标定
 ├── configs/st3215gripper.py 单个 ST3215 夹爪的机械标定与运动参数
 ├── cli/main.py              serve、arm check、arm hold
@@ -26,9 +27,10 @@ src/vla_datacenter/
 │   ├── arm_mode.py          单臂初始化和人工模式切换接口
 │   ├── gripper.py           左夹爪标定、预览与保存接口
 │   ├── collection.py、home.py  采集命令、流和配置
+│   ├── data.py              采集记录列表、下载与删除接口
 │   └── health.py            进程健康检查
 ├── runtime/
-│   ├── core.py              Runtime 创建六个管理器并协调退出
+│   ├── core.py              Runtime 装配管理器并协调退出
 │   ├── resources.py         操作互斥、任务占用与控制锁检查
 │   ├── status.py            汇总采集台只读状态
 │   ├── devices.py           显式连接与逆序释放
@@ -45,11 +47,14 @@ src/vla_datacenter/
 │   ├── home_gripper.py      回 HOME 前卸力和到位后张开
 │   ├── cameras.py           相机预览、共享帧与画面流
 │   ├── collection.py        录制会话、样本提交与保存结果
+│   ├── data/manager.py      采集记录状态与下载、删除互斥
 │   └── recording.py         异步写入图像、样本与清单
 ├── types/
+│   ├── data.py              采集清单、记录和磁盘信息
 │   ├── frames.py            单路数据与帧组
 │   └── st3215.py            ST3215 寄存器地址与控制值枚举
 ├── utils/
+│   ├── storage/             目录遍历、JSON 读取、磁盘统计、ZIP 流和删除
 │   ├── communication/serial_link.py  通用串口连接、字节收发和事务锁
 │   └── protocol/st3215_protocol.py   ST3215 编解码、收发与回显校验
 ├── inputs/cameras/
@@ -94,6 +99,7 @@ with Runtime() as runtime:
 | [camera_manager](../../src/vla_datacenter/runtime/cameras.py) | 管理预览启停，向网页和录制会话提供同一个 `CameraHub` 的帧 |
 | [motion_manager](../../src/vla_datacenter/runtime/motion_manager.py) | 管理 HOME 配置、回位和影子模式，调度唯一的双臂运动线程 |
 | [collection_manager](../../src/vla_datacenter/runtime/collection.py) | 启停录制，接收运动样本并配对相机帧，跟踪写入和会话结果 |
+| [data_manager](../../src/vla_datacenter/runtime/data/manager.py) | 接收采集状态查询函数和 Storage 实例，按会话编号协调列表、下载与删除 |
 | [resource_manager](../../src/vla_datacenter/runtime/resources.py) | 协调互斥操作，检查任务占用和 CAN 控制锁归属。跨进程锁由驱动层的 `control_session` 管理 |
 
 HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/api/app.py) 启动时创建一个 `Runtime`，通过 lifespan 让不同请求共享该实例。[get_runtime](../../src/vla_datacenter/api/dependencies.py) 从 `request.state.runtime` 取得运行环境，路由用 `Depends` 声明所需管理器。服务退出时拒绝新操作，通知运动和录制线程结束，等待归档后释放相机。各进程的运行环境彼此独立，CLI 无法直接读取服务的线程或录制会话。
@@ -366,6 +372,25 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | `GET /openapi.json` | FastAPI 生成的 OpenAPI 描述         |
 
 测试入口统一在 [test/](../../test/)，包括[控制权](../../test/arm/test_arm_control.py)、[初始化与采集互斥](../../test/runtime/test_collection.py)、[单臂初始化](../../test/arm/test_arm_bringup.py)、[保持指令](../../test/arm/test_arm_hold.py)和[虚拟 CAN 报文](../../test/arm/test_nero_virtual.py)。
+
+## 数据管理 API
+
+[数据管理路由](../../src/vla_datacenter/api/data.py) 通过 `DataDep` 使用当前进程的 `Runtime.data_manager`。录制与管理通过 [recordings_dir()](../../src/vla_datacenter/configs/data.py) 读取 `VLA_DATA_DIR`，默认目录为 `~/.local/share/vla-datacenter/recordings`。读取列表不创建目录，也不打开设备。
+
+| 接口 | 请求与响应 |
+| --- | --- |
+| `GET /api/recordings` | 返回 `recordings` 和 `disk`，空间单位为字节 |
+| `GET /api/recordings/{session_id}` | 返回单条 [RecordingInfo](../../src/vla_datacenter/types/data.py) |
+| `GET /api/recordings/{session_id}/download` | 返回以会话编号命名的 ZIP |
+| `POST /api/recordings/download` | JSON 提交 `session_ids`，返回包含所选会话的 ZIP |
+| `DELETE /api/recordings/{session_id}` | JSON 提交 `{"confirmed":true}`，返回 `deleted` 编号列表 |
+| `POST /api/recordings/delete` | JSON 提交 `session_ids` 和 `confirmed: true`，返回 `deleted` 编号列表 |
+
+列表从清单取得 `started_ns`、`ended_ns`、`samples` 和错误原因，用起止时间计算 `duration_s`。当前会话优先采用 `CollectionManager.status()` 中的进度和 `closing` 标志，区分 `recording` 和 `saving`。已结束的 `complete`、`incomplete` 可以操作，其他异常显示为 `abnormal`。页面按 `can_download` 和 `can_delete` 展示操作，服务端执行前独立复核。
+
+请求仅接受录制器生成的 `YYYYMMDDTHHMMSSZ-十位十六进制` 编号。批量操作先占用所选会话，逐一校验目录安全性、清单归属和完成状态。任一预检不通过则整批拒绝。删除过程中若磁盘出错，已删除的文件无法回滚，需要刷新核对。操作占用记录只在当前服务进程内共享，多个下载可以并行，删除需要独占所选会话。运动与录制锁不参与文件传输。
+
+[Storage](../../src/vla_datacenter/utils/storage/storage.py) 负责磁盘访问，通过目录描述符遍历，拒绝路径穿越、链接和特殊文件。[ZIP 流](../../src/vla_datacenter/utils/storage/archive.py) 使用 ZIP_STORED 和按需 ZIP64，保留会话目录和相对路径，不创建临时压缩包。响应完成或客户端断开时关闭迭代器，释放会话占用。
 
 ## 数据采集 API
 

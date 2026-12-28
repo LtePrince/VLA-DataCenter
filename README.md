@@ -1,6 +1,6 @@
 # VLA-DataCenter
 
-机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。通过 FastAPI 提供七轴反馈、电机参数查询、单臂初始化与模式切换、双臂 HOME、影子跟随、三路预览和采集。保留单臂检查和保持 CLI。
+机器人示范数据采集后端。参考 [3D-PDSE 的源码结构](https://github.com/LtePrince/3D-PDSE/tree/2f0674f47f8e9794858955a6d1f6b224a9385f06/src/pdse)，提供独立 CLI 和 FastAPI 入口。通过 FastAPI 提供七轴反馈、电机参数查询、单臂初始化与模式切换、双臂 HOME、影子跟随、三路预览、采集与记录管理。保留单臂检查和保持 CLI。
 
 ## 启动
 
@@ -42,7 +42,7 @@ uv pip install --reinstall-package pyagxarm -r requirements-arm.txt
 
 ## 独立采集服务
 
-[Runtime](docs/implement/architecture.md#runtime-与管理器) 独立于 HTTP，分别管理机械臂、夹爪、相机、运动任务、录制会话和资源权限。双臂任务中，左臂和右臂各有一个 [Arm](src/vla_datacenter/drivers/arm/base.py) 对象，由 `MotionPair` 同步控制。`GripperPair` 读取右侧 AGX 手柄，`GripperWorker` 在独立线程中操作左侧 ST3215 串口。
+[Runtime](docs/implement/architecture.md#runtime-与管理器) 独立于 HTTP，分别管理机械臂、夹爪、相机、运动任务、录制会话、采集数据和资源权限。双臂任务中，左臂和右臂各有一个 [Arm](src/vla_datacenter/drivers/arm/base.py) 对象，由 `MotionPair` 同步控制。`GripperPair` 读取右侧 AGX 手柄，`GripperWorker` 在独立线程中操作左侧 ST3215 串口。
 
 现场使用一个服务进程，绑定回环地址，禁用热重载。VLA-DataPanel 通过同源路由连接此服务。没有登录鉴权，只在可信主机和 SSH 隧道内使用。设备动作必须由操作员显式发起。所有工作线程均在服务端运行，关闭浏览器或断开隧道不会停止运动和录制。
 
@@ -59,7 +59,7 @@ g++ -O2 -std=c++17 -pthread src/vla_datacenter/inputs/cameras/x3_capture.cpp \
 
 - `VLA_X3_BRIDGE` 可指定自编译的 X3 采集程序绝对路径。Gemini 同时提供彩色和深度。
 - `VLA_HOME_FILE` 默认指向 `~/.config/vla-datacenter/home.json`。首次读取使用内置的相机朝下版本，保存时才写文件。
-- `VLA_DATA_DIR` 默认为 `~/.local/share/vla-datacenter/recordings`。每次采集生成一个独立目录。
+- `VLA_DATA_DIR` 默认为 `~/.local/share/vla-datacenter/recordings`。每次采集生成一个独立目录。DataPanel 可通过[数据管理接口](docs/implement/architecture.md#数据管理-api)查看记录与磁盘空间，单条或批量下载 ZIP、确认后永久删除。
 - `VLA_GRIPPER_CONFIG` 指向夹爪配置文件。未配置时仅控制双臂，夹爪数据为空。`observe` 只采样，`follow` 由右爪触发左爪抓取和张开。旧版连续跟随配置不兼容。请按 [2080 配置](configs/gripper_2080.json) 核对设备序列号、标定和触发角，更新现场副本。文件须归服务用户或 root 所有，组和其他用户不可写，建议权限 `0600`。
 
 启动运动前需在现场核对安装方式、载荷、路径、夹爪状态和硬件急停，退出其他控制和相机程序。服务没有环境避障功能。只有人工确认的单臂初始化会发送关节清错和按需使能指令。服务启动、回 HOME 和影子模式都不会代为初始化机械臂。
