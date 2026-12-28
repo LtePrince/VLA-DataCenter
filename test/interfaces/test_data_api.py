@@ -230,3 +230,158 @@ def test_deletion_is_explicit_same_origin_and_rechecks_whole_batch(rig):
     }
     assert client.get(URL).json()["recordings"] == []
     assert delete(client).status_code == 404
+
+
+@pytest.mark.parametrize("status", ["complete", "incomplete"])
+def test_detail_can_set_change_and_clear_product_without_replacing_other_data(
+    rig, status
+):
+    client, root, _ = rig
+    folder = record(root, status=status)
+    url = f"{URL}/{FIRST}"
+    path = folder / "manifest.json"
+    before = json.loads(path.read_text())
+    before["extra"] = {"home": [0.125, 0.25], "units": "rad"}
+    path.write_text(json.dumps(before))
+    samples = (folder / "samples.jsonl").read_bytes()
+    initial = client.get(url).json()
+    assert initial["product"] is None and initial["can_edit_product"]
+    data = client.app_state["runtime"].data_manager
+    for tag in (
+        {"id": "P003", "name": "汤米线"},
+        {"id": "P004", "name": "面巾纸"},
+        None,
+    ):
+        response = client.put(url + "/product", json={"product": tag})
+        assert response.status_code == 200 and response.json()["product"] == tag
+        assert response.json() == client.get(URL).json()["recordings"][0]
+        assert response.headers["cache-control"] == "no-store"
+        expected = before | ({"product": tag} if tag else {})
+        assert json.loads(path.read_text()) == expected
+        with data.download([FIRST]) as stream:
+            with ZipFile(BytesIO(b"".join(stream))) as archive:
+                assert json.loads(archive.read(f"{FIRST}/manifest.json")) == expected
+    assert samples == (folder / "samples.jsonl").read_bytes()
+
+
+def test_product_edit_requires_valid_input_and_exclusive_access(rig):
+    client, root, active = rig
+    folder = record(root)
+    url = f"{URL}/{FIRST}"
+    edit = url + "/product"
+    body = {"product": {"id": "P001", "name": "午餐肉"}}
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    for bad in ({}, {"product": "P001"}, body | {"other": 2}, {"product": {"id": 1}}):
+        assert client.put(edit, json=bad).status_code == 422
+    assert (
+        client.put(edit, json=body, headers={"origin": "https://other"}).status_code
+        == 403
+    )
+    data = client.app_state["runtime"].data_manager
+    with data.download([FIRST]):
+        assert client.get(url).json()["can_edit_product"] is False
+        assert client.put(edit, json=body).status_code == 409
+    with data._reserve([FIRST], exclusive=True):
+        assert client.get(url + "/download").status_code == 409
+        assert delete(client).status_code == 409
+        assert client.put(edit, json=body).status_code == 409
+    for closing in (True, False):
+        active.update(session=FIRST, closing=closing)
+        assert client.get(url).json()["can_edit_product"] is False
+        assert client.put(edit, json=body).status_code == 409
+        assert client.get(url + "/playback").status_code == 409
+        assert client.get(url + "/frames/wrist/1234").status_code == 409
+    assert manifest.read_bytes() == original
+    active["session"] = None
+    manifest.write_text("{}")
+    assert client.put(edit, json=body).status_code == 409
+    assert manifest.read_text() == "{}"
+
+
+def test_playback_uses_relative_capture_time_and_exact_frame_ids(rig):
+    client, root, _ = rig
+    folder = record(root, status="incomplete")
+    url = f"{URL}/{FIRST}/playback"
+    start = 1_798_380_000_123_456_789
+    stamp = str(start - 1)
+    images = {
+        "wrist": {"path": f"wrist/{stamp}.jpg"},
+        "gemini": {"path": "gemini/1234.jpg"},
+        "depth": {"path": "depth/1234.png"},
+    }
+    second = images | {"wrist": {"path": "wrist/1235.jpg"}}
+    partial = second | {"depth": {"path": "depth/../../1234.png"}}
+    steps = [(0, images), (20, images), (41, second), (40, images), (63, partial)]
+    samples = folder / "samples.jsonl"
+    samples.write_text(
+        "".join(
+            json.dumps({"time_ns": start + dt * 10**6, "images": frame}) + "\n"
+            for dt, frame in steps
+        )
+        + '{"time_ns":'
+    )
+    response = client.get(url)
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "session_id": FIRST,
+        "duration_ms": 85,
+        "frames": [
+            {"at_ms": 0, "wrist": stamp, "gemini": "1234", "depth": "1234"},
+            {"at_ms": 41, "wrist": "1235", "gemini": "1234", "depth": "1234"},
+            {"at_ms": 63, "wrist": "1235", "gemini": "1234", "depth": None},
+        ],
+    }
+    samples.write_text("")
+    assert client.get(url).json() == {
+        "session_id": FIRST,
+        "duration_ms": 0,
+        "frames": [],
+    }
+
+
+def test_playback_serves_individual_frames_without_directory_walk(rig, monkeypatch):
+    client, root, _ = rig
+    folder = record(root)
+    url = f"{URL}/{FIRST}/frames/"
+    jpeg = b"\xff\xd8hello\xff\xd9"
+    for camera in ("wrist", "gemini"):
+        (folder / camera / "1234.jpg").write_bytes(jpeg)
+    data = client.app_state["runtime"].data_manager
+
+    def unexpected(*args):
+        pytest.fail("单帧请求不应扫描会话目录或采样文件")
+
+    monkeypatch.setattr(data._storage, "directory_size", unexpected)
+    monkeypatch.setattr(data._storage, "lines", unexpected)
+    for camera in ("wrist", "gemini"):
+        response = client.get(url + camera + "/1234")
+        assert response.headers["content-type"] == "image/jpeg"
+        assert response.content == jpeg
+    for path in ("other/1234", "wrist/0a", "gemini/1234.jpg", "wrist/" + "1" * 20):
+        assert client.get(url + path).status_code == 422
+    assert client.get(url + "wrist/999").status_code == 404
+    assert client.get(url + "wrist/1234?raw=1").status_code == 400
+    assert (
+        client.get(url + "wrist/1234", headers={"origin": "https://other"}).status_code
+        == 403
+    )
+    (folder / "wrist" / "1235.jpg").symlink_to(folder / "wrist" / "1234.jpg")
+    (folder / "gemini" / "1235.jpg").hardlink_to(folder / "gemini" / "1234.jpg")
+    for camera in ("wrist", "gemini"):
+        assert client.get(url + camera + "/1235").status_code == 422
+
+
+def test_depth_preview_preserves_archived_png(rig):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    client, root, _ = rig
+    path = record(root) / "depth" / "1234.png"
+    png = cv2.imencode(".png", np.full((5, 8), 480, dtype=np.uint16))[1].tobytes()
+    path.write_bytes(png)
+    result = client.get(f"{URL}/{FIRST}/frames/depth/1234")
+    assert result.headers["content-type"] == "image/jpeg"
+    assert result.content.startswith(b"\xff\xd8")
+    assert path.read_bytes() == png
+    path.write_bytes(b"")
+    assert client.get(f"{URL}/{FIRST}/frames/depth/1234").status_code == 409

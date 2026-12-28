@@ -1,4 +1,4 @@
-"""采集清单及数据管理的只读视图。"""
+"""采集清单、商品标签和数据管理视图。"""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -32,6 +32,7 @@ class RecordingManifest(BaseModel):
     ended_ns: int | None = Field(ge=0, lt=2**63)
     samples: int = Field(ge=0)
     error: str | None = None
+    product: ProductTag | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,26 @@ class RecordingInfo:
     downloading: bool
     can_download: bool
     can_delete: bool
+    can_edit_product: bool
+    product: ProductTag | None
+
+
+Camera = Literal["wrist", "gemini", "depth"]
+
+
+@dataclass(frozen=True, slots=True)
+class PlaybackFrame:
+    at_ms: float
+    wrist: str | None
+    gemini: str | None
+    depth: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Playback:
+    session_id: str
+    duration_ms: float
+    frames: list[PlaybackFrame]
 
 
 @dataclass(frozen=True, slots=True)

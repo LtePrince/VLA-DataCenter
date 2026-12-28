@@ -197,3 +197,24 @@ def test_replaced_file_between_stat_and_open_is_rejected(disk, tmp_path, monkeyp
     with pytest.raises(ValueError):
         list(disk.archive(["A"]))
     assert other.read_bytes() == b'{"secret":1}'
+
+
+def test_update_json_is_atomic_and_rejects_symlinks(disk, tmp_path, monkeypatch):
+    path = disk.root / "A" / "manifest.json"
+    path.write_text('{"preserve":1}')
+    outside = tmp_path / "outside"
+    outside.write_text('{"secret":1}')
+    linked = path.with_name("alias")
+    linked.symlink_to(outside)
+    with pytest.raises(ValueError):
+        disk.update_json("A", "alias", dict.clear)
+    assert outside.read_text() == '{"secret":1}'
+
+    def no_space(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", no_space)
+    with pytest.raises(OSError):
+        disk.update_json("A", path.name, dict.clear)
+    assert path.read_text() == '{"preserve":1}'
+    assert set(path.parent.iterdir()) == {path, linked}

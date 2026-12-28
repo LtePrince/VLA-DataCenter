@@ -1,4 +1,4 @@
-"""按采集会话协调查询、下载和删除，所有磁盘操作交给 Storage。"""
+"""按会话协调查询、商品编辑、回放、下载和删除，磁盘操作交给 Storage。"""
 
 import re
 from collections import Counter
@@ -6,9 +6,13 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from threading import Lock
 
+from vla_datacenter.runtime.data.playback import read_frame, timeline
 from vla_datacenter.runtime.resources import Conflict
 from vla_datacenter.types.data import (
+    Camera,
     DiskUsage,
+    Playback,
+    ProductTag,
     RecordingInfo,
     RecordingList,
     RecordingManifest,
@@ -31,7 +35,7 @@ class DataManager:
         self._collection_status = collection_status
         self._lock = Lock()
         self._downloads: Counter[str] = Counter()
-        self._deleting: set[str] = set()
+        self._mutating: set[str] = set()
 
     def disk_usage(self) -> DiskUsage:
         usage = self._storage.disk_usage()
@@ -73,7 +77,7 @@ class DataManager:
     def _info(self, key: str, active: dict) -> RecordingInfo:
         with self._lock:
             downloading = key in self._downloads
-            deleting = key in self._deleting
+            mutating = key in self._mutating
 
         size = 0
         try:
@@ -95,6 +99,8 @@ class DataManager:
                 downloading=downloading,
                 can_download=False,
                 can_delete=False,
+                can_edit_product=False,
+                product=None,
             )
 
         status = meta.status
@@ -110,7 +116,7 @@ class DataManager:
             error = "录制未正常结束，清单未更新"
             samples = None
 
-        available = status in ("complete", "incomplete") and not deleting
+        available = status in ("complete", "incomplete") and not mutating
         return RecordingInfo(
             session_id=key,
             status=status,
@@ -123,19 +129,39 @@ class DataManager:
             downloading=downloading,
             can_download=available,
             can_delete=available and not downloading,
+            can_edit_product=available and not downloading,
+            product=meta.product,
         )
 
+    def _check_playback(self, key: str) -> None:
+        _check_ids([key])
+        if self._collection_status()["session"] == key:
+            raise Conflict("采集中或保存中的记录暂不可回放")
+        if self._manifest(key).status == "recording":
+            raise Conflict("录制未正常结束，请先检查采集清单")
+
+    def playback(self, session_id: str) -> Playback:
+        self._check_playback(session_id)
+        self._storage.validate_directory(session_id)
+        with closing(self._storage.lines(session_id, "samples.jsonl")) as lines:
+            return timeline(session_id, lines)
+
+    def frame(self, session_id: str, camera: Camera, stamp: str) -> bytes:
+        # 只核对会话清单和目标文件，不为单帧请求遍历整批目录。
+        self._check_playback(session_id)
+        return read_frame(self._storage, session_id, camera, stamp)
+
     @contextmanager
-    def _reserve(self, ids: list[str], *, deleting: bool) -> Iterator[None]:
+    def _reserve(self, ids: list[str], *, exclusive: bool) -> Iterator[None]:
         """整批占用后再做预检。只在更改占用时持锁，允许并行下载。"""
         _check_ids(ids)
         with self._lock:
-            if self._deleting.intersection(ids):
-                raise Conflict("所选采集记录正在删除")
-            if deleting:
+            if self._mutating.intersection(ids):
+                raise Conflict("所选采集记录正在编辑或删除")
+            if exclusive:
                 if any(key in self._downloads for key in ids):
-                    raise Conflict("所选采集记录正在下载，不能删除")
-                self._deleting.update(ids)
+                    raise Conflict("所选采集记录正在下载，不能编辑或删除")
+                self._mutating.update(ids)
             else:
                 self._downloads.update(ids)
         try:
@@ -152,8 +178,8 @@ class DataManager:
             yield
         finally:
             with self._lock:
-                if deleting:
-                    self._deleting.difference_update(ids)
+                if exclusive:
+                    self._mutating.difference_update(ids)
                 else:
                     for key in ids:
                         self._downloads[key] -= 1
@@ -164,7 +190,7 @@ class DataManager:
     def download(self, session_ids: list[str]) -> Iterator[Iterator[bytes]]:
         ids = list(session_ids)
         with (
-            self._reserve(ids, deleting=False),
+            self._reserve(ids, exclusive=False),
             closing(self._storage.archive(ids)) as stream,
         ):
             yield stream
@@ -173,7 +199,18 @@ class DataManager:
         if confirmed is not True:
             raise Conflict("需要明确确认永久删除")
         ids = list(session_ids)
-        with self._reserve(ids, deleting=True):
+        with self._reserve(ids, exclusive=True):
             for key in ids:
                 self._storage.remove_directory(key)
         return ids
+
+    def set_product(self, session_id: str, product: ProductTag | None) -> RecordingInfo:
+        def edit(raw: dict) -> None:
+            if product is None:
+                raw.pop("product", None)
+            else:
+                raw["product"] = product.model_dump()
+
+        with self._reserve([session_id], exclusive=True):
+            self._storage.update_json(session_id, "manifest.json", edit)
+        return self.get_recording(session_id)

@@ -10,7 +10,13 @@ from vla_datacenter.api.dependencies import DataDep
 from vla_datacenter.api.validation import NO_STORE, validate, validate_post
 from vla_datacenter.runtime.data import DataManager
 from vla_datacenter.runtime.resources import Conflict
-from vla_datacenter.types.data import RecordingInfo, RecordingList
+from vla_datacenter.types.data import (
+    Camera,
+    Playback,
+    ProductTag,
+    RecordingInfo,
+    RecordingList,
+)
 
 router = APIRouter(prefix="/api/recordings", tags=["数据管理"])
 
@@ -27,6 +33,11 @@ class Confirmation(BaseModel):
 
 class DeleteSelection(Selection, Confirmation):
     pass
+
+
+class ProductUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    product: ProductTag | None
 
 
 @contextmanager
@@ -83,6 +94,44 @@ def get_recording(
     response.headers.update(NO_STORE)
     with _handle_errors():
         return data.get_recording(session_id)
+
+
+@router.put(
+    "/{session_id}/product",
+    dependencies=[Depends(validate_post)],
+    summary="设置或清除已保存记录的商品标签",
+)
+def set_product(
+    session_id: str, body: ProductUpdate, response: Response, data: DataDep
+) -> RecordingInfo:
+    response.headers.update(NO_STORE)
+    with _handle_errors():
+        return data.set_product(session_id, body.product)
+
+
+@router.get("/{session_id}/playback", summary="查询已保存画面的回放时间轴")
+def playback(
+    session_id: str, request: Request, response: Response, data: DataDep
+) -> Playback:
+    validate(request)
+    response.headers.update(NO_STORE)
+    with _handle_errors():
+        return data.playback(session_id)
+
+
+@router.get(
+    "/{session_id}/frames/{camera}/{stamp}",
+    response_class=Response,
+    responses={200: {"content": {"image/jpeg": {}}}},
+    summary="读取单张回放画面，深度转为伪彩 JPEG",
+)
+def frame(
+    session_id: str, camera: Camera, stamp: str, request: Request, data: DataDep
+) -> Response:
+    validate(request)
+    with _handle_errors():
+        content = data.frame(session_id, camera, stamp)
+    return Response(content, media_type="image/jpeg", headers=NO_STORE)
 
 
 @router.get(

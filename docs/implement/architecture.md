@@ -381,14 +381,21 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 | --- | --- |
 | `GET /api/recordings` | 返回 `recordings` 和 `disk`，空间单位为字节 |
 | `GET /api/recordings/{session_id}` | 返回单条 [RecordingInfo](../../src/vla_datacenter/types/data.py) |
+| `PUT /api/recordings/{session_id}/product` | 提交 `{"product":{"id":"P001","name":"午餐肉"}}` 或 `{"product":null}`，返回更新后的 RecordingInfo |
+| `GET /api/recordings/{session_id}/playback` | 返回会话编号 `session_id`、时长 `duration_ms` 和按采样时间排列的 `frames` |
+| `GET /api/recordings/{session_id}/frames/{camera}/{stamp}` | 读取 wrist、gemini 或 depth 的单帧，返回 `image/jpeg` |
 | `GET /api/recordings/{session_id}/download` | 返回以会话编号命名的 ZIP |
 | `POST /api/recordings/download` | JSON 提交 `session_ids`，返回包含所选会话的 ZIP |
 | `DELETE /api/recordings/{session_id}` | JSON 提交 `{"confirmed":true}`，返回 `deleted` 编号列表 |
 | `POST /api/recordings/delete` | JSON 提交 `session_ids` 和 `confirmed: true`，返回 `deleted` 编号列表 |
 
-列表从清单取得 `started_ns`、`ended_ns`、`samples` 和错误原因，用起止时间计算 `duration_s`。当前会话优先采用 `CollectionManager.status()` 中的进度和 `closing` 标志，区分 `recording` 和 `saving`。已结束的 `complete`、`incomplete` 可以操作，其他异常显示为 `abnormal`。页面按 `can_download` 和 `can_delete` 展示操作，服务端执行前独立复核。
+列表从清单取得 `started_ns`、`ended_ns`、`samples` 和错误原因，用起止时间计算 `duration_s`。当前会话优先采用 `CollectionManager.status()` 中的进度和 `closing` 标志，区分 `recording` 和 `saving`。已结束的 `complete`、`incomplete` 可以操作，其他异常显示为 `abnormal`。页面按 `can_download`、`can_delete` 和 `can_edit_product` 展示操作，服务端执行前独立复核。
 
-请求仅接受录制器生成的 `YYYYMMDDTHHMMSSZ-十位十六进制` 编号。批量操作先占用所选会话，逐一校验目录安全性、清单归属和完成状态。任一预检不通过则整批拒绝。删除过程中若磁盘出错，已删除的文件无法回滚，需要刷新核对。操作占用记录只在当前服务进程内共享，多个下载可以并行，删除需要独占所选会话。运动与录制锁不参与文件传输。
+列表与详情的 `product` 返回商品编号和名称，旧记录或未设置时为 null。编辑标签与删除、下载、其他编辑互斥。存储层在会话目录内先写临时文件，刷盘后原子替换 `manifest.json`，保留清单中的其他字段。清除时移除 `product` 键。
+
+[回放时间轴](../../src/vla_datacenter/runtime/data/playback.py) 读取 `samples.jsonl`，从首个有效画面开始按 `time_ns` 计算 `at_ms`。每项含 `wrist`、`gemini`、`depth`，取对应归档文件名的 1 至 19 位十进制纳秒字符串，避免 JavaScript 整数精度损失。缺失镜头为 null，非法路径不进入时间轴。跳过损坏行、非递增时间和连续重复画面，时长按最后采样时间加末次间隔计算。无有效画面时返回空数组和零时长。单帧读取只校验会话清单和目标文件，固定按镜头与时间戳定位图像，深度 PNG 通过 `depth_preview` 转为伪彩 JPEG。每次读取都独立完成，无需保持连接或长期占用控制锁。
+
+请求仅接受录制器生成的 `YYYYMMDDTHHMMSSZ-十位十六进制` 编号。批量操作先占用所选会话，逐一校验目录安全性、清单归属和完成状态。任一预检不通过则整批拒绝。删除过程中若磁盘出错，已删除的文件无法回滚，需要刷新核对。操作占用记录只在当前服务进程内共享，多个下载可以并行，删除和编辑标签需要独占所选会话。运动与录制锁不参与文件传输。
 
 [Storage](../../src/vla_datacenter/utils/storage/storage.py) 负责磁盘访问，通过目录描述符遍历，拒绝路径穿越、链接和特殊文件。[ZIP 流](../../src/vla_datacenter/utils/storage/archive.py) 使用 ZIP_STORED 和按需 ZIP64，保留会话目录和相对路径，不创建临时压缩包。响应完成或客户端断开时关闭迭代器，释放会话占用。
 
@@ -398,7 +405,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
-| GET | `/state` | 读取 session、product、state、错误、shadow、preview、control、sdk_auto_motion_mode。ep 为当前已写样本数，ep_saved 为本进程上次保存数，ep_time 为秒 |
+| GET | `/state` | 读取 session、product、state、错误、shadow、preview、control、sdk_auto_motion_mode。ep 为当前已写采样数，ep_saved 为本进程上次保存数，ep_time 为秒 |
 | GET | `/home` | 读取 current、内置 versions 和 revision |
 | POST | `/home` | 校验 home_deg、via_deg、revision、confirmed，原子替换独立文件并备份旧版 |
 | POST | `/actions/{action}` | 只接受 preview_on、preview_off、return_home、shadow_on、shadow_off、start、stop |

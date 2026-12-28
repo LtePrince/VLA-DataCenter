@@ -4,9 +4,10 @@ import json
 import os
 import shutil
 import stat
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from .archive import stream_archive
 from .filesystem import _DIRECTORY, _check_name, _open_dir, _read_file, _walk
@@ -49,20 +50,75 @@ class Storage:
         with self._root(nearest=True) as root:
             return shutil.disk_usage(root)
 
-    def read_json(self, directory: str, filename: str) -> dict:
+    @contextmanager
+    def _directory(self, directory: str) -> Iterator[int]:
         _check_name(directory)
-        _check_name(filename)
         with self._root() as root:
             fd = _open_dir(directory, root)
             try:
-                info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
-                with _read_file(fd, filename, info) as stream:
-                    data = json.load(stream)
+                yield fd
             finally:
                 os.close(fd)
+
+    @staticmethod
+    def _json_at(fd: int, filename: str, info: os.stat_result) -> dict:
+        with _read_file(fd, filename, info) as stream:
+            data = json.load(stream)
         if not isinstance(data, dict):
             raise ValueError("JSON 顶层须为对象")
         return data
+
+    def read_json(self, directory: str, filename: str) -> dict:
+        _check_name(filename)
+        with self._directory(directory) as fd:
+            info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+            return self._json_at(fd, filename, info)
+
+    def update_json(
+        self, directory: str, filename: str, update: Callable[[dict], None]
+    ) -> None:
+        """在同一目录内读改写，写入失败不替换原始对象。"""
+        _check_name(filename)
+        with self._directory(directory) as fd:
+            info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+            data = self._json_at(fd, filename, info)
+            update(data)
+            tmp = f".{uuid4().hex}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            out = os.open(tmp, flags, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(out, "w", encoding="utf-8") as stream:
+                    json.dump(
+                        data, stream, ensure_ascii=False, indent=2, allow_nan=False
+                    )
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                current = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+                if not os.path.samestat(info, current) or current.st_nlink != 1:
+                    raise ValueError("待保存的文件已被替换")
+                os.replace(tmp, filename, src_dir_fd=fd, dst_dir_fd=fd)
+            except BaseException:
+                os.unlink(tmp, dir_fd=fd)
+                raise
+
+    def lines(self, directory: str, filename: str) -> Generator[bytes]:
+        _check_name(filename)
+        with self._directory(directory) as fd:
+            info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+            with _read_file(fd, filename, info) as stream:
+                yield from stream
+
+    def read_bytes(self, directory: str, child: str, filename: str) -> bytes:
+        _check_name(child)
+        _check_name(filename)
+        with self._directory(directory) as parent:
+            fd = _open_dir(child, parent)
+            try:
+                info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+                with _read_file(fd, filename, info) as stream:
+                    return stream.read()
+            finally:
+                os.close(fd)
 
     def directory_size(self, directory: str) -> int:
         """递归检查目录，并统计所有普通文件的字节数。"""
