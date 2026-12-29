@@ -567,7 +567,9 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 
 `serve` 在加载 OpenCV 前将 `OPENCV_FOR_THREADS_NUM` 默认设为 1，保留已有环境设置，减少预览线程与运动线程争用 CPU。[CameraHub](../../src/vla_datacenter/runtime/camera/hub.py) 独立启动两台设备。[相机占用检查](../../src/vla_datacenter/inputs/cameras/ownership.py) 先取得本服务的相机独占锁，再用 sysfs 中的 USB 厂商、产品 ID 和型号识别目标 USB 与 V4L2 节点。只有可见的 `/proc/<pid>/fd` 指向目标设备时才报告占用 PID。检测不读取命令行，不依赖其他采集程序。进程权限和并发打开可能影响预检结果，最终以 SDK 打开结果为准。
 
-X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 使用 Orbbec SDK 的硬件对齐，提供 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
+X3 使用自编译的 CameraSDK 桥，通过私有 socket 传输码流，解码后裁取右镜头中部。Gemini 在 [gemini.py](../../src/vla_datacenter/inputs/cameras/gemini.py) 中请求 640×360 YUYV 彩色流和可硬件对齐的 Y16 深度流，两路均为 30 Hz。Orbbec SDK 开启帧同步和硬件对齐，输出 640×360 彩色和毫米深度。网页深度为伪彩 JPEG，落盘保留 16 位 PNG。
+
+30 Hz 是相机请求频率。验证实际录制频率时，按场次分别对 `samples.jsonl` 中 `images.gemini.received_ns` 和 `images.depth.received_ns` 去重，用独立帧数减一除以首末帧间隔（秒）。重复引用同一帧的采样行只计一次。两路共用帧组接收时间，设备时间另见各自的 `device_ns`。
 
 双臂任务中，`MotionManager` 通过 `MotionSink` 协议向 `CollectionManager` 通知运动开始、采样和中断。左臂回放单独保留进度与错误，不向录制流程发送通知。每个跟随周期只传入关节快照的读取函数和当前夹爪样本。仅在录制中，`CollectionManager.on_sample()` 才读取关节快照和三路相机帧并提交写入队列。结束录制后，运动线程可以继续跟随。
 
