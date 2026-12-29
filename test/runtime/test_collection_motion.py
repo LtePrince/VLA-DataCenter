@@ -308,6 +308,22 @@ def test_stuck_and_tracking_failures(rig):
     assert not any(x["p_des"] for x in left.sent[0::7])
 
 
+def test_shadow_tracking_accepts_ten_degrees_and_stops_above_it(rig):
+    pair, left, right = rig
+    pair.open()
+    pair.prepare_shadow()
+    left.clock.sleep(0.02)
+    left.angles[1] = math.radians(10)
+    pair.step()
+
+    sent = len(left.sent), len(right.sent)
+    left.clock.sleep(0.02)
+    left.angles[1] = math.radians(10.01)
+    with pytest.raises(ArmNotReady, match="跟踪偏差超过 10°"):
+        pair.step()
+    assert (len(left.sent), len(right.sent)) == sent
+
+
 def test_cancel_mid_cycle(rig):
     pair, left, right = rig
     pair.open()

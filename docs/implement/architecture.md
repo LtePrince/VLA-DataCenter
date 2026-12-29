@@ -476,7 +476,7 @@ CLI 成功返回 0，运行失败返回 1，参数错误返回 2，协作锁忙�
 任务从 `starting` 进入 `running`，手动停止时显示 `stopping`。终态为 `completed`、`stopped` 或 `failed`。`sent` 仅统计七轴指令均已发出的归档帧，不表示物理到位。启动、执行和停止过程中，`/api/collection/state` 报告 `replaying`，不能同时接管其他运动、开始录制或标定。原有相机预览保持原状。关闭页面不取消任务，服务退出会通知运动线程停止并等待清理。停止请求只对当前回放编号生效，迟到的请求不能中止后续跟随、回位或回放。
 
 1. `DataManager.load_trajectory()` 在任务期间禁止删除记录或改写清单，允许下载和独立播放视频。[轨迹读取](../../src/vla_datacenter/utils/storage/replay.py) 要求已完整保存的 50 Hz、rad 记录。按行检查 `time_ns`、清单帧数、`joints.left` 七轴有限值和跟随模式下的夹爪意图。缺帧、乱序或损坏时拒绝整条记录。
-2. [MotionManager](../../src/vla_datacenter/runtime/motion/manager.py) 使用单个左臂控制租约，通过和双臂任务相同的 `_launch()` 启动运动线程，关闭 SDK 自动模式切换。左臂沿用 CAN 下 MOVE_J 或 MOVE_MIT 的反馈规则。发出动作前按 SDK 和现场限位交集保留 2° 余量，逐帧检查相邻角度变化不超过 0.04 rad。反馈过期、失锁、控制周期超时、跟踪误差超过 5° 或夹爪故障都会中止。
+2. [MotionManager](../../src/vla_datacenter/runtime/motion/manager.py) 使用单个左臂控制租约，通过和双臂任务相同的 `_launch()` 启动运动线程，关闭 SDK 自动模式切换。左臂沿用 CAN 下 MOVE_J 或 MOVE_MIT 的反馈规则。发出动作前按 SDK 和现场限位交集保留 2° 余量，逐帧检查相邻角度变化不超过 0.04 rad。反馈过期、失锁、控制周期超时、跟踪误差超过 10° 或夹爪故障都会中止。
 3. 建立实测位置持位后，先令空爪张开，再用 `MotionControl.move_to()` 按回 HOME 使用的限速曲线靠近首帧。正式回放逐行直接发送左臂 MIT 目标。[scheduled_frames()](../../src/vla_datacenter/runtime/motion/trajectory.py) 按单调时钟每 20 ms 调度一帧，迟到超过半个周期时重设下次发送时间。保留重复帧，既不插值也不按录像时间戳追发。
 4. `gripper.grip_requested` 为真时为 0 夹取，否则为 1 张开。`release_pending` 为真时沿用上一帧，首帧不能处于等待松开状态。`GripperManager.open_follower()` 打开左爪，`GripperWorker.set_target()` 按当前标定和限矩执行二值目标，不重放历史格数。末帧后停止下发关节目标，若夹爪刚切换动作，最多等 100 ms 确认指令发出。关闭串口、断开左臂并释放租约，不追加回位、持位或卸力命令。
 

@@ -14,7 +14,7 @@ from vla_datacenter.types.nero import MARGIN_DEG, WORK_LIMITS_DEG
 from .trajectory import PERIOD, Poses, Position, home_progress, interpolate
 
 TIMEOUT = 0.15
-_TRACKING = math.radians(5)
+_TRACKING = math.radians(10)
 MARGIN = math.radians(MARGIN_DEG)
 _ZERO = (0.0,) * 7
 
@@ -230,7 +230,9 @@ class MotionControl:
         for side, arm in self._arms.items():
             arm.validate_target(targets[side], 0.0 if retreat else MARGIN)
             if max_joint_distance(measured[side], targets[side]) > _TRACKING:
-                raise ArmNotReady(f"{arm.channel} 跟踪偏差超过 5°")
+                raise ArmNotReady(
+                    f"{arm.channel} 跟踪偏差超过 {math.degrees(_TRACKING):g}°"
+                )
 
         def check():
             if stop is not None and stop.is_set():

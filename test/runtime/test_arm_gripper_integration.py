@@ -378,7 +378,7 @@ def test_home_requires_confirmed_release_before_arm_targets(rig, resume):
 
 
 def test_missed_arm_goal_prevents_gripper_opening(rig):
-    # 右臂保持在零位。4° 低于 5° 跟踪保护且超过 HOME 到位容差。
+    # 右臂保持在零位。4° 低于跟踪保护阈值且超过 HOME 到位容差。
     rig.right.move_mit = type(rig.right).move_mit.__get__(rig.right)
     with pytest.raises(RuntimeError, match="未到达目标位置"):
         rig.pair.home(_HOME, _ZERO, Event())
