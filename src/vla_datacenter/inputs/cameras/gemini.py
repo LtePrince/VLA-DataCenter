@@ -8,7 +8,7 @@ from pathlib import Path
 
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
-_WIDTH, _HEIGHT, _FPS = 640, 360, 15
+_WIDTH, _HEIGHT, _FPS = 640, 360, 30
 
 
 def _context(sdk):
