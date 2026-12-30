@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .archive import stream_archive
-from .filesystem import _DIRECTORY, _check_name, _open_dir, _read_file, _walk
+from .filesystem import _check_name, _directory_flags, _open_dir, _read_file, _walk
 
 
 class Storage:
@@ -21,7 +21,7 @@ class Storage:
 
     @contextmanager
     def _root(self, *, nearest: bool = False) -> Iterator[int]:
-        fd = os.open(self.root.anchor, _DIRECTORY)
+        fd = os.open(self.root.anchor, _directory_flags())
         try:
             for part in self.root.parts[1:]:
                 try:

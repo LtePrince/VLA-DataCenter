@@ -6,7 +6,10 @@ import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def _directory_flags() -> int:
+    # 延迟求值，离线标定演示不打开 Linux 录像库。实际访问仍要求全部保护位。
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 def _check_name(name: str) -> None:
@@ -20,7 +23,7 @@ def _check_name(name: str) -> None:
 
 def _open_dir(name: str, parent: int) -> int:
     try:
-        return os.open(name, _DIRECTORY, dir_fd=parent)
+        return os.open(name, _directory_flags(), dir_fd=parent)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise ValueError("目录无效或包含符号链接") from exc

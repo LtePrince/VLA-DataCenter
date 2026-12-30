@@ -75,6 +75,7 @@ class GripperWorker:
         self._applied: bool | None = None
         self._issuing: bool | None = None
         self._opened = False
+        self._calibration_position = False
         self._owned = False
 
     def start(self) -> None:
@@ -130,6 +131,30 @@ class GripperWorker:
             self._opened = True
         return applied
 
+    def calibration_position(self, opened: bool) -> bool:
+        """空爪标定仅在全闭点与工作开度间定位，不施加额外夹持行程。"""
+        self._check()
+        self.check_feedback()
+        self._calibration_position = True
+        self.request(not opened, _REQUEST_TTL)
+        return self.sample().applied is (not opened)
+
+    def _position(self, closed: bool) -> None:
+        self._applied = None
+        self._opening_since = time.monotonic()
+        if not self._owned:
+            self.follower.initialize()
+        if not self._permitted():
+            self._opening_since = None
+            return
+        self._owned = True
+        if not self.follower.move(0.0 if closed else 1.0):
+            self._owned = False
+            raise RuntimeError("左爪定位负载过高，已失能")
+        self._applied = closed
+        self._read()
+        self._opening_since = None
+
     def wait_for_target(self) -> None:
         """只确认最后一次目标已下发，不等待行程结束或补发动作。"""
         pressed, deadline = self._target
@@ -166,6 +191,13 @@ class GripperWorker:
                 raise RuntimeError(f"左夹爪运行限矩发生变化，实测 {state.torque}")
             if not state.enabled:
                 raise RuntimeError("左夹爪意外失能")
+            if self._calibration_position and self._applied is not None:
+                config = self._config.servo_config()
+                goal = (
+                    config.closed_count if self._applied else config.target_open_count
+                )
+                if state.goal != goal or abs(state.position - goal) > 3:
+                    raise RuntimeError("左夹爪位置偏离标定目标")
         self._latest = FollowerSample(state, time.time(), self._applied)
         return state
 
@@ -224,7 +256,9 @@ class GripperWorker:
                 if self._stop.is_set() or target != self._target[0]:
                     self._issuing = None
                     continue
-                if target:
+                if self._calibration_position:
+                    self._position(target)
+                elif target:
                     self.follower.grip()
                     self._applied = True
                     self._read()

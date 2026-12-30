@@ -33,6 +33,7 @@ class ResourceManager:
         self.lock = RLock()
         self.closed = False
         self.calibrating = False
+        self.motion_task: str | None = None
         self._motion: MotionOwner | None = None
         self._motion_sides: tuple[Side, ...] = ()
         self._session: str | None = None
@@ -71,6 +72,8 @@ class ResourceManager:
             return "采集服务正在关闭"
         if self.calibrating:
             return "左夹爪正在标定"
+        if self.motion_task:
+            return "左臂标定任务进行中"
         if self._session is not None or self._motion is not None:
             return "请先停止采集、影子模式、回 HOME 或左臂回放"
         return None

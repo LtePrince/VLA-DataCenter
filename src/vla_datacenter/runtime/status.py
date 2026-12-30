@@ -16,7 +16,9 @@ def collection_status(
         recording = collection.status()
         closing = recording.pop("closing")
         error = motion.error or collection.error
-        if recording["session"]:
+        if resources.motion_task:
+            state, text = "idle", "左臂标定任务进行中"
+        elif recording["session"]:
             state, text = (
                 ("stopping", "正在保存") if closing else ("recording", "采集中")
             )
@@ -30,6 +32,7 @@ def collection_status(
         else:
             state, text = "idle", "待采集"
         return {
+            **({"motion_task": resources.motion_task} if resources.motion_task else {}),
             "state": state,
             "text": text,
             "error": error,

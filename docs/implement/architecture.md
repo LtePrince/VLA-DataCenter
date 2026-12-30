@@ -135,6 +135,25 @@ HTTP 服务以单进程部署。[应用生命周期](../../src/vla_datacenter/ap
 
 [Runtime](../../src/vla_datacenter/runtime/core.py) 把 `CollectionManager` 作为 `MotionSink` 注入运动管理器。运动线程每轮传入获取反馈的函数和夹爪样本，只有录制中的 `on_sample()` 才取双臂反馈和相机帧并入队。采集管理器通过注入的 `get_home` 读取会话起始配置，数据管理器通过 `CollectionManager.status` 判断会话是否仍在录制或保存。
 
+## 左臂六点标定
+
+[标定路由](../../src/vla_datacenter/api/calibration.py) 从 `request.state.runtime.pose_calibration` 取得管理器。导入模块或进入页面只读检查。禁止客户端传入关节、文件路径或临时运动轨迹。
+
+| 方法与路径（均在 `/api/calibration` 下） | 用途 |
+| --- | --- |
+| `GET /state`、`GET /active` | 状态、最近任务、点位与阈值。前者在空闲时额外读取启动条件，后者用于跨页恢复。 |
+| `POST /actions` | JSON 的 `action` 支持 `preview_on`、`preview_off`、`auto`、`home`、`stop`。两种运动要求 `confirmed=true` 和当前 HOME 的 `revision`。自动任务可传 `dwell` 秒。停止必须携带匹配的 `job_id`。 |
+| `GET /preview/{image}`、`GET /reference/{pose}` | wrist、color、depth 的 JPEG 预览。参考图来自可选的 `VLA_CALIBRATION_REFERENCES/P1.jpg` 至 `P6.jpg`。 |
+| `GET /history`、`GET /history/{id}/{pose}/{image}`、`GET /history/{id}/download` | 结束记录、各点图像与整轮 ZIP。历史图像支持额外的 raw 毫米深度 PNG。 |
+
+[任务管理器](../../src/vla_datacenter/runtime/calibration/manager.py) 使用 ResourceManager 的互斥和仅左臂的控制锁，与影子、录像、回放、其他回位、夹爪标定及人工控制互斥。采集台保留原状态枚举，忙时另附 `motion_task`。退出服务时通知线程停止并等待释放。现场适配器使用 MotionControl 原有 50 Hz MIT 控制，禁止 SDK 自动切换，保留 150 ms 反馈与控制周期保护。自动任务用独立的 GripperWorker 定位到标定全闭点与工作开度。不会调用额外夹持行程。
+
+[采集执行器](../../src/vla_datacenter/runtime/calibration/run.py) 在每次持位时保存反馈。稳定窗口结束后取主机新收到的 X3 帧与 Gemini 彩深帧组。按各 CAN 角度包与图像的主机时间差选择最大偏差最小的一组反馈，要求不超过 100 ms。接收时间不表示曝光同步。比较表按 Gemini 对应角度计算。图像编码和文件写入在独立线程进行，期间仍持位。
+
+标定根目录由 `VLA_CALIBRATION_DIR` 指定，默认是录像根目录的同级 `calibrations/`。每轮在独立目录保存 `manifest.json`。每点写完四个图像文件与 `capture.json` 后才替换清单。下载包在 `poses/Pn/` 下保留每点数据，附七轴对比表 `joints_deg.csv`。服务意外退出后残留的运行中记录显示为异常结束，不续跑。独立归位不写采集记录。
+
+本地复验可运行 `python -m pytest test/test_pose_calibration.py`。在仓库根目录运行 `python -m test.calibration_demo <采样包.zip> <演示记录目录> --port 18341` 时只在 127.0.0.1 注册标定接口，使用归档样例与模拟反馈，启动时校对六组首拍角。
+
 ## 机械臂配置
 
 [configs/arms.py](../../src/vla_datacenter/configs/arms.py) 用 Python 的 `tomllib` 读取 [left_arm.toml](../../configs/left_arm.toml) 与 [right_arm.toml](../../configs/right_arm.toml)。优先使用 `VLA_CONFIG_DIR`。源码和可编辑安装默认从项目根目录的 `configs/` 加载，wheel 安装后从 Python 安装前缀下的 `share/vla-datacenter/configs/` 加载。配置缺失、通道重复、键名或类型错误会在初始化阶段报错，禁止回退到其他通道。加载配置不会连接硬件。
