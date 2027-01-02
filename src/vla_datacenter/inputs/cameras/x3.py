@@ -1,17 +1,24 @@
 """X3 SDK 专用采集子进程与双鱼眼解码。浏览器和录像共享右半工作区镜头。"""
 
+import logging
 import os
 import socket
 import struct
 import subprocess
 import sys
 import time
+from collections import deque
+from fractions import Fraction
 from pathlib import Path
 
 from vla_datacenter.types.frames import CameraFrame, StreamFrame
 
+from .x3_h264 import LowDelayH264
+
 _HEADER = struct.Struct("=IBqq")
 _CODECS = {1: "h264", 2: "hevc"}
+_TIME_BASE = Fraction(1, 30)
+_log = logging.getLogger(__name__)
 
 
 def _wrist(image, host_ns: int, device_ms: int) -> CameraFrame:
@@ -37,13 +44,88 @@ def _wrist(image, host_ns: int, device_ms: int) -> CameraFrame:
     )
 
 
+class _Decoder:
+    """单次连接的解码状态。PTS 是来源编号，不用于推算实际时间。"""
+
+    def __init__(self, fmt: int):
+        self.fmt = fmt
+        self._fast = LowDelayH264() if fmt == 1 else None
+        self._codec = None
+        self._unparsed = deque()
+        self._stamps: dict[int, tuple[int, int]] = {}
+        self._next = 0
+
+    def feed(self, payload: bytes, host_ns: int, device_ms: int):
+        import av
+
+        data = self._fast.prepare(payload, device_ms) if self._fast else None
+        if self._fast and data is None:
+            # 首包未匹配，或新的完整关键帧携带了不同的参数集。
+            # 不把改过的 SPS 或旧参考帧带入常规解码器。
+            self._fast = None
+            self._codec = None
+
+        if self._codec is None:
+            self._codec = av.CodecContext.create(_CODECS[self.fmt], "r")
+            self._codec.thread_count = 1
+            if self._fast is not None:
+                self._codec.options = {"err_detect": "explode"}
+            _log.info(
+                "X3 %s 使用%s解码",
+                _CODECS[self.fmt],
+                "低延迟" if self._fast else "常规",
+            )
+
+        if data is not None:
+            yield from self._decode(av.Packet(data), host_ns, device_ms)
+            return
+
+        # 常规路径仍需要解析器。按实际交付的字节认领源包，不能用
+        # 触发解析或解码的当前包时间。无法唯一对应时拒绝写入错标帧。
+        self._unparsed.append((payload, host_ns, device_ms))
+        for packet in self._codec.parse(payload):
+            if not self._unparsed:
+                raise RuntimeError("X3 一个输入包包含多幅画面")
+            source, host, ms = self._unparsed.popleft()
+            if bytes(packet) != source:
+                raise RuntimeError("X3 解析出的画面与源包边界不符")
+            yield from self._decode(packet, host, ms)
+        if len(self._unparsed) > 1:
+            raise RuntimeError("X3 无法确认完整视频包")
+
+    def _decode(self, packet, host_ns, device_ms):
+        key = self._next
+        self._next += 1
+        packet.pts = key
+        packet.time_base = _TIME_BASE
+        if self._fast is not None:
+            packet.dts = key
+        self._stamps[key] = host_ns, device_ms
+        images = self._codec.decode(packet)
+        if self._fast is not None and (
+            len(images) != 1
+            or images[0].pts != key
+            or (images[0].width, images[0].height) != (1440, 720)
+            or images[0].pict_type not in (1, 2)
+        ):
+            raise RuntimeError("X3 低延迟解码未按源包顺序逐帧输出")
+        for image in images:
+            stamp = self._stamps.pop(image.pts, None)
+            if stamp is None or image.is_corrupt:
+                raise RuntimeError("X3 解码帧损坏或无法追溯源时间")
+            yield image, stamp
+        # 限制异常码流中未返回的帧数，正常重排不依赖固定深度。
+        if len(self._stamps) > 32:
+            raise RuntimeError("X3 解码器积压过多未匹配的视频包")
+
+
 class X3Camera:
     def __init__(self):
         self._proc = None
         self._link = None
-        self._decoder = None
+        self._decoder: _Decoder | None = None
         self._buffer = bytearray()
-        self._previous = None
+        self._pending = deque()
 
     def open(self) -> None:
         import av  # noqa: F401  在打开设备前验证解码依赖
@@ -79,12 +161,12 @@ class X3Camera:
         return True
 
     def read(self, timeout_s: float) -> CameraFrame | None:
-        import av
-
         if self._link is None:
             raise RuntimeError("X3 尚未打开")
         end = time.monotonic() + timeout_s
-        while self._receive(_HEADER.size, end):
+        while not self._pending:
+            if not self._receive(_HEADER.size, end):
+                return None
             size, fmt, ms, host_ns = _HEADER.unpack_from(self._buffer)
             if fmt not in _CODECS or not 0 < size <= 8 * 1024 * 1024:
                 raise RuntimeError("X3 采集数据包异常")
@@ -94,16 +176,12 @@ class X3Camera:
             payload = bytes(self._buffer[_HEADER.size : stop])
             del self._buffer[:stop]
             if self._decoder is None:
-                self._decoder = av.CodecContext.create(_CODECS[fmt], "r")
-                self._decoder.thread_count = 1
-            # Annex B 解析器在遇到下一帧起始码时才交付上一帧。
-            stamp = self._previous or (host_ns, ms)
-            self._previous = (host_ns, ms)
-            for packet in self._decoder.parse(payload):
-                images = self._decoder.decode(packet)
-                if images:
-                    return _wrist(images[-1].to_ndarray(format="bgr24"), *stamp)
-        return None
+                self._decoder = _Decoder(fmt)
+            elif fmt != self._decoder.fmt:
+                raise RuntimeError("X3 连接中的视频编码发生变化，请重新打开")
+            self._pending.extend(self._decoder.feed(payload, host_ns, ms))
+        image, stamp = self._pending.popleft()
+        return _wrist(image.to_ndarray(format="bgr24"), *stamp)
 
     def close(self) -> None:
         if self._link is not None:
@@ -117,5 +195,6 @@ class X3Camera:
                 self._proc.kill()
                 self._proc.wait()
             self._proc = None
-        self._decoder = self._previous = None
+        self._decoder = None
+        self._pending.clear()
         self._buffer.clear()
